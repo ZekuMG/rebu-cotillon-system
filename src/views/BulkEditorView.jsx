@@ -45,7 +45,6 @@ import {
   saveGrossMarginPreferences,
 } from '../utils/grossMarginPricing';
 import {
-  getStoredProductSalePrice,
   getVisibleProductSalePrice,
   normalizeFinalSalePrice,
   normalizeSaleRoundingMode,
@@ -53,7 +52,6 @@ import {
   SALE_ROUNDING_MODES,
 } from '../utils/finalSalePrice';
 import {
-  getStoredProductPurchaseCost,
   getVisibleProductPurchaseCost,
   normalizeFinalPurchaseCost,
 } from '../utils/finalPurchaseCost';
@@ -351,11 +349,12 @@ export default function BulkEditorView({
     // el array evita serializar todo el inventario y duplicar sus datos anidados.
     const clonedData = Array.isArray(realInventory) ? realInventory.slice() : [];
     const fresh = buildEditStateFromInventory(clonedData);
+    const baseline = inventoryBaselineRef.current;
     setSandboxInventory(clonedData);
     setEdits((previous) => mergePendingEdits({
       previous,
       fresh,
-      baseline: inventoryBaselineRef.current,
+      baseline,
     }));
     inventoryBaselineRef.current = fresh;
   }, [realInventory]);
@@ -572,18 +571,10 @@ export default function BulkEditorView({
       setIsSaving(true);
       try {
         const editData = edits[product.id];
-        
-        if (onSaveSingle) {
-          await onSaveSingle(product, editData);
-        }
-        
-        const finalPrice = getStoredProductSalePrice(editData.price, product.product_type);
-        const finalCost = getStoredProductPurchaseCost(editData.purchasePrice, product.product_type);
-        const finalStock = Number(editData.stock);
-
-        setSandboxInventory(sandboxInventory.map(p => 
-          p.id === product.id ? { ...p, price: finalPrice, purchasePrice: finalCost, stock: finalStock } : p
-        ));
+        if (!onSaveSingle) return;
+        await onSaveSingle(product, editData);
+        // Confirmed inventory comes back through props. A predicted copy here
+        // can restore stale stock or hide a failed/offline save.
       } finally {
         setIsSaving(false);
       }
@@ -594,27 +585,13 @@ export default function BulkEditorView({
     if (selectedIds.length === 0) return;
     setIsSaving(true);
     try {
-      if (onSaveBulk) {
-        const bulkData = selectedIds.map(id => ({
-          product: sandboxInventory.find(p => p.id === id),
-          edits: edits[id]
-        }));
-        await onSaveBulk(bulkData);
-      }
-
-      setSandboxInventory(prev => prev.map(p => {
-        if (selectedIds.includes(p.id)) {
-          const editData = edits[p.id];
-          return {
-            ...p,
-            price: getStoredProductSalePrice(editData.price, p.product_type),
-            purchasePrice: getStoredProductPurchaseCost(editData.purchasePrice, p.product_type),
-            stock: Number(editData.stock)
-          };
-        }
-        return p;
+      if (!onSaveBulk) return;
+      const bulkData = selectedIds.map(id => ({
+        product: sandboxInventory.find(p => p.id === id),
+        edits: edits[id]
       }));
-      
+      const saved = await onSaveBulk(bulkData);
+      if (!saved) return;
       setSelectedIds([]);
     } finally {
       setIsSaving(false);

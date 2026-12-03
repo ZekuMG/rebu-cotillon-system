@@ -958,7 +958,7 @@ export default function BulkExcelImportView({
       title: draftTitle,
       barcode: draftBarcode,
       category: matchedCategory || '',
-      stock: 0,
+      stock: getStockDelta(row.entry),
       purchasePrice: Number(row.entry.cost || 0),
       price: Number(row.entry.salePrice || 0),
       duplicate: getDuplicateCandidate({
@@ -968,6 +968,7 @@ export default function BulkExcelImportView({
       sourceCode: normalizeCode(row.entry.code),
       sourceDescription: String(row.entry.description || '').trim(),
       sourceRowNumber: row.entry.rowNumber,
+      fileFingerprint: row.entry.fileFingerprint,
       error: '',
     };
   };
@@ -978,6 +979,9 @@ export default function BulkExcelImportView({
     const price = parseExcelMoney(draft.price);
     if (!String(draft.title || '').trim()) errors.push('Falta nombre');
     if (!String(draft.category || '').trim()) errors.push('Falta categoria');
+    if (!isSafeExcelImportNumber(draft.stock, { min: Number.MIN_VALUE }) || Number(draft.stock) <= 0) {
+      errors.push('Completa cantidad y equivalencia en la fila del Excel antes de crear.');
+    }
     if (!purchasePrice || purchasePrice <= 0) errors.push('Falta costo');
     if (!price || price <= 0) errors.push('Falta precio');
     if (price > 0 && purchasePrice > price) {
@@ -1625,12 +1629,13 @@ export default function BulkExcelImportView({
         title: String(draft.title || '').trim(),
         barcode: normalizeCode(draft.barcode) || null,
         category: draft.category,
-        stock: 0,
+        stock: Number(draft.stock),
         purchasePrice: parseExcelMoney(draft.purchasePrice),
         price: parseExcelMoney(draft.price),
         sourceCode: draft.sourceCode,
         sourceDescription: draft.sourceDescription,
         sourceRowNumber: draft.sourceRowNumber,
+        fileFingerprint: draft.fileFingerprint,
       })));
       const createdByRowId = new Map(
         (result?.created || []).map((item) => [String(item.rowId), item.product]),
@@ -1666,11 +1671,11 @@ export default function BulkExcelImportView({
             entry: syncedEntry,
             product,
             approvals: {
-              stock: getStockDelta(row.entry) > 0,
+              stock: false,
               cost: false,
               price: false,
             },
-            applied: false,
+            applied: true,
             manualAssigned: false,
             linkedByExcelAlias: false,
             createdFromExcel: true,
@@ -3266,8 +3271,8 @@ export default function BulkExcelImportView({
                             required={needsCategory}
                           />
                           <CreateValue
-                            label="Stock"
-                            value="0"
+                            label="Stock inicial"
+                            value={`${Number(draft.stock || 0).toLocaleString('es-AR')} u.`}
                           />
                           <CreateField
                             label="Costo"
@@ -3286,9 +3291,9 @@ export default function BulkExcelImportView({
                         </div>
                       )}
 
-                      {(draft.error || (!duplicateBlocksCreation && errors.includes('Precio menor al costo'))) && (
+                      {(draft.error || (!duplicateBlocksCreation && errors.length > 0)) && (
                         <p className="mt-2 rounded-md border border-red-300/25 bg-red-400/10 px-2 py-1.5 text-[10px] font-bold text-red-100">
-                          {draft.error || 'El precio de venta no puede ser menor al costo.'}
+                          {draft.error || errors.join('. ')}
                         </p>
                       )}
                     </article>
@@ -3299,7 +3304,7 @@ export default function BulkExcelImportView({
 
             <footer className="flex items-center justify-between gap-3 border-t border-slate-600/60 bg-[#102139] px-4 py-3">
               <p className="text-[10px] font-bold text-slate-300">
-                Se crean con stock 0. La cantidad del Excel se suma cuando apliques el lote.
+                Se guardan con el stock indicado. Estas cantidades ya quedan aplicadas al crear.
               </p>
               <div className="flex items-center gap-2">
                 <button

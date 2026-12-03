@@ -240,6 +240,7 @@ import {
   getProductActiveState,
   getProductSupplierLinks,
   hasHydratedSupplierLinks,
+  productHasExcelImportApplication,
   recordExcelImportApplication,
   removeCasaAlbertoLink,
   shouldAutoDisableOutOfStockProduct,
@@ -255,6 +256,7 @@ import {
   saveSupplierNoticeDismissal,
 } from './utils/supplierPriceReview';
 import {
+  buildExcelImportUndoPayload,
   getExcelImportUndoConflicts,
   runExcelImportBatch,
 } from './utils/excelImportOperations';
@@ -335,6 +337,8 @@ import { ExportPdfLayout } from './components/ExportPdfLayout';
 
 // Código de barras
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
+import { buildExcelImportRowSignature } from './utils/excelImportIdentity';
+import { updateExcelImportProduct, updateReviewedProduct } from './utils/excelImportCloudUpdate';
 
 const OFFLINE_CORE_CACHE_KEY = 'party_cloud_snapshot_core_v2';
 const APP_VERSION = appPackage?.version || '1.0.0';
@@ -3030,7 +3034,7 @@ const removeDisabledSchemaColumnsFromSelect = (table, selectColumns = '*') => {
   return safeSelect || selectColumns;
 };
 
-const insertWithSchemaFallback = async (table, payload, selectColumns = '*') => {
+const insertWithSchemaFallback = async (table, payload, selectColumns = '*', { requiredColumns = [] } = {}) => {
   if (isLocalDemoMode()) {
     const [data] = localDemoInsertRows(table, [payload]);
     return { data, payload };
@@ -3038,6 +3042,9 @@ const insertWithSchemaFallback = async (table, payload, selectColumns = '*') => 
 
   let safePayload = omitDisabledSchemaColumnsFromPayload(table, payload);
   let safeSelect = removeDisabledSchemaColumnsFromSelect(table, selectColumns);
+  if (requiredColumns.some((column) => !(column in safePayload))) {
+    throw new Error('La base no permite guardar todos los datos de esta importacion. No se creo el producto.');
+  }
 
   while (true) {
     const { data, error } = await supabase.from(table).insert([safePayload]).select(safeSelect).single();
@@ -3045,12 +3052,14 @@ const insertWithSchemaFallback = async (table, payload, selectColumns = '*') => 
 
     const invalidPayloadKey = getPayloadKeyForInvalidInput(safePayload, error, table);
     if (invalidPayloadKey) {
+      if (requiredColumns.includes(invalidPayloadKey)) throw error;
       safePayload = { ...safePayload, [invalidPayloadKey]: null };
       continue;
     }
 
     const missingColumn = extractSchemaMissingColumn(error);
     const missingPayloadKey = getPayloadKeyForMissingColumn(safePayload, missingColumn);
+    if (requiredColumns.includes(missingPayloadKey)) throw error;
     if (missingPayloadKey && isOptionalSchemaColumn(table, missingColumn)) {
       rememberDisabledSchemaColumn(table, missingColumn);
       const nextPayload = { ...safePayload };
@@ -13728,16 +13737,48 @@ export default function PartySupplyApp() {
         const barcode = String(draft.barcode || '').trim();
         const sourceCode = String(draft.sourceCode || barcode || '').trim();
         const sourceDescription = String(draft.sourceDescription || title || '').trim();
-        const stockDelta = Number(draft.stock || 0);
+        const stockDelta = Number(draft.stock);
         const purchasePrice = normalizeFinalPurchaseCost(draft.purchasePrice);
         const price = normalizeFinalSalePrice(draft.price);
 
         if (!title) throw new Error('Falta el nombre del producto.');
         if (!category) throw new Error('Falta seleccionar una categoria.');
-        if (!isSafeExcelImportNumber(stockDelta, { min: 0 })) throw new Error('La cantidad asignada no es valida.');
+        if (!isSafeExcelImportNumber(stockDelta, { min: Number.MIN_VALUE }) || stockDelta <= 0) {
+          throw new Error('Completa una cantidad de stock mayor a cero antes de crear el producto.');
+        }
         if (!isSafeExcelImportNumber(purchasePrice, { min: Number.MIN_VALUE }) || purchasePrice <= 0) throw new Error('El costo debe ser mayor a cero.');
         if (!isSafeExcelImportNumber(price, { min: Number.MIN_VALUE }) || price <= 0) throw new Error('El precio debe ser mayor a cero.');
         if (price < purchasePrice) throw new Error('El precio no puede ser menor al costo.');
+        const importSignature = buildExcelImportRowSignature({
+          fileFingerprint: draft.fileFingerprint,
+          rowNumber: draft.sourceRowNumber,
+        });
+        if (!importSignature) throw new Error('Volve a cargar el Excel para identificar esta compra de forma segura.');
+        // A response may be lost after INSERT commits. Recover that exact creation
+        // before retrying; never add its quantity again.
+        const findConfirmedCreation = async () => {
+          const matchesCreation = (record) => (
+            productHasExcelImportApplication(record, importSignature)
+            && String(record.title || '') === title
+            && String(record.barcode || '') === barcode
+          );
+          if (isLocalDemoMode()) return getLocalDemoStore().products.find(matchesCreation) || null;
+          let query = supabase.from('products').select(CLOUD_SELECTS.products)
+            .contains('supplier_links', { excel_import: { applications: [{ signature: importSignature }] } })
+            .eq('title', title);
+          query = barcode ? query.eq('barcode', barcode) : query.is('barcode', null);
+          const { data: existing, error } = await query.limit(2).abortSignal(AbortSignal.timeout(15000));
+          if (error) throw error;
+          if (existing?.length > 1) throw new Error('Hay mas de un producto para esta fila. Revisa el inventario antes de continuar.');
+          return existing?.find(matchesCreation) || null;
+        };
+        const confirmedCreation = await findConfirmedCreation();
+        if (confirmedCreation) {
+          const product = mapInventoryRecords([confirmedCreation])[0];
+          created.push({ rowId: draft.rowId, product, recovered: true });
+          if (barcode) reservedBarcodes.add(barcode);
+          continue;
+        }
         if (barcode && reservedBarcodes.has(barcode)) {
           throw new Error(`El codigo ${barcode} ya pertenece a otro producto.`);
         }
@@ -13747,23 +13788,36 @@ export default function PartySupplyApp() {
           brand: '',
           price,
           purchasePrice,
-          stock: 0,
+          stock: stockDelta,
           category,
           barcode: barcode || null,
           image: '',
           image_thumb: '',
           product_type: 'quantity',
           expiration_date: null,
-          supplier_links: upsertExcelImportAlias(
-            {},
-            {
-              code: sourceCode,
-              description: sourceDescription,
-              rowNumber: draft.sourceRowNumber || null,
-            },
-          ),
+          supplier_links: recordExcelImportApplication(upsertExcelImportAlias({}, {
+            code: sourceCode,
+            description: sourceDescription,
+            rowNumber: draft.sourceRowNumber,
+          }), {
+            signature: importSignature,
+            fileFingerprint: draft.fileFingerprint,
+            rowNumber: draft.sourceRowNumber,
+            code: sourceCode,
+            description: sourceDescription,
+          }),
         };
-        const { data } = await insertWithSchemaFallback('products', payload, CLOUD_SELECTS.products);
+        let data;
+        try {
+          ({ data } = await insertWithSchemaFallback('products', payload, CLOUD_SELECTS.products, {
+            requiredColumns: ['stock', 'supplier_links'],
+          }));
+        } catch (error) {
+          // If the connection is still unavailable, leave the row pending. The
+          // same lookup above also makes a later manual retry safe.
+          data = await findConfirmedCreation().catch(() => null);
+          if (!data) throw error;
+        }
         const product = mapInventoryRecords([data])[0];
         if (!product) throw new Error('La nube no devolvio el producto creado.');
 
@@ -13781,8 +13835,9 @@ export default function PartySupplyApp() {
 
     if (created.length > 0) {
       const createdProducts = created.map((item) => item.product);
-      setInventory((prev) => [...prev, ...createdProducts]);
-      await Promise.all(createdProducts.map((product) =>
+      const createdIds = new Set(createdProducts.map((product) => String(product.id)));
+      setInventory((prev) => [...prev.filter((product) => !createdIds.has(String(product.id))), ...createdProducts]);
+      const logResults = await Promise.allSettled(createdProducts.map((product) =>
         addLog('Alta de Producto', {
           id: product.id,
           title: product.title,
@@ -13795,10 +13850,11 @@ export default function PartySupplyApp() {
           source: 'excel_import',
         }, 'Creado desde importacion Excel')
       ));
+      const logFailed = logResults.some((result) => result.status === 'rejected');
       showNotification(
-        failed.length > 0 ? 'warning' : 'success',
+        failed.length > 0 || logFailed ? 'warning' : 'success',
         failed.length > 0 ? 'Creacion parcial' : 'Productos agregados',
-        `${created.length} producto(s) creados${failed.length > 0 ? ` y ${failed.length} pendiente(s)` : ''}.`,
+        `${created.length} producto(s) guardados con su stock${failed.length > 0 ? ` y ${failed.length} pendiente(s)` : ''}.${logFailed ? ' No se pudo registrar todo el historial.' : ''}`,
       );
     } else if (failed.length > 0) {
       showNotification('error', 'No se crearon productos', 'Revisa los datos marcados en el importador.');
@@ -13918,8 +13974,6 @@ export default function PartySupplyApp() {
 
         let clearedProduct = null;
         let clearedProductBefore = null;
-        let targetUpdated = false;
-        let stockApplied = false;
         let updatedProduct = product;
         try {
           if (row.shouldAssignBarcode && row.importedCode) {
@@ -13945,19 +13999,16 @@ export default function PartySupplyApp() {
             return { rowId: row.rowId, product, clearedProduct, clearedProductBefore };
           }
 
-          if (Object.keys(payload).length > 0) {
-            const { data } = await updateWithSchemaFallback('products', product.id, payload, CLOUD_SELECTS.products);
-            targetUpdated = true;
-            updatedProduct = mapInventoryRecords([data || { ...product, ...payload }])[0] || { ...product, ...payload };
-          }
-
-          if (stockDelta !== 0) {
-            const nextStock = isLocalDemoMode()
-              ? Number(localDemoUpdateRow('products', product.id, { stock: currentStock + stockDelta })?.stock || currentStock + stockDelta)
-              : await applyProductStockDeltaCloud(product, stockDelta);
-            stockApplied = true;
-            updatedProduct = { ...updatedProduct, stock: nextStock };
-          }
+          const atomicPayload = { ...payload, ...(stockDelta !== 0 ? { stock: currentStock + stockDelta } : {}) };
+          const alreadyApplied = importApplications.length > 0 && importApplications.every((application) => (
+            productHasExcelImportApplication(product, application.signature)
+          ));
+          const data = isLocalDemoMode()
+            ? alreadyApplied ? product : localDemoUpdateRow('products', product.id, atomicPayload)
+            : await updateExcelImportProduct({ client: supabase, product, payload: atomicPayload,
+              applications: importApplications, selectColumns: CLOUD_SELECTS.products });
+          updatedProduct = mapInventoryRecords([data])[0];
+          if (!updatedProduct) throw new Error('La nube no devolvio el producto actualizado.');
 
           return {
             rowId: row.rowId,
@@ -13979,37 +14030,8 @@ export default function PartySupplyApp() {
             source: row,
           };
         } catch (error) {
+          if (error.code === 'REBU_IMPORT_UNCONFIRMED') throw error;
           const rollbackErrors = [];
-
-          if (stockApplied) {
-            try {
-              if (isLocalDemoMode()) {
-                localDemoUpdateRow('products', product.id, { stock: currentStock });
-              } else {
-                await applyProductStockDeltaCloud(
-                  { ...product, stock: currentStock + stockDelta },
-                  -stockDelta,
-                );
-              }
-            } catch (rollbackError) {
-              rollbackErrors.push(`stock: ${rollbackError.message}`);
-            }
-          }
-
-          if (targetUpdated) {
-            const rollbackPayload = {};
-            if (payload.purchasePrice !== undefined) rollbackPayload.purchasePrice = currentCost;
-            if (payload.price !== undefined) rollbackPayload.price = currentPrice;
-            if (payload.barcode !== undefined) rollbackPayload.barcode = product.barcode || null;
-            if (payload.supplier_links !== undefined) rollbackPayload.supplier_links = currentSupplierLinks;
-            if (payload.is_active !== undefined) rollbackPayload.is_active = getProductActiveState(product);
-
-            try {
-              await updateWithSchemaFallback('products', product.id, rollbackPayload, CLOUD_SELECTS.products);
-            } catch (rollbackError) {
-              rollbackErrors.push(`producto: ${rollbackError.message}`);
-            }
-          }
 
           if (clearedProductBefore) {
             try {
@@ -14209,17 +14231,7 @@ export default function PartySupplyApp() {
           throw new Error(`El producto cambio despues de aplicar el Excel (${conflicts.join(', ')}).`);
         }
 
-        const restorePayload = {
-          stock: Number(before.stock || 0),
-          purchasePrice: normalizeStoredProductPurchaseCost(
-            before.purchasePrice ?? before.cost ?? 0,
-            product.product_type,
-          ),
-          price: Number(before.price || 0),
-          barcode: before.barcode || null,
-        };
-        if (before.supplierLinks) restorePayload.supplier_links = before.supplierLinks;
-        if (before.isActive !== undefined) restorePayload.is_active = before.isActive !== false;
+        const restorePayload = buildExcelImportUndoPayload({ before, after, productType: product.product_type });
 
         const { data } = await updateWithSchemaFallback('products', product.id, restorePayload, CLOUD_SELECTS.products);
         const restoredProduct = mapInventoryRecords([data || { ...product, ...restorePayload }])[0];
@@ -14237,17 +14249,7 @@ export default function PartySupplyApp() {
             );
             restoredBarcodeOwner = mapInventoryRecords([ownerData || { ...(owner || {}), id: item.clearedBarcodeOwner.id, ...ownerPayload }])[0];
           } catch (ownerError) {
-            const appliedPayload = {
-              stock: Number(after.stock || 0),
-              purchasePrice: normalizeStoredProductPurchaseCost(
-                after.purchasePrice ?? after.cost ?? 0,
-                product.product_type,
-              ),
-              price: Number(after.price || 0),
-              barcode: after.barcode || null,
-            };
-            if (after.supplierLinks) appliedPayload.supplier_links = after.supplierLinks;
-            if (after.isActive !== undefined) appliedPayload.is_active = after.isActive !== false;
+            const appliedPayload = buildExcelImportUndoPayload({ before: after, after: before, productType: product.product_type });
 
             try {
               await updateWithSchemaFallback('products', product.id, appliedPayload, CLOUD_SELECTS.products);
@@ -15349,28 +15351,36 @@ export default function PartySupplyApp() {
       const finalPrice = getStoredProductSalePrice(editData.price, product.product_type);
       const finalCost = getStoredProductPurchaseCost(editData.purchasePrice, product.product_type);
       const requestedStock = Number(editData.stock);
+      if (String(editData.stock ?? '').trim() === '' || !isSafeExcelImportNumber(requestedStock, { min: 0 })) {
+        throw new Error('Completa un stock valido. Dejar el campo vacio no equivale a stock cero.');
+      }
 
-      const payload = { price: finalPrice, purchasePrice: finalCost };
       const before = {
         price: Number(product.price || 0),
         purchasePrice: Number(product.purchasePrice || 0),
         stock: Number(product.stock || 0),
       };
       const stockDelta = requestedStock - before.stock;
+      const payload = {
+        ...(finalPrice !== before.price ? { price: finalPrice } : {}),
+        ...(finalCost !== before.purchasePrice ? { purchasePrice: finalCost } : {}),
+        ...(stockDelta !== 0 ? { stock: requestedStock } : {}),
+      };
       const changes = [
         before.price !== finalPrice && { field: 'Precio Venta', old: before.price, new: finalPrice, isPrice: true },
         before.purchasePrice !== finalCost && { field: 'Precio Costo', old: before.purchasePrice, new: finalCost, isPrice: true },
         before.stock !== requestedStock && { field: 'Stock', old: before.stock, new: requestedStock },
       ].filter(Boolean);
 
-      const { error } = await supabase.from('products').update(payload).eq('id', product.id);
-      if (error) throw error;
-      const finalStock = stockDelta !== 0
-        ? await applyProductStockDeltaCloud(product, stockDelta)
-        : before.stock;
+      const savedProduct = isLocalDemoMode()
+        ? localDemoUpdateRow('products', product.id, payload)
+        : await updateReviewedProduct({ client: supabase, product, payload, selectColumns: CLOUD_SELECTS.products });
+      const finalStock = Number(savedProduct.stock);
       if (stockDelta !== 0) void syncStockLifecycleForDeltas({ [product.id]: stockDelta });
 
-      setInventory(inventory.map(p => p.id === product.id ? { ...p, price: finalPrice, purchasePrice: finalCost, stock: finalStock } : p));
+      setInventory((previous) => previous.map((p) => p.id === product.id
+        ? { ...p, ...payload, ...(stockDelta !== 0 ? { stock: finalStock } : {}) }
+        : p));
       addLog('Edicion Rapida Productos Avanzado', {
         id: product.id,
         title: product.title,
@@ -15387,7 +15397,7 @@ export default function PartySupplyApp() {
     } catch (e) {
       if (offlineActionReplayRef.current) throw e;
       console.error(e);
-      showNotification('error', 'Error', 'No se pudo actualizar el producto.');
+      showNotification('error', 'Error', getCloudErrorMessage(e, 'No se pudo actualizar el producto.'));
     }
   };
 
@@ -15401,25 +15411,30 @@ export default function PartySupplyApp() {
         const finalPrice = getStoredProductSalePrice(edits.price, product.product_type);
         const finalCost = getStoredProductPurchaseCost(edits.purchasePrice, product.product_type);
         const requestedStock = Number(edits.stock);
+        if (String(edits.stock ?? '').trim() === '' || !isSafeExcelImportNumber(requestedStock, { min: 0 })) {
+          throw new Error('Completa un stock valido. Dejar el campo vacio no equivale a stock cero.');
+        }
         const before = {
           price: Number(product.price || 0),
           purchasePrice: Number(product.purchasePrice || 0),
           stock: Number(product.stock || 0),
         };
         const stockDelta = requestedStock - before.stock;
+        const payload = {
+          ...(finalPrice !== before.price ? { price: finalPrice } : {}),
+          ...(finalCost !== before.purchasePrice ? { purchasePrice: finalCost } : {}),
+          ...(stockDelta !== 0 ? { stock: requestedStock } : {}),
+        };
         const changes = [
           before.price !== finalPrice && { field: 'Precio Venta', old: before.price, new: finalPrice, isPrice: true },
           before.purchasePrice !== finalCost && { field: 'Precio Costo', old: before.purchasePrice, new: finalCost, isPrice: true },
           before.stock !== requestedStock && { field: 'Stock', old: before.stock, new: requestedStock },
         ].filter(Boolean);
 
-        const { error } = await supabase.from('products').update({ price: finalPrice, purchasePrice: finalCost })
-          .eq('id', product.id);
-        if(error) throw error;
-
-        const finalStock = stockDelta !== 0
-          ? await applyProductStockDeltaCloud(product, stockDelta)
-          : before.stock;
+        const savedProduct = isLocalDemoMode()
+          ? localDemoUpdateRow('products', product.id, payload)
+          : await updateReviewedProduct({ client: supabase, product, payload, selectColumns: CLOUD_SELECTS.products });
+        const finalStock = Number(savedProduct.stock);
 
         return {
           id: product.id,
@@ -15427,6 +15442,7 @@ export default function PartySupplyApp() {
           finalPrice,
           finalCost,
           finalStock,
+          payload,
           before,
           after: { price: finalPrice, purchasePrice: finalCost, stock: finalStock },
           changes,
@@ -15435,6 +15451,7 @@ export default function PartySupplyApp() {
 
       const results = await Promise.all(promises);
       const lifecycleDeltas = results.reduce((acc, result) => {
+        if (!Object.prototype.hasOwnProperty.call(result.payload, 'stock')) return acc;
         const delta = Number(result.after?.stock || 0) - Number(result.before?.stock || 0);
         if (delta !== 0) acc[String(result.id)] = delta;
         return acc;
@@ -15444,7 +15461,9 @@ export default function PartySupplyApp() {
       setInventory(prev => prev.map(p => {
         const updated = results.find(r => r.id === p.id);
         if (updated) {
-          return { ...p, price: updated.finalPrice, purchasePrice: updated.finalCost, stock: updated.finalStock };
+          const stockChanged = Object.prototype.hasOwnProperty.call(updated.payload, 'stock');
+          return { ...p, ...updated.payload,
+            ...(stockChanged ? { stock: updated.finalStock } : {}) };
         }
         return p;
       }));
@@ -15470,7 +15489,7 @@ export default function PartySupplyApp() {
     } catch (e) {
       if (offlineActionReplayRef.current) throw e;
       console.error(e);
-      showOfflineAwareActionDialog('Error', 'Fallo la actualización masiva. Revisa tu conexión.', 'error');
+      showOfflineAwareActionDialog('Error', getCloudErrorMessage(e, 'Fallo la actualización masiva. Revisa tu conexión.'), 'error');
     }
   };
 

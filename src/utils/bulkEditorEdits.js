@@ -1,6 +1,9 @@
 const CAMPOS = ['price', 'purchasePrice', 'stock'];
 
-const esIgual = (a, b) => CAMPOS.every((campo) => Number(a?.[campo]) === Number(b?.[campo]));
+const esIgual = (a, b) => {
+  if (a === '' || a === null || a === undefined || b === '' || b === null || b === undefined) return a === b;
+  return Number(a) === Number(b);
+};
 
 /**
  * Fusiona la grilla del editor masivo con lo que acaba de llegar del inventario.
@@ -12,8 +15,9 @@ const esIgual = (a, b) => CAMPOS.every((campo) => Number(a?.[campo]) === Number(
  * que el guardado no funcionaba (medido el 1-sep-2026 en la bitacora: los lotes
  * quedaban con `before` igual a `after`).
  *
- * Ahora una fila que la persona toco se respeta; el resto se actualiza con lo
- * que vino de la nube. Un producto que ya no esta en el inventario se descarta.
+ * Conserva solo los campos que la persona toco. Los demas reciben los valores
+ * de la nube: editar un precio nunca debe recuperar stock vendido en otra caja.
+ * Un producto que ya no esta en el inventario se descarta.
  */
 export const mergePendingEdits = ({ previous = {}, fresh = {}, baseline = {} }) => {
   const resultado = { ...fresh };
@@ -22,8 +26,13 @@ export const mergePendingEdits = ({ previous = {}, fresh = {}, baseline = {} }) 
     if (!resultado[id]) return;
     const original = baseline[id];
     if (!original) return;
-    const loTocoLaPersona = !esIgual(valores, original);
-    if (loTocoLaPersona) resultado[id] = valores;
+    const pendientes = CAMPOS.filter((campo) => (
+      Object.prototype.hasOwnProperty.call(valores, campo) && !esIgual(valores[campo], original[campo])
+    ));
+    if (pendientes.length > 0) {
+      resultado[id] = { ...resultado[id] };
+      pendientes.forEach((campo) => { resultado[id][campo] = valores[campo]; });
+    }
   });
 
   return resultado;

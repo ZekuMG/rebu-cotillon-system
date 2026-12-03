@@ -27,6 +27,21 @@ test('sin cambios pendientes toma todo lo que viene de la nube', () => {
   assert.deepEqual(resultado, fresco);
 });
 
+test('editar el precio no vuelve a subir el stock que otra caja acaba de vender', () => {
+  const previous = { '2': { ...base['2'], price: 1200 } };
+  const fresh = { '2': { price: 1000, purchasePrice: 600, stock: 4 } };
+  const result = mergePendingEdits({ previous, fresh, baseline: base });
+  assert.deepEqual(result['2'], { price: 1200, purchasePrice: 600, stock: 4 });
+  assert.deepEqual(previous['2'], { price: 1200, purchasePrice: 500, stock: 5 }, 'La fusion no modifica el borrador original');
+});
+
+test('editar stock conserva los nuevos precios recibidos y respeta campos vaciados a mano', () => {
+  const previous = { '2': { ...base['2'], stock: '' } };
+  const fresh = { '2': { price: 1500, purchasePrice: 700, stock: 4 } };
+  const result = mergePendingEdits({ previous, fresh, baseline: base });
+  assert.deepEqual(result['2'], { price: 1500, purchasePrice: 700, stock: '' });
+});
+
 test('un producto que ya no existe no revive', () => {
   const enPantalla = { ...base, '9': { price: 10, purchasePrice: 5, stock: 1 } };
   const resultado = mergePendingEdits({ previous: enPantalla, fresh: { '1': base['1'] }, baseline: base });

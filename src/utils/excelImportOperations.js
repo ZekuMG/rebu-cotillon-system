@@ -1,3 +1,5 @@
+import { normalizeStoredProductPurchaseCost } from './finalPurchaseCost.js';
+
 export const canApplyExcelImportRow = ({
   applied = false,
   hasProduct = false,
@@ -83,6 +85,23 @@ export const getExcelImportUndoConflicts = ({ current = {}, before = {}, after =
     && !undoValuesEqual(current[field], after[field])
   )).map((field) => UNDO_FIELD_LABELS[field])
 );
+
+// Undo only the fields the import actually changed. Restoring an entire product
+// also overwrites later sales, price edits and barcode corrections on other PCs.
+export const buildExcelImportUndoPayload = ({ before = {}, after = {}, productType = 'quantity' } = {}) => {
+  const columns = { supplierLinks: 'supplier_links', isActive: 'is_active' };
+  const values = {
+    stock: Number(before.stock || 0),
+    purchasePrice: normalizeStoredProductPurchaseCost(before.purchasePrice ?? before.cost ?? 0, productType),
+    price: Number(before.price || 0),
+    barcode: before.barcode || null,
+    supplierLinks: before.supplierLinks,
+    isActive: before.isActive === undefined ? undefined : before.isActive !== false,
+  };
+  return Object.fromEntries(Object.keys(UNDO_FIELD_LABELS)
+    .filter((field) => !undoValuesEqual(before[field], after[field]) && values[field] !== undefined)
+    .map((field) => [columns[field] || field, values[field]]));
+};
 
 export const mergeExcelImportProductResult = (
   product = {},
