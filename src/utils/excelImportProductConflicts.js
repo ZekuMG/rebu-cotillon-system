@@ -14,6 +14,9 @@ export const getExcelImportProductConflicts = (rows = [], isApplicable = () => f
 
 export const buildExcelImportConsolidation = (conflict, { leaderId, costRowId, priceRowId } = {}) => {
   const sourceRows = conflict?.rows || [];
+  if (sourceRows.some((row) => row.correctionSignature)) {
+    throw new Error('Aplica las correcciones de filas ya ingresadas por separado, sin consolidarlas con otra compra.');
+  }
   const leader = sourceRows.find((row) => String(row.id) === String(leaderId));
   if (!leader) throw new Error('Elegí la fila principal de la compra.');
   if (!costRowId || !priceRowId) throw new Error('Elegí qué costo y venta conservar.');

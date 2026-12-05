@@ -427,6 +427,10 @@ export const recordExcelImportApplication = (
     rowNumber: String(application.rowNumber ?? '').trim().slice(0, 80),
     code: normalizeProductLinkCode(application.code).slice(0, 120),
     description: String(application.description || '').trim().slice(0, 220),
+    ...(typeof application.stockQuantity === 'number' && Number.isFinite(application.stockQuantity)
+      && application.stockQuantity >= 0 ? { stockQuantity: application.stockQuantity } : {}),
+    firstAppliedAt: currentApplications.find((item) => String(item.signature || '').trim() === signature)?.firstAppliedAt
+      || currentApplications.find((item) => String(item.signature || '').trim() === signature)?.appliedAt || now,
     appliedAt: now,
   };
   const nextApplications = [

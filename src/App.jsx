@@ -339,6 +339,7 @@ import { ExportPdfLayout } from './components/ExportPdfLayout';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
 import { buildExcelImportRowSignature } from './utils/excelImportIdentity';
 import { updateExcelImportProduct, updateReviewedProduct } from './utils/excelImportCloudUpdate';
+import { getExcelImportAppliedQuantity, recoverExcelImportQuantityFromLogs, validateExcelImportStockCorrection } from './utils/excelImportCorrections';
 
 const OFFLINE_CORE_CACHE_KEY = 'party_cloud_snapshot_core_v2';
 const APP_VERSION = appPackage?.version || '1.0.0';
@@ -13805,6 +13806,7 @@ export default function PartySupplyApp() {
             rowNumber: draft.sourceRowNumber,
             code: sourceCode,
             description: sourceDescription,
+            stockQuantity: stockDelta,
           }),
         };
         let data;
@@ -13863,6 +13865,29 @@ export default function PartySupplyApp() {
     return { created, failed };
   };
 
+  const resolveExcelImportAppliedQuantity = async (productId, signature) => {
+    if (!hasPermission(currentUserRef.current, 'inventory.edit')) return null;
+    const product = inventory.find((item) => String(item.id) === String(productId));
+    if (!product) return null;
+    const stored = getExcelImportAppliedQuantity(product, signature);
+    if (stored !== null) return stored;
+    const cachedLogs = [...new Map([...dailyLogs, ...historyLogs].map((log) => [log.id, log])).values()];
+    const cached = recoverExcelImportQuantityFromLogs(product, signature, cachedLogs);
+    if (cached !== null) return cached;
+    if (isLocalDemoMode()) return recoverExcelImportQuantityFromLogs(product, signature, getLocalDemoStore().logs);
+    const queries = [
+      supabase.from('logs').select(CLOUD_SELECTS.logs).eq('action', 'Alta de Producto')
+        .contains('details', { id: product.id, source: 'excel_import' }),
+      supabase.from('logs').select(CLOUD_SELECTS.logs).eq('action', 'Importacion Excel Productos')
+        .contains('details', { items: [{ id: product.id }] }),
+    ];
+    const results = await Promise.all(queries.map((query) => query.order('created_at', { ascending: false })
+      .limit(20).abortSignal(AbortSignal.timeout(15000))));
+    const failed = results.find((result) => result.error);
+    if (failed) throw failed.error;
+    return recoverExcelImportQuantityFromLogs(product, signature, results.flatMap((result) => result.data || []));
+  };
+
   const handleExcelProductImport = async (rowsToApply = []) => {
     if (!hasPermission(currentUserRef.current, 'inventory.edit')) {
       showNotification('error', 'Permiso requerido', 'Necesitas permiso para modificar inventario desde Excel.');
@@ -13902,7 +13927,13 @@ export default function PartySupplyApp() {
         if (!isSafeExcelImportNumber(currentStock)) throw new Error('El stock actual del producto no es valido.');
         if (!isSafeExcelImportNumber(currentCost, { min: 0 })) throw new Error('El costo actual del producto no es valido.');
         if (!isSafeExcelImportNumber(currentPrice, { min: 0 })) throw new Error('El precio actual del producto no es valido.');
-        if (row.approvals?.stock && (!isSafeExcelImportNumber(stockDelta, { min: Number.MIN_VALUE }) || stockDelta <= 0)) {
+        if (row.approvals?.stock && row.stockCorrection) {
+          const recoveredQuantity = getExcelImportAppliedQuantity(product, row.stockCorrection.signature) === null
+            ? await resolveExcelImportAppliedQuantity(product.id, row.stockCorrection.signature) : null;
+          validateExcelImportStockCorrection(product, row.stockCorrection, stockDelta, recoveredQuantity);
+        }
+        if (row.approvals?.stock && (!isSafeExcelImportNumber(stockDelta) || stockDelta === 0
+          || (!row.stockCorrection && stockDelta < 0))) {
           throw new Error('La variacion de stock no es valida.');
         }
         if (row.approvals?.stock && !isSafeExcelImportNumber(currentStock + stockDelta, { min: 0 })) {
@@ -18422,6 +18453,7 @@ export default function PartySupplyApp() {
                 setExportConfig={setBulkExportConfig}
                 onCreateFixedProduct={handleCreateFixedProduct}
                 onApplyExcelImport={handleExcelProductImport}
+                onResolveExcelImportQuantity={resolveExcelImportAppliedQuantity}
                 onUndoExcelImport={handleUndoExcelProductImport}
                 onCreateExcelProducts={handleCreateExcelProducts}
                 onApplyProductImageImports={handleApplyProductImageImports}

@@ -131,3 +131,18 @@ test('una edicion manual no pisa otro costo al cambiar solo la venta', async () 
   assert.equal(result.price, 250);
   assert.equal('purchasePrice' in state.writes[0].changes, false);
 });
+
+test('una correccion tiene identidad propia y una respuesta perdida no repite sus unidades', async () => {
+  const state = fixture({ loseResponse: true });
+  state.row.supplier_links = recordExcelImportApplication({}, { ...application, stockQuantity: 1 });
+  const reviewed = clone(state.row);
+  const correction = { ...application, signature: `${application.signature}:edit:correccion`, stockQuantity: 12 };
+  const links = recordExcelImportApplication(recordExcelImportApplication(reviewed.supplier_links,
+    { ...application, stockQuantity: 12 }), correction);
+  const options = { client: state.client, product: reviewed,
+    payload: { stock: 16, price: 1430, supplier_links: links }, applications: [application, correction] };
+  assert.equal((await updateExcelImportProduct(options)).stock, 16);
+  assert.equal((await updateExcelImportProduct(options)).stock, 16);
+  assert.equal(state.commits, 1);
+  assert.equal(state.row.price, 1430);
+});

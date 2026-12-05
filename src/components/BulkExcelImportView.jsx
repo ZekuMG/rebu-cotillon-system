@@ -70,6 +70,13 @@ import {
 } from '../utils/excelImportPricing';
 import { normalizeFinalSalePrice } from '../utils/finalSalePrice';
 import { normalizeFinalPurchaseCost } from '../utils/finalPurchaseCost';
+import {
+  beginExcelImportCorrection,
+  buildExcelImportApplications,
+  getExcelImportCorrectionQuantity,
+  getExcelImportPendingStockDelta,
+  getExcelImportSourceSignature,
+} from '../utils/excelImportCorrections';
 
 const FIELD_KEYS = ['stock', 'cost', 'price'];
 const MAX_EXCEL_IMPORT_FILE_SIZE_BYTES = 5 * 1024 * 1024;
@@ -275,10 +282,7 @@ const getRowBaseErrors = (entry, _product) => {
 
 const getStockUnit = (product) => (product?.product_type === 'weight' ? 'g' : 'u.');
 const getStockDelta = calculateExcelImportStockDelta;
-const getRowImportSignature = (row) => buildExcelImportRowSignature({
-  fileFingerprint: row?.entry?.fileFingerprint,
-  rowNumber: row?.entry?.rowNumber,
-});
+const getRowImportSignature = (row) => row?.correctionSignature || getExcelImportSourceSignature(row);
 
 const getProductReviewState = (product) => product ? {
   id: String(product.id ?? ''),
@@ -379,11 +383,12 @@ const getRowStatus = (row) => {
 const isFieldEligible = (row, field) => {
   if (!row.product || row.applied) return false;
   if (field === 'stock') {
-    const stockDelta = getStockDelta(row.entry);
+    const stockDelta = getExcelImportPendingStockDelta(row);
     return Number(row.entry.quantity || 0) > 0
       && Number(row.entry.multiplier ?? 1) >= 0
       && stockDelta !== 0
-      && isSafeExcelImportNumber(stockDelta);
+      && isSafeExcelImportNumber(stockDelta)
+      && isSafeExcelImportNumber(Number(row.product.stock || 0) + stockDelta, { min: 0 });
   }
   if (field === 'cost') return Number(row.entry.cost || 0) > 0 && Number(row.product.purchasePrice || 0) !== Number(row.entry.cost || 0);
   if (field === 'price') return Number(row.entry.salePrice || 0) > 0 && Number(row.product.price || 0) !== Number(row.entry.salePrice || 0);
@@ -446,7 +451,7 @@ const isRowApplicable = (row) => canApplyExcelImportRow({
   ),
 });
 
-const restoreConsolidationForRow = (currentRows, rowId) => {
+const restoreConsolidationForRow = (currentRows, rowId, { forUndo = false } = {}) => {
   const leader = currentRows.find((row) => (
     row.consolidation?.originalRows?.some((item) => String(item.id) === String(rowId))
   ));
@@ -455,10 +460,13 @@ const restoreConsolidationForRow = (currentRows, rowId) => {
   return currentRows.map((row) => {
     const original = originals.get(String(row.id));
     if (!original) return row;
+    const product = leader.applied ? leader.product : row.product;
+    const applied = !forUndo && Boolean(product && productHasExcelImportApplication(product, getExcelImportSourceSignature({ entry: original.entry })));
     return {
       ...row,
+      product,
       entry: original.entry,
-      approvals: original.approvals,
+      approvals: applied ? { stock: false, cost: false, price: false } : original.approvals,
       errors: original.errors,
       hasChanges: original.hasChanges,
       reviewedProductState: original.reviewedProductState,
@@ -466,7 +474,7 @@ const restoreConsolidationForRow = (currentRows, rowId) => {
       excludedFromApply: original.excludedFromApply,
       consolidatedInto: null,
       consolidation: null,
-      applied: false,
+      applied,
     };
   });
 };
@@ -557,11 +565,13 @@ export default function BulkExcelImportView({
   onApplyImport,
   onUndoImport,
   onCreateProducts,
+  onResolveAppliedQuantity,
 }) {
   const fileInputRef = useRef(null);
   const parseRequestRef = useRef(0);
   const mountedRef = useRef(true);
   const saveRequestRef = useRef(0);
+  const quantityRecoveryRequestsRef = useRef(new Set());
   const createDialogRef = useRef(null);
   const createDialogCloseRef = useRef(null);
   const previousFocusedElementRef = useRef(null);
@@ -741,12 +751,34 @@ export default function BulkExcelImportView({
             : row.approvals,
           reviewedProductState: nextReviewState,
           reviewInvalidated: Boolean(row.reviewInvalidated || invalidateReview),
-          applied: hasDurableSignature ? rebuilt.applied : Boolean(row.applied),
+          applied: hasDurableSignature
+            ? productHasExcelImportApplication(product, getRowImportSignature(row))
+            : Boolean(row.applied),
         };
       });
       return changed ? nextRows : currentRows;
     });
   }, [findProductForEntry, inventory, inventoryById, isDraftHydrated]);
+
+  useEffect(() => {
+    if (!onResolveAppliedQuantity) return;
+    rows.forEach((row) => {
+      if (!row.correctionSignature || !row.stockCorrectionEdited || getExcelImportCorrectionQuantity(row) !== null
+        || quantityRecoveryRequestsRef.current.has(row.correctionSignature)) return;
+      quantityRecoveryRequestsRef.current.add(row.correctionSignature);
+      Promise.resolve().then(() => onResolveAppliedQuantity(row.product.id, getExcelImportSourceSignature(row)))
+        .then((quantity) => {
+          if (typeof quantity !== 'number' || !isSafeExcelImportNumber(quantity, { min: 0 })) {
+            throw new Error('No se pudo recuperar la cantidad ingresada de esta fila desde su historial. Actualiza los datos y volve a revisar el Excel.');
+          }
+          if (!mountedRef.current) return;
+          setRows((current) => current.map((item) => item.id === row.id && item.correctionSignature === row.correctionSignature
+            ? { ...item, recoveredStockQuantity: quantity } : item));
+        }).catch((error) => {
+          if (mountedRef.current) setFileError(error.message || 'No se pudo recuperar la cantidad ingresada.');
+        });
+    });
+  }, [onResolveAppliedQuantity, rows]);
 
   const lastMarginRef = useRef(marginPercent);
   useEffect(() => {
@@ -767,7 +799,7 @@ export default function BulkExcelImportView({
       }, index);
       const nextRow = {
         ...rebuilt,
-        ...row,
+        ...(marginChanged ? beginExcelImportCorrection(row) : row),
         entry: nextEntry,
         errors: rebuilt.errors,
         hasChanges: rebuilt.hasChanges,
@@ -806,7 +838,7 @@ export default function BulkExcelImportView({
       }, index);
       return {
         ...rebuilt,
-        ...row,
+        ...beginExcelImportCorrection(row),
         entry: nextEntry,
         errors: rebuilt.errors,
         hasChanges: rebuilt.hasChanges,
@@ -1485,18 +1517,18 @@ export default function BulkExcelImportView({
             nextEntry.multiplierInput = value;
           }
         }
+        const rebuilt = buildReviewRow({
+          entry: nextEntry,
+          product: row.product,
+          duplicateOptions: row.duplicateOptions,
+          duplicateResolved: row.duplicateResolved,
+          linkedByExcelAlias: row.linkedByExcelAlias,
+        }, index);
         const nextRow = {
-          ...buildReviewRow(
-            {
-              entry: nextEntry,
-              product: row.product,
-              duplicateOptions: row.duplicateOptions,
-              duplicateResolved: row.duplicateResolved,
-              linkedByExcelAlias: row.linkedByExcelAlias,
-            },
-            index,
-          ),
-          id: row.id,
+          ...beginExcelImportCorrection(row, field === 'quantity' || field === 'multiplier'),
+          entry: nextEntry,
+          errors: rebuilt.errors,
+          hasChanges: rebuilt.hasChanges,
           assignmentQuery: row.assignmentQuery,
           changeProductMode: row.changeProductMode,
           manualAssigned: row.manualAssigned,
@@ -1505,7 +1537,6 @@ export default function BulkExcelImportView({
           productCleared: row.productCleared,
           isAssociated: row.isAssociated,
           sourceRowId: row.sourceRowId,
-          applied: row.applied,
           reviewedProductState: getProductReviewState(row.product),
           reviewInvalidated: row.reviewInvalidated,
           excludedFromApply: row.excludedFromApply,
@@ -1769,6 +1800,7 @@ export default function BulkExcelImportView({
       rowNumber: row.entry.rowNumber,
       code: row.entry.code,
       description: row.entry.description,
+      stockQuantity: row.approvals.stock ? getStockDelta(row.entry) : 0,
     }));
     setRows((prev) => prev.map((row, index) => {
       if (!plan.sourceRows.some((source) => source.id === row.id)) return row;
@@ -1842,7 +1874,7 @@ export default function BulkExcelImportView({
         barcode: row.product.barcode || '',
       };
       const after = {
-        stock: row.approvals.stock ? before.stock + getStockDelta(row.entry) : before.stock,
+        stock: row.approvals.stock ? before.stock + getExcelImportPendingStockDelta(row) : before.stock,
         cost: row.approvals.cost ? Number(row.entry.cost || 0) : before.cost,
         price: row.approvals.price ? Number(row.entry.salePrice || 0) : before.price,
         barcode: hasBarcodeAssignmentChange(row) ? row.entry.code : before.barcode,
@@ -1868,17 +1900,16 @@ export default function BulkExcelImportView({
           description: source.description,
           rowNumber: source.rowNumber,
         })) || null,
-        importApplication: {
-          signature: getRowImportSignature(row),
-          fileFingerprint: row.entry.fileFingerprint,
-          rowNumber: row.entry.rowNumber,
-          code: row.entry.code,
-          description: row.entry.description,
-        },
-        importApplications: row.consolidation?.sourceRows || null,
+        importApplication: buildExcelImportApplications(row)[0],
+        importApplications: row.consolidation?.sourceRows || buildExcelImportApplications(row),
+        stockCorrection: row.correctionSignature && row.approvals.stock ? {
+          signature: getExcelImportSourceSignature(row),
+          appliedQuantity: getExcelImportCorrectionQuantity(row),
+          targetQuantity: getStockDelta(row.entry),
+        } : null,
         consolidatedRows: row.consolidation?.sourceRows?.map((source) => source.rowNumber) || null,
         approvals: row.approvals,
-        quantity: getStockDelta(row.entry),
+        quantity: getExcelImportPendingStockDelta(row),
         importedQuantity: Number(row.entry.quantity || 0),
         multiplier: Number(row.entry.multiplier ?? 1),
         before,
@@ -1990,7 +2021,7 @@ export default function BulkExcelImportView({
       setRows((prev) => {
         const consolidatedIds = new Set(prev.filter((row) => row.consolidation).map((row) => String(row.id)));
         const restoredRows = undoneIds.size > 0
-          ? [...undoneIds].reduce((current, rowId) => restoreConsolidationForRow(current, rowId), prev)
+          ? [...undoneIds].reduce((current, rowId) => restoreConsolidationForRow(current, rowId, { forUndo: true }), prev)
           : prev;
         return restoredRows.map((row) => {
           if (!undoneIds.has(row.id)) return row;
@@ -2423,11 +2454,11 @@ export default function BulkExcelImportView({
                   ? null
                   : productRows.find((targetRow) => targetRow.id === activeTargetId) || row;
                 const canSumDuplicates = row.duplicateOptions ? areDuplicatePricesEqual(row.duplicateOptions) : false;
-                const stockDelta = getStockDelta(row.entry);
+                const stockDelta = getExcelImportPendingStockDelta(row);
                 const stockUnit = getStockUnit(row.product);
                 const stockAfter = row.product ? Number(row.product.stock || 0) + stockDelta : stockDelta;
                 const activeCandidates = activeReviewRow ? getProductCandidates(activeReviewRow) : [];
-                const activeStockDelta = activeReviewRow ? getStockDelta(activeReviewRow.entry) : 0;
+                const activeStockDelta = activeReviewRow ? getExcelImportPendingStockDelta(activeReviewRow) : 0;
                 const activeStockUnit = activeReviewRow ? getStockUnit(activeReviewRow.product) : 'u.';
                 const activeStockAfter = activeReviewRow?.product
                   ? Number(activeReviewRow.product.stock || 0) + activeStockDelta
@@ -2756,13 +2787,13 @@ export default function BulkExcelImportView({
                             onToggle={() => toggleApproval(activeReviewRow.id, 'stock')}
                             before={`${Number(activeReviewRow.product.stock || 0).toLocaleString('es-AR')} ${activeStockUnit}`}
                             after={`${activeStockAfter.toLocaleString('es-AR')} ${activeStockUnit}`}
-                            delta={`+${activeStockDelta.toLocaleString('es-AR')} ${activeStockUnit}`}
+                            delta={`${activeStockDelta > 0 ? '+' : ''}${activeStockDelta.toLocaleString('es-AR')} ${activeStockUnit}`}
                             multiplierControl={
                               <QuantityMultiplierControl
                                 quantity={activeReviewRow.entry.quantity}
                                 multiplier={activeReviewRow.entry.multiplierInput ?? activeReviewRow.entry.multiplier}
                                 unit={activeStockUnit}
-                                stockDelta={activeStockDelta}
+                                stockDelta={getStockDelta(activeReviewRow.entry)}
                                 compact
                                 onChange={(value) => updateRowEntryValue(activeReviewRow.id, 'multiplier', value)}
                               />
@@ -2835,7 +2866,7 @@ export default function BulkExcelImportView({
                             quantity={row.entry.quantity}
                             multiplier={row.entry.multiplierInput ?? row.entry.multiplier}
                             unit="u./g"
-                            stockDelta={stockDelta}
+                            stockDelta={getStockDelta(row.entry)}
                             onChange={(value) => updateRowEntryValue(row.id, 'multiplier', value)}
                           />
                         </div>
@@ -2849,13 +2880,13 @@ export default function BulkExcelImportView({
                           onToggle={() => toggleApproval(row.id, 'stock')}
                           before={row.product ? `${Number(row.product.stock || 0).toLocaleString('es-AR')} ${stockUnit}` : '--'}
                           after={`${stockAfter.toLocaleString('es-AR')} ${stockUnit}`}
-                          delta={`+${stockDelta.toLocaleString('es-AR')} ${stockUnit}`}
+                          delta={`${stockDelta > 0 ? '+' : ''}${stockDelta.toLocaleString('es-AR')} ${stockUnit}`}
                           multiplierControl={
                             <QuantityMultiplierControl
                               quantity={row.entry.quantity}
                               multiplier={row.entry.multiplierInput ?? row.entry.multiplier}
                               unit={stockUnit}
-                              stockDelta={stockDelta}
+                              stockDelta={getStockDelta(row.entry)}
                               compact
                               onChange={(value) => updateRowEntryValue(row.id, 'multiplier', value)}
                             />
@@ -2895,7 +2926,7 @@ export default function BulkExcelImportView({
                         {associatedRows.map((associatedRow) => {
                           const associatedCandidates = getProductCandidates(associatedRow);
                           const associatedStatus = getRowStatus(associatedRow);
-                          const associatedStockDelta = getStockDelta(associatedRow.entry);
+                          const associatedStockDelta = getExcelImportPendingStockDelta(associatedRow);
                           const associatedStockUnit = getStockUnit(associatedRow.product);
                           const associatedStockAfter = associatedRow.product
                             ? Number(associatedRow.product.stock || 0) + associatedStockDelta
@@ -3036,14 +3067,14 @@ export default function BulkExcelImportView({
                                       onToggle={() => toggleApproval(associatedRow.id, 'stock')}
                                       before={`${Number(associatedRow.product.stock || 0).toLocaleString('es-AR')} ${associatedStockUnit}`}
                                       after={`${associatedStockAfter.toLocaleString('es-AR')} ${associatedStockUnit}`}
-                                      delta={`+${associatedStockDelta.toLocaleString('es-AR')} ${associatedStockUnit}`}
+                                      delta={`${associatedStockDelta > 0 ? '+' : ''}${associatedStockDelta.toLocaleString('es-AR')} ${associatedStockUnit}`}
                                       compact
                                       multiplierControl={
                                         <QuantityMultiplierControl
                                           quantity={associatedRow.entry.quantity}
                                           multiplier={associatedRow.entry.multiplierInput ?? associatedRow.entry.multiplier}
                                           unit={associatedStockUnit}
-                                          stockDelta={associatedStockDelta}
+                                          stockDelta={getStockDelta(associatedRow.entry)}
                                           compact
                                           onChange={(value) => updateRowEntryValue(associatedRow.id, 'multiplier', value)}
                                         />
@@ -3711,6 +3742,7 @@ function CompactReviewSummary({
         <CompactErrorHelp errors={activeRow.errors} />
       )}
 
+
       {activeRow?.reviewInvalidated && (
         <p role="status" className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[10px] font-bold text-amber-800">
           Este producto cambio desde la ultima revision. Volve a marcar los campos que quieras aplicar.
@@ -3730,7 +3762,7 @@ function buildCompactChangeSummaries(row) {
   if (!row.product) return [];
   const summaries = [];
   const unit = getStockUnit(row.product);
-  const stockDelta = getStockDelta(row.entry);
+  const stockDelta = getExcelImportPendingStockDelta(row);
   const hasError = (error) => row.errors.includes(error);
   const hasQuantityError = hasError('Cantidad vacia o cero');
   const hasMultiplierError = hasError('Multiplicador invalido');
@@ -3758,13 +3790,13 @@ function buildCompactChangeSummaries(row) {
       quantity: row.entry.quantity,
       multiplier: row.entry.multiplierInput ?? row.entry.multiplier,
       unit,
-      stockDelta,
+      stockDelta: getStockDelta(row.entry),
       before: `${Number(row.product.stock || 0).toLocaleString('es-AR')} ${unit}`,
       after: `${(Number(row.product.stock || 0) + stockDelta).toLocaleString('es-AR')} ${unit}`,
       delta: stockEligible
         ? stockDelta === 0
           ? `0 ${unit} (sin sumar)`
-          : `+${stockDelta.toLocaleString('es-AR')} ${unit}`
+          : `${stockDelta > 0 ? '+' : ''}${stockDelta.toLocaleString('es-AR')} ${unit}`
         : 'Sin cambio',
     });
   }

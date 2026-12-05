@@ -184,6 +184,7 @@ export default function BulkEditorView({
   setExportConfig,
   onCreateFixedProduct,
   onApplyExcelImport,
+  onResolveExcelImportQuantity,
   onUndoExcelImport,
   onCreateExcelProducts,
   onApplyProductImageImports,
@@ -6626,6 +6627,7 @@ export default function BulkEditorView({
             canCreateInventory={canCreateInventory}
             canEditInventory={canEditInventory}
             onApplyImport={onApplyExcelImport}
+            onResolveAppliedQuantity={onResolveExcelImportQuantity}
             onUndoImport={onUndoExcelImport}
             onCreateProducts={onCreateExcelProducts}
           />

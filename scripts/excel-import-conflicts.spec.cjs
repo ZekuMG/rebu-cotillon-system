@@ -95,6 +95,14 @@ test('importador identifica, navega y consolida filas del mismo producto', async
   await expect(firstRow.getByText('Aplicado', { exact: true })).toBeVisible();
   await notificationClose.click();
 
+  await firstRow.locator('.excel-target-list button').first().click();
+  await firstRow.getByTitle('Editar equivalencia de stock', { exact: true }).fill('2');
+  await expect(firstRow.locator('.excel-compact-change-blue')).toContainText('+2 u.');
+  await firstRow.locator('.excel-compact-change-blue').getByRole('button', { name: 'Confirmar', exact: true }).click();
+  await firstRow.getByRole('button', { name: 'Aplicar', exact: true }).click();
+  await notificationClose.click();
+  await expect(firstRow.getByText('Aplicado', { exact: true })).toBeVisible();
+
   page.once('dialog', (dialog) => dialog.accept());
   await page.locator('input[type="file"]').setInputFiles(workbookPath);
   await expect(page.locator('.excel-result-select select').locator('option[value="applicable"]')).toContainText('Por aplicar (0)');
