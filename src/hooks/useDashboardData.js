@@ -1,5 +1,6 @@
 // src/hooks/useDashboardData.js
 import { useCallback, useMemo } from 'react';
+import useCalendarDay from './useCalendarDay';
 import { PAYMENT_METHODS } from '../data';
 import { buildDashboardTransactionSummary } from '../utils/dashboardAggregations';
 import { getPaymentMethodTotals } from '../utils/paymentBreakdown';
@@ -12,6 +13,7 @@ import {
   getItemRevenue,
   getLiveProduct,
   makeDashboardRange,
+  parseMetricDate,
   normalizeText,
 } from '../utils/salesMetricsCore';
 
@@ -33,13 +35,18 @@ export default function useDashboardData({
   transactions, 
   dailyLogs, 
   inventory, 
-  globalFilter, 
+  globalFilter,
+  rangeMode,
   rankingMode, 
   rankingCriteria, 
   expenses = [] 
 }) {
   const lookups = useMemo(() => buildInventoryLookups(inventory || []), [inventory]);
-  const dashboardRange = useMemo(() => makeDashboardRange(globalFilter), [globalFilter]);
+  const calendarDay = useCalendarDay();
+  const dashboardRange = useMemo(
+    () => makeDashboardRange(globalFilter, parseMetricDate(calendarDay), rangeMode),
+    [globalFilter, rangeMode, calendarDay],
+  );
   const salesDataset = useMemo(() => {
     return buildSalesDataset({
       transactions,
@@ -285,13 +292,7 @@ export default function useDashboardData({
   }, [inventory]);
 
   const getEmptyStateMessage = () => {
-    switch (globalFilter) {
-      case 'day': return 'Sin ventas hoy';
-      case 'week': return 'Sin ventas esta semana';
-      case 'month': return 'Sin ventas en los últimos 30 días';
-      case 'year': return 'Sin ventas en los últimos 12 meses';
-      default: return 'Sin datos';
-    }
+    return globalFilter === 'day' ? 'Sin ventas hoy' : `Sin ventas en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
   };
 
   return {
@@ -301,6 +302,7 @@ export default function useDashboardData({
     rankingStats, 
     lowStockProducts, 
     expiringProducts, 
+    dashboardRange,
     getEmptyStateMessage, 
     expenseStats, 
     filteredData, 

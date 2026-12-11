@@ -17,12 +17,12 @@ const getPaymentBarStyle = (methodId) => (
   PAYMENT_BAR_STYLES[methodId] || { bar: '#60a5fa', glow: 'rgba(96, 165, 250, 0.3)' }
 );
 
-export const PaymentBreakdown = ({ paymentStats, totalGross, globalFilter }) => {
+export const PaymentBreakdown = ({ paymentStats, totalGross, periodLabel = 'Hoy' }) => {
   return (
     <div className="bg-white px-4 py-3.5 rounded-lg shadow-sm border h-full min-h-0 flex flex-col overflow-visible">
       <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 mb-3 shrink-0">
         <DollarSign size={16} className="text-green-500" />
-        Metodos de Pago ({globalFilter === 'day' ? 'Hoy' : globalFilter === 'week' ? 'Semana' : globalFilter === 'year' ? 'Año' : 'Mes'})
+        Métodos de Pago · {periodLabel}
       </h3>
       <div className="custom-scrollbar -mx-1 space-y-2 overflow-y-auto overflow-x-visible px-1 pr-2">
         {paymentStats.map((m) => {

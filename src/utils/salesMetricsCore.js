@@ -108,18 +108,69 @@ export const makeMetricsRange = (filters = {}) => {
   return { start: startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS)), end: todayEnd, label: 'Ultimos 30 dias' };
 };
 
-export const makeDashboardRange = (globalFilter = 'day') => {
-  const now = new Date();
+export const normalizeDashboardRangeMode = (value) => value === 'calendar' ? 'calendar' : 'rolling';
+
+const startOfCalendarWeek = (date) => {
+  const start = startOfDay(date);
+  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  return start;
+};
+
+const formatDashboardRangeDate = (date, options) => (
+  new Intl.DateTimeFormat('es-AR', options).format(date).replace(/\./g, '')
+);
+
+const formatDashboardRangeLabel = (start, end) => {
+  const sameYear = start.getFullYear() === end.getFullYear();
+  const sameMonth = sameYear && start.getMonth() === end.getMonth();
+  const endLabel = formatDashboardRangeDate(end, { day: 'numeric', month: 'short', year: 'numeric' });
+  if (sameMonth && start.getDate() === end.getDate()) return endLabel;
+
+  const startOptions = sameMonth
+    ? { day: 'numeric' }
+    : sameYear
+      ? { day: 'numeric', month: 'short' }
+      : { day: 'numeric', month: 'short', year: 'numeric' };
+  return `${formatDashboardRangeDate(start, startOptions)} al ${endLabel}`;
+};
+
+export const makeDashboardRange = (globalFilter = 'day', now = new Date(), rangeMode = 'rolling') => {
   const todayStart = startOfDay(now);
-  const todayEnd = endOfDay(now);
+  const end = endOfDay(now);
+  const mode = normalizeDashboardRangeMode(rangeMode);
+  let start = todayStart;
+  let label = 'Hoy';
+  let shortLabel = label;
 
-  if (globalFilter === 'day') return { start: todayStart, end: todayEnd, label: 'Hoy' };
-  if (globalFilter === 'week') return { start: startOfDay(new Date(todayStart.getTime() - 6 * DAY_MS)), end: todayEnd, label: 'Ultimos 7 dias' };
-  if (globalFilter === 'month') return { start: startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS)), end: todayEnd, label: 'Ultimos 30 dias' };
+  if (globalFilter !== 'day') {
+    if (mode === 'calendar') {
+      if (globalFilter === 'week') {
+        start = startOfCalendarWeek(now);
+        label = 'Semana calendario';
+        shortLabel = 'Semana actual';
+      } else if (globalFilter === 'month') {
+        start = new Date(now.getFullYear(), now.getMonth(), 1);
+        label = 'Mes calendario';
+        shortLabel = 'Mes actual';
+      } else {
+        start = new Date(now.getFullYear(), 0, 1);
+        label = 'Año calendario';
+        shortLabel = 'Año actual';
+      }
+    } else if (globalFilter === 'week') {
+      start = startOfDay(new Date(todayStart.getTime() - 6 * DAY_MS));
+      shortLabel = '7 días';
+    } else if (globalFilter === 'month') {
+      start = startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS));
+      shortLabel = '30 días';
+    } else {
+      start = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+      shortLabel = '12 meses';
+    }
+    if (mode === 'rolling') label = `Últimos ${shortLabel}`;
+  }
 
-  const annualStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
-  annualStart.setHours(0, 0, 0, 0);
-  return { start: annualStart, end: todayEnd, label: 'Ultimos 12 meses' };
+  return { start, end, label, shortLabel, mode, rangeLabel: formatDashboardRangeLabel(start, end) };
 };
 
 export const makePreviousRange = (range) => {

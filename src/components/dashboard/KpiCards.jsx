@@ -55,26 +55,16 @@ const KpiRefreshControl = ({
   ) : null
 );
 
-export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, currentUser, setTempOpeningBalance, setIsOpeningBalanceModalOpen, globalFilter, expenses = [], onOpenExpenseModal, isRefreshing = false, isStale = false, isRefreshBlocked = false, refreshError = '', onRefreshData }) => {
+export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, currentUser, setTempOpeningBalance, setIsOpeningBalanceModalOpen, dashboardRange, expenses = [], onOpenExpenseModal, isRefreshing = false, isStale = false, isRefreshBlocked = false, refreshError = '', onRefreshData }) => {
   const canManageExpenses = hasPermission(currentUser, 'extras.expenses.manage');
   const canManageRegister = hasPermission(currentUser, 'register.manage');
   const canViewProfit = hasPermission(currentUser, 'metrics.viewProfit');
   const isNetNegative = Number(kpiStats.net || 0) < 0;
-  const getPeriodText = (prefix) => {
-    if (globalFilter === 'day') return `${prefix} del Dia`;
-    if (globalFilter === 'week') return `${prefix} Semanal`;
-    if (globalFilter === 'year') return `${prefix} Anual`;
-    return `${prefix} Mensual`;
-  };
+  const getPeriodText = (prefix) => `${prefix} · ${dashboardRange?.shortLabel || 'Hoy'}`;
 
   // Cálculo local del total de gastos para la tarjeta
   const totalExpenses = expenses.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
-  const refreshLabel = `datos de ${{
-    day: 'hoy',
-    week: 'esta semana',
-    month: 'este mes',
-    year: 'este año',
-  }[globalFilter] || 'hoy'}`;
+  const refreshLabel = `datos de ${(dashboardRange?.label || 'hoy').toLocaleLowerCase('es-AR')}`;
 
   switch (widgetKey) {
     case 'sales':

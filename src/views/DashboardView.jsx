@@ -27,13 +27,22 @@ import {
 } from '../components/dashboard';
 import { FancyPrice } from '../components/FancyPrice';
 import { formatTimeAR, isTestRecord } from '../utils/helpers'; // ✨ Importado el escudo anti-test
-import { parseMetricDate } from '../utils/salesMetricsCore';
+import { normalizeDashboardRangeMode, parseMetricDate } from '../utils/salesMetricsCore';
 
 const DEFAULT_BOTTOM_ORDER = ['payments', 'topProducts', 'lowStock', 'financialActivity'];
 const DEFAULT_TOP_ORDER = ['sales', 'revenue', 'net', 'opening', 'average', 'expenses'];
 const DASHBOARD_FEED_BATCH = 50;
 const RETIRED_BOTTOM_WIDGETS = new Set(['chart', 'expirations', 'systemLogs']);
 const BOTTOM_WIDGETS = new Set(DEFAULT_BOTTOM_ORDER);
+const DASHBOARD_RANGE_MODE_STORAGE_KEY = 'rebu_dashboard_range_mode_v1';
+
+const getStoredDashboardRangeMode = () => {
+  try {
+    return normalizeDashboardRangeMode(window.localStorage.getItem(DASHBOARD_RANGE_MODE_STORAGE_KEY));
+  } catch {
+    return 'rolling';
+  }
+};
 
 const resolveActivityDate = (record = {}) => {
   const directDate =
@@ -158,6 +167,7 @@ export default function DashboardView({
   const availableDashboardFilters = useMemo(() => getAllowedDashboardFilters(currentUser), [currentUser]);
 
   const [globalFilter, setGlobalFilter] = useState(availableDashboardFilters[0] || 'day');
+  const [rangeMode, setRangeMode] = useState(getStoredDashboardRangeMode);
   const [rankingMode, setRankingMode] = useState('products');
   const [rankingCriteria, setRankingCriteria] = useState('revenue');
   const [visibleActivityCount, setVisibleActivityCount] = useState(DASHBOARD_FEED_BATCH);
@@ -177,6 +187,14 @@ export default function DashboardView({
       setGlobalFilter(availableDashboardFilters[0]);
     }
   }, [availableDashboardFilters, globalFilter]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DASHBOARD_RANGE_MODE_STORAGE_KEY, rangeMode);
+    } catch {
+      // El selector funciona aunque no se pueda conservar la preferencia.
+    }
+  }, [rangeMode]);
 
   const [widgetOrder, setWidgetOrder] = useState(() => {
     const saved = safeParseDashboardOrder(localStorage.getItem('party_dashboard_order_bottom'));
@@ -248,6 +266,7 @@ export default function DashboardView({
     rankingStats,
     lowStockProducts,
     expiringProducts,
+    dashboardRange,
     getEmptyStateMessage,
     filteredData,       
     filteredExpenses,  
@@ -256,10 +275,15 @@ export default function DashboardView({
     dailyLogs: cleanDailyLogs, 
     inventory: cleanInventory, 
     globalFilter,
+    rangeMode,
     rankingMode, 
     rankingCriteria,
     expenses: cleanExpenses 
   });
+
+  const emptyActivityMessage = globalFilter === 'day'
+    ? 'Sin movimientos hoy'
+    : `Sin movimientos en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
 
   const combinedActivity = useMemo(() => {
     const sales = (filteredData || []).map((t) => {
@@ -349,7 +373,7 @@ export default function DashboardView({
 
   useEffect(() => {
     setIsActivityDateMenuOpen(false);
-  }, [globalFilter]);
+  }, [globalFilter, rangeMode]);
 
   useEffect(() => {
     setVisibleLogsCount(DASHBOARD_FEED_BATCH);
@@ -426,7 +450,7 @@ export default function DashboardView({
   const renderWidgetContent = (widgetKey) => {
     switch (widgetKey) {
       case 'payments':
-        return <PaymentBreakdown paymentStats={paymentStats} totalGross={kpiStats.gross} globalFilter={globalFilter} />;
+        return <PaymentBreakdown paymentStats={paymentStats} totalGross={kpiStats.gross} periodLabel={dashboardRange.shortLabel} />;
       case 'topProducts':
         return (
           <TopRanking 
@@ -508,7 +532,7 @@ export default function DashboardView({
                       title={globalFilter === 'day' ? 'Actividad de hoy' : 'Saltar a una fecha'}
                     >
                       <CalendarDays size={10} />
-                      {{ day: 'Hoy', week: 'Semana', month: 'Mes', year: 'Año' }[globalFilter]}
+                      {dashboardRange.shortLabel}
                       {globalFilter !== 'day' && activityDateOptions.length > 0 ? <ChevronDown size={10} /> : null}
                     </button>
                     {isActivityDateMenuOpen && globalFilter !== 'day' ? (
@@ -639,7 +663,7 @@ export default function DashboardView({
                     ) : (
                       <div className="flex flex-col items-center justify-center py-8 opacity-50 h-full">
                         <Clock size={32} className="mb-2 text-slate-300" />
-                        <p className="text-xs font-bold text-slate-400 text-center">{{ day: 'Sin movimientos hoy', week: 'Sin movimientos esta semana', month: 'Sin movimientos este mes', year: 'Sin movimientos este año' }[globalFilter]}</p>
+                        <p className="text-xs font-bold text-slate-400 text-center">{emptyActivityMessage}</p>
                       </div>
                     )}
                   </div>
@@ -763,6 +787,9 @@ export default function DashboardView({
           <GlobalTimeSwitch
             globalFilter={globalFilter}
             setGlobalFilter={setGlobalFilter}
+            rangeMode={rangeMode}
+            setRangeMode={setRangeMode}
+            dashboardRange={dashboardRange}
             availableFilters={availableDashboardFilters}
           />
         </div>
@@ -818,7 +845,7 @@ export default function DashboardView({
                     currentUser={currentUser}
                     setTempOpeningBalance={setTempOpeningBalance}
                     setIsOpeningBalanceModalOpen={setIsOpeningBalanceModalOpen}
-                    globalFilter={globalFilter}
+                    dashboardRange={dashboardRange}
                     expenses={filteredExpenses}
                     onOpenExpenseModal={onOpenExpenseModal}
                     isRefreshing={dataState.isLoading}
