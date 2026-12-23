@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   X,
   DollarSign,
@@ -14,6 +14,7 @@ import {
   Plus,
 } from 'lucide-react';
 import AsyncActionButton from '../AsyncActionButton';
+import useDialogFocus from '../../hooks/useDialogFocus';
 import usePendingAction from '../../hooks/usePendingAction';
 import { PAYMENT_METHODS } from '../../data';
 import {
@@ -38,7 +39,9 @@ const getExpenseNote = (expense = {}) =>
 
 const WEEKDAY_LABELS = ['L', 'M', 'M', 'J', 'V', 'S', 'D'];
 
-const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
+const ExpenseDatePicker = ({ id, describedBy, value, onChange, disabled = false }) => {
+  const triggerRef = useRef(null);
+  const calendarRef = useRef(null);
   const containerRef = useRef(null);
   const selectedDate = parseExpenseDateValue(value) || new Date();
   const [isOpen, setIsOpen] = useState(false);
@@ -57,15 +60,12 @@ const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
     const handlePointerDown = (event) => {
       if (!containerRef.current?.contains(event.target)) setIsOpen(false);
     };
-    const handleEscape = (event) => {
-      if (event.key === 'Escape') setIsOpen(false);
-    };
 
+    calendarRef.current?.querySelector('[aria-pressed="true"]')?.focus();
+    calendarRef.current?.scrollIntoView({ block: 'nearest' });
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
     };
   }, [isOpen]);
 
@@ -99,28 +99,51 @@ const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
   const selectDate = (date) => {
     onChange(formatLocalDateInputValue(date));
     setIsOpen(false);
+    triggerRef.current?.focus();
   };
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative" onKeyDown={(event) => {
+      if (event.key === 'Escape' && isOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        setIsOpen(false);
+        triggerRef.current?.focus();
+      }
+      if (!isOpen || !event.target.dataset.calendarDate) return;
+      const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[event.key];
+      if (!offset) return;
+      event.preventDefault();
+      const next = parseExpenseDateValue(event.target.dataset.calendarDate);
+      next.setDate(next.getDate() + offset);
+      if (next > today) return;
+      setVisibleMonth(new Date(next.getFullYear(), next.getMonth(), 1));
+      requestAnimationFrame(() => calendarRef.current?.querySelector(`[data-calendar-date="${formatLocalDateInputValue(next)}"]`)?.focus());
+    }}>
       <button
         type="button"
+        id={id}
+        ref={triggerRef}
         disabled={disabled}
+        aria-describedby={describedBy}
+        aria-controls={isOpen ? `${id}-calendar` : undefined}
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         onClick={() => setIsOpen((current) => !current)}
-        className="flex w-full items-center gap-3 rounded-xl border border-slate-200 bg-white px-3 py-3 text-left font-medium text-slate-700 outline-none transition-colors hover:border-slate-300 focus:ring-2 focus:ring-red-500 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500"
+        className="expense-input expense-date-trigger"
       >
-        <CalendarDays size={18} className="shrink-0 text-slate-400" />
+        <CalendarDays aria-hidden="true" size={18} className="shrink-0 text-slate-400" />
         <span className="flex-1 capitalize tabular-nums">{selectedLabel}</span>
-        <ChevronRight size={16} className={`text-slate-400 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+        <ChevronRight aria-hidden="true" size={16} className={`text-slate-400 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
       </button>
 
       {isOpen && !disabled && (
         <div
+          ref={calendarRef}
+          id={`${id}-calendar`}
           role="dialog"
           aria-label="Elegir fecha del gasto"
-          className="absolute left-0 right-0 z-20 mt-2 rounded-xl border border-slate-200 bg-white p-3 shadow-xl"
+          className="expense-date-calendar absolute left-0 right-0 z-20 mt-2 rounded-lg border border-slate-200 bg-white p-3 shadow-xl"
         >
           <div className="mb-3 flex items-center justify-between">
             <button
@@ -129,7 +152,7 @@ const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
               onClick={() => setVisibleMonth(new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() - 1, 1))}
               className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
             >
-              <ChevronLeft size={17} />
+              <ChevronLeft aria-hidden="true" size={17} />
             </button>
             <p className="text-sm font-bold capitalize text-slate-800">{monthLabel}</p>
             <button
@@ -139,7 +162,7 @@ const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
               onClick={() => setVisibleMonth(nextMonth)}
               className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-30"
             >
-              <ChevronRight size={17} />
+              <ChevronRight aria-hidden="true" size={17} />
             </button>
           </div>
 
@@ -161,6 +184,8 @@ const ExpenseDatePicker = ({ value, onChange, disabled = false }) => {
                   key={day}
                   type="button"
                   disabled={isFuture}
+                  data-calendar-date={formatLocalDateInputValue(date)}
+                  aria-label={date.toLocaleDateString('es-AR', { day: 'numeric', month: 'long', year: 'numeric' })}
                   aria-pressed={isSelected}
                   aria-current={isToday ? 'date' : undefined}
                   onClick={() => selectDate(date)}
@@ -200,6 +225,9 @@ export const ExpenseModal = ({
   readOnly = false,
 }) => {
   const { isPending, runAction } = usePendingAction();
+  const dialogRef = useRef(null);
+  const busyRef = useRef(false);
+  const fieldId = useId();
   const isEditMode = mode === 'edit' && initialExpense;
   const actionKey = isEditMode ? 'expense-modal-edit' : 'expense-modal-save';
   const [amount, setAmount] = useState('');
@@ -286,6 +314,9 @@ export const ExpenseModal = ({
     )));
   };
 
+  busyRef.current = isSaving;
+  useDialogFocus(dialogRef, onClose, busyRef, isOpen);
+
   if (!isOpen) return null;
 
   const handleSubmit = async () => {
@@ -312,181 +343,108 @@ export const ExpenseModal = ({
   const FormIcon = modalCopy.Icon;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-      <div role="dialog" aria-modal="true" aria-labelledby="expense-modal-title" className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="bg-red-50 px-6 py-4 border-b border-red-100 flex justify-between items-center">
-          <div className="flex items-center gap-2 text-red-700">
-            <div className="bg-red-100 p-2 rounded-lg">
-              <FormIcon size={20} />
-            </div>
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 backdrop-blur-sm p-2 sm:p-4">
+      <div ref={dialogRef} role="dialog" tabIndex={-1} aria-modal="true" aria-labelledby={`${fieldId}-title`} className="record-dialog expense-form-dialog">
+        <div className="expense-form-header">
+          <div className="flex items-center gap-2">
+            <FormIcon size={18} aria-hidden="true" />
             <div>
-              <h3 id="expense-modal-title" className="font-bold text-lg leading-tight">{modalCopy.title}</h3>
-              <p className="text-[10px] uppercase font-bold opacity-70">{modalCopy.eyebrow}</p>
+              <h3 id={`${fieldId}-title`}>{modalCopy.title}</h3>
+              <p>{modalCopy.eyebrow}</p>
             </div>
           </div>
-          <button aria-label="Cerrar gasto" disabled={isSaving} onClick={onClose} className="text-slate-400 hover:text-slate-600 transition-colors disabled:cursor-wait disabled:opacity-40">
-            <X size={24} />
+          <button type="button" aria-label="Cerrar gasto" disabled={isSaving} onClick={onClose}>
+            <X size={18} aria-hidden="true" />
           </button>
         </div>
 
         <form onSubmit={(event) => {
           event.preventDefault();
           void runAction(actionKey, handleSubmit);
-        }} className="p-6 space-y-5 overflow-y-auto">
-          {readOnly && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-bold text-amber-700">
-              No tenes permiso para editar gastos.
-            </div>
-          )}
-
-          <div>
-            <label htmlFor="expense-amount" className="block text-xs font-bold text-slate-500 uppercase mb-1.5 ml-1">Monto del Gasto *</label>
-            <div className="relative">
-              <DollarSign className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-              <input
-                id="expense-amount"
-                type="number"
-                step="0.01"
-                min="0.01"
-                autoFocus={!readOnly}
-                required
-                disabled={controlsDisabled}
-                className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-xl font-bold text-slate-800 focus:ring-2 focus:ring-red-500 focus:bg-white outline-none transition-all placeholder:text-slate-300 disabled:cursor-not-allowed disabled:text-slate-500"
-                placeholder="0.00"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1.5 ml-1 block text-xs font-bold uppercase text-slate-500">Fecha del Gasto *</label>
-            <ExpenseDatePicker
-              value={expenseDate}
-              onChange={setExpenseDate}
-              disabled={controlsDisabled}
-            />
-            <p className="ml-1 mt-1 text-[10px] font-medium text-slate-400">
-              Define el dia al que se imputara en historial y metricas.
-            </p>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5 ml-1">Categoria *</label>
-            <div className="relative">
-              <Tag className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-              <select
-                disabled={controlsDisabled}
-                className="w-full pl-10 pr-4 py-3 bg-white border border-slate-200 rounded-xl font-medium text-slate-700 focus:ring-2 focus:ring-red-500 outline-none appearance-none disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500"
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-              >
-                {EXPENSE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>{cat}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <fieldset className="min-w-0 space-y-2" disabled={controlsDisabled}>
-            <legend className="mb-1.5 ml-1 text-xs font-bold uppercase text-slate-500">Origen del Dinero *</legend>
-            {paymentLines.map((line, index) => (
-              <div key={index} className="flex items-center gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <CreditCard className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-                  <select
-                    aria-label={`Método de pago ${index + 1}`}
-                    className="w-full rounded-xl border border-slate-200 bg-white py-3 pl-10 pr-3 text-sm font-medium text-slate-700 outline-none focus:ring-2 focus:ring-red-500 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500"
-                    value={line.method}
-                    onChange={(e) => updatePaymentLine(index, 'method', e.target.value)}
-                  >
-                    {PAYMENT_METHODS.map((method) => (
-                      <option key={method.id} value={method.id} disabled={paymentLines.some((other, otherIndex) => otherIndex !== index && other.method === method.id)}>
-                        {method.label}
-                      </option>
-                    ))}
+        }} className="expense-form">
+          <div className="expense-form-body custom-scrollbar">
+            {readOnly && <p className="expense-help" role="note">No tenés permiso para editar gastos.</p>}
+            <div className="expense-form-row">
+              <div className="expense-form-field">
+                <label htmlFor={`${fieldId}-amount`}>Monto del Gasto *</label>
+                <div className="relative">
+                  <DollarSign className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={15} aria-hidden="true" />
+                  <input id={`${fieldId}-amount`} name="amount" type="number" inputMode="decimal" step="0.01" min="0.01"
+                    data-dialog-initial-focus required disabled={controlsDisabled} autoComplete="off"
+                    className="expense-input expense-input--icon expense-input--amount" placeholder="0.00"
+                    value={amount} onChange={(event) => setAmount(event.target.value)} />
+                </div>
+              </div>
+              <div className="expense-form-field">
+                <label htmlFor={`${fieldId}-category`}>Categoría *</label>
+                <div className="relative">
+                  <Tag className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={15} aria-hidden="true" />
+                  <select id={`${fieldId}-category`} name="category" disabled={controlsDisabled} className="expense-input expense-input--icon"
+                    value={category} title={category} onChange={(event) => setCategory(event.target.value)}>
+                    {isEditMode && initialExpense.category && !EXPENSE_CATEGORIES.includes(initialExpense.category) && (
+                      <option value={initialExpense.category}>{initialExpense.category}</option>
+                    )}
+                    {EXPENSE_CATEGORIES.map((cat) => <option key={cat} value={cat}>{cat}</option>)}
                   </select>
                 </div>
-                {isSplitPayment && (
-                  <>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
-                      required
-                      aria-label={`Importe del método ${index + 1}`}
-                      aria-describedby="expense-payment-summary"
-                      className="w-24 min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-3 py-3 text-right text-sm font-bold tabular-nums text-slate-800 outline-none focus:ring-2 focus:ring-red-500 disabled:cursor-not-allowed disabled:text-slate-500 sm:w-28"
-                      placeholder="0.00"
-                      value={line.amount}
-                      onChange={(e) => updatePaymentLine(index, 'amount', e.target.value)}
-                    />
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        aria-label={`Quitar método de pago ${index + 1}`}
-                        onClick={() => setPaymentLines((current) => current.filter((_, lineIndex) => lineIndex !== index))}
-                        className="shrink-0 rounded-lg p-2 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:opacity-40"
-                      >
-                        <X size={16} />
-                      </button>
-                    )}
-                  </>
-                )}
               </div>
-            ))}
-            {!readOnly && paymentLines.length < PAYMENT_METHODS.length && (
-              <button
-                type="button"
-                onClick={addPaymentLine}
-                className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-bold text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:opacity-40"
-              >
-                <Plus size={15} />
-                Agregar método
-              </button>
-            )}
-            {isSplitPayment && (
-              <p id="expense-payment-summary" role="status" className={`ml-1 text-xs font-medium tabular-nums ${paymentError ? 'text-amber-700' : 'text-green-700'}`}>
-                {remainingAmount > 0
-                  ? `Falta repartir ${formatCurrency(remainingAmount)}`
-                  : remainingAmount < 0
-                    ? `El reparto supera el total por ${formatCurrency(-remainingAmount)}`
-                    : paymentError || `Total repartido: ${formatCurrency(allocatedAmount)}`}
-              </p>
-            )}
-            <p className={`ml-1 text-[10px] font-bold ${cashAmount > 0 ? 'text-orange-500' : 'text-blue-500'}`}>
-              {cashAmount > 0
-                ? `Se descuentan ${formatCurrency(cashAmount)} de la caja física.`
-                : 'No afecta la caja física, solo la ganancia neta.'}
-            </p>
-          </fieldset>
+            </div>
+            <div className="expense-form-field">
+              <label htmlFor={`${fieldId}-date`}>Fecha del Gasto *</label>
+              <ExpenseDatePicker id={`${fieldId}-date`} describedBy={`${fieldId}-date-help`} value={expenseDate} onChange={setExpenseDate} disabled={controlsDisabled} />
+              <p id={`${fieldId}-date-help`} className="expense-help">Día al que se imputa en el historial y las métricas.</p>
+            </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5 ml-1">Detalle / Nota</label>
-            <div className="relative">
-              <FileText className="absolute left-3 top-3 text-slate-400" size={18} />
-              <textarea
-                rows="3"
-                disabled={controlsDisabled}
-                className="w-full pl-10 pr-4 py-3 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 focus:ring-2 focus:ring-red-500 outline-none resize-none disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500"
-                placeholder="Ej: Pago factura luz Edesur..."
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-              />
+            <fieldset className="min-w-0 space-y-2" disabled={controlsDisabled}>
+              <legend>Origen del Dinero *</legend>
+              {paymentLines.map((line, index) => <div key={index} className="flex items-center gap-2">
+                <div className="relative min-w-0 flex-1">
+                  <CreditCard className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={15} aria-hidden="true" />
+                  <select name={`payment-method-${index}`} aria-label={`Método de pago ${index + 1}`} className="expense-input expense-input--icon"
+                    value={line.method} onChange={(event) => updatePaymentLine(index, 'method', event.target.value)}>
+                    {PAYMENT_METHODS.map((method) => <option key={method.id} value={method.id} disabled={paymentLines.some((other, otherIndex) => otherIndex !== index && other.method === method.id)}>{method.label}</option>)}
+                  </select>
+                </div>
+                {isSplitPayment && <>
+                  <input type="number" name={`payment-amount-${index}`} inputMode="decimal" autoComplete="off" step="0.01" min="0.01" required
+                    aria-label={`Importe del método ${index + 1}`} aria-describedby={`${fieldId}-payment-summary`} aria-invalid={Boolean(paymentError)}
+                    className="expense-input expense-payment-amount" placeholder="0.00" value={line.amount}
+                    onChange={(event) => updatePaymentLine(index, 'amount', event.target.value)} />
+                  {!readOnly && <button type="button" aria-label={`Quitar método de pago ${index + 1}`}
+                    onClick={() => setPaymentLines((current) => current.filter((_, lineIndex) => lineIndex !== index))}
+                    className="shrink-0 rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-40">
+                    <X size={16} aria-hidden="true" />
+                  </button>}
+                </>}
+              </div>)}
+              {!readOnly && paymentLines.length < PAYMENT_METHODS.length && <button type="button" onClick={addPaymentLine}
+                className="flex items-center gap-1 rounded px-1 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-40">
+                <Plus size={13} aria-hidden="true" /> Agregar método
+              </button>}
+              {isSplitPayment && <p id={`${fieldId}-payment-summary`} role="status" className={`expense-payment-summary ${paymentError ? 'is-error' : 'is-valid'}`}>
+                {remainingAmount > 0 ? `Falta repartir ${formatCurrency(remainingAmount)}`
+                  : remainingAmount < 0 ? `El reparto supera el total por ${formatCurrency(-remainingAmount)}`
+                    : paymentError || `Total repartido: ${formatCurrency(allocatedAmount)}`}
+              </p>}
+              <p className="expense-help">{cashAmount > 0 ? `Se descuentan ${formatCurrency(cashAmount)} de la caja física.` : 'No afecta la caja física, solo la ganancia neta.'}</p>
+            </fieldset>
+
+            <div className="expense-form-field">
+              <label htmlFor={`${fieldId}-note`}>Detalle / Nota</label>
+              <div className="relative">
+                <FileText className="pointer-events-none absolute left-2.5 top-2 text-slate-400" size={15} aria-hidden="true" />
+                <textarea id={`${fieldId}-note`} name="note" autoComplete="off" rows={2} disabled={controlsDisabled}
+                  className="expense-input expense-input--icon" placeholder="Ej.: pago de factura de luz…" value={note}
+                  onChange={(event) => setNote(event.target.value)} />
+              </div>
             </div>
           </div>
-
-          {!readOnly && (
-            <AsyncActionButton
-              type="submit"
-              pending={isPending(actionKey)}
-              disabled={isSaving || Boolean(paymentError)}
-              className="w-full py-3.5 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold shadow-lg shadow-red-200 active:scale-[0.98] transition-all flex items-center justify-center gap-2"
-            >
-              <Save size={20} />
-              {modalCopy.button}
-            </AsyncActionButton>
-          )}
+          <div className="expense-form-footer">
+            <button type="button" disabled={isSaving} onClick={onClose}>{readOnly ? 'Cerrar' : 'Cancelar'}</button>
+            {!readOnly && <AsyncActionButton type="submit" pending={isSaving} disabled={isSaving || Boolean(paymentError)}>
+              <Save size={15} aria-hidden="true" /> {modalCopy.button}
+            </AsyncActionButton>}
+          </div>
         </form>
       </div>
     </div>

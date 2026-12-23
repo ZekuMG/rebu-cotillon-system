@@ -28,6 +28,15 @@ const KpiValue = ({ className, isRefreshing, children }) => (
   </span>
 );
 
+const PeriodPending = ({ isRefreshing, sources }) => {
+  const label = sources.length > 1 ? 'datos' : sources[0] === 'expenses' ? 'gastos' : 'ventas';
+  return (
+    <span className="block text-xs font-semibold leading-[16px] text-[var(--rebu-text-secondary)]">
+      {isRefreshing ? `Cargando ${label}…` : 'Historial incompleto'}
+    </span>
+  );
+};
+
 const KpiRefreshControl = ({
   isStale,
   isRefreshing,
@@ -55,7 +64,7 @@ const KpiRefreshControl = ({
   ) : null
 );
 
-export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, currentUser, setTempOpeningBalance, setIsOpeningBalanceModalOpen, dashboardRange, expenses = [], onOpenExpenseModal, isRefreshing = false, isStale = false, isRefreshBlocked = false, refreshError = '', onRefreshData }) => {
+export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, currentUser, setTempOpeningBalance, setIsOpeningBalanceModalOpen, dashboardRange, expenses = [], onOpenExpenseModal, isRefreshing = false, incompleteSources = [], isStale = false, isRefreshBlocked = false, refreshError = '', onRefreshData }) => {
   const canManageExpenses = hasPermission(currentUser, 'extras.expenses.manage');
   const canManageRegister = hasPermission(currentUser, 'register.manage');
   const canViewProfit = hasPermission(currentUser, 'metrics.viewProfit');
@@ -65,20 +74,24 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
   // Cálculo local del total de gastos para la tarjeta
   const totalExpenses = expenses.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
   const refreshLabel = `datos de ${(dashboardRange?.label || 'hoy').toLocaleLowerCase('es-AR')}`;
+  const isPeriodIncomplete = incompleteSources.length > 0;
+  const renderPeriodValue = (value) => (
+    isPeriodIncomplete ? <PeriodPending isRefreshing={isRefreshing} sources={incompleteSources} /> : value
+  );
 
   switch (widgetKey) {
     case 'sales':
       return (
         <div className="bg-white p-3 rounded-lg shadow-sm border border-blue-100 relative overflow-hidden flex flex-col justify-between h-24" aria-busy={isRefreshing}>
           <div className="flex justify-between items-start z-10">
-            <span className="text-[11px] font-black text-blue-400 uppercase tracking-wide">{getPeriodText('Ventas')}</span>
+            <span className="text-[11px] font-black leading-[14px] text-blue-400 uppercase tracking-wide">{getPeriodText('Ventas')}</span>
             <div className="flex items-center gap-1.5">
               <KpiRefreshControl isStale={isStale} isRefreshing={isRefreshing} isRefreshBlocked={isRefreshBlocked} refreshError={refreshError} onRefreshData={onRefreshData} refreshLabel={refreshLabel} />
               <Package size={14} className="text-blue-500" />
             </div>
           </div>
           {/* Este es cantidad de ventas (número entero), usamos formatNumber */}
-          <KpiValue className="text-xl font-black text-blue-600 z-10" isRefreshing={isRefreshing}>{formatNumber(kpiStats.count)}</KpiValue>
+          <KpiValue className="text-xl font-black text-blue-600 z-10" isRefreshing={isRefreshing && !isPeriodIncomplete}>{renderPeriodValue(formatNumber(kpiStats.count))}</KpiValue>
           <div className="absolute bottom-0 left-0 w-full h-1 bg-blue-400"></div>
         </div>
       );
@@ -86,7 +99,7 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
       return (
         <div className="bg-white p-3 rounded-lg shadow-sm border border-fuchsia-100 relative overflow-hidden flex flex-col justify-between h-24" aria-busy={isRefreshing}>
           <div className="flex justify-between items-start z-10">
-            <span className="text-[11px] font-black text-fuchsia-400 uppercase tracking-wide">{getPeriodText('Ingreso')}</span>
+            <span className="text-[11px] font-black leading-[14px] text-fuchsia-400 uppercase tracking-wide">{getPeriodText('Ingreso')}</span>
             <div className="flex items-center gap-1.5">
               <KpiRefreshControl isStale={isStale} isRefreshing={isRefreshing} isRefreshBlocked={isRefreshBlocked} refreshError={refreshError} onRefreshData={onRefreshData} refreshLabel={refreshLabel} />
               <HintIcon
@@ -98,8 +111,8 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
             </div>
           </div>
           {/* ♻️ FIX: FancyPrice */}
-          <KpiValue className="text-xl font-black text-fuchsia-600 z-10" isRefreshing={isRefreshing}>
-            <FancyPrice amount={kpiStats.gross} />
+          <KpiValue className="text-xl font-black text-fuchsia-600 z-10" isRefreshing={isRefreshing && !isPeriodIncomplete}>
+            {renderPeriodValue(<FancyPrice amount={kpiStats.gross} />)}
           </KpiValue>
           <div className="absolute bottom-0 left-0 w-full h-1 bg-gradient-to-r from-fuchsia-400 to-fuchsia-600"></div>
         </div>
@@ -108,7 +121,7 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
       return (
         <div className={`bg-white p-3 rounded-lg shadow-sm border relative overflow-hidden flex flex-col justify-between h-24 ${!canViewProfit ? 'border-slate-200' : isNetNegative ? 'border-rose-200' : 'border-emerald-100'}`} aria-busy={isRefreshing}>
           <div className="flex justify-between items-start z-10">
-            <span className={`text-[11px] font-black uppercase tracking-wide ${!canViewProfit ? 'text-slate-400' : isNetNegative ? 'text-rose-600' : 'text-emerald-500'}`}>Resultado Caja</span>
+            <span className={`text-[11px] font-black leading-[14px] uppercase tracking-wide ${!canViewProfit ? 'text-slate-400' : isNetNegative ? 'text-rose-600' : 'text-emerald-500'}`}>Resultado Caja</span>
             <div className="flex items-center gap-1.5">
               <KpiRefreshControl isStale={isStale} isRefreshing={isRefreshing} isRefreshBlocked={isRefreshBlocked} refreshError={refreshError} onRefreshData={onRefreshData} refreshLabel={refreshLabel} />
               <HintIcon
@@ -122,8 +135,8 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
             </div>
           </div>
           {/* ♻️ FIX: FancyPrice */}
-          <KpiValue className={`font-black z-10 ${!canViewProfit ? 'text-slate-400 text-[11px] uppercase tracking-[0.08em]' : isNetNegative ? 'text-rose-600 text-xl' : 'text-emerald-600 text-xl'}`} isRefreshing={isRefreshing}>
-            {!canViewProfit ? 'No disponible' : <FancyPrice amount={kpiStats.net} />}
+          <KpiValue className={`font-black z-10 ${!canViewProfit ? 'text-slate-400 text-[11px] uppercase tracking-[0.08em]' : isNetNegative ? 'text-rose-600 text-xl' : 'text-emerald-600 text-xl'}`} isRefreshing={isRefreshing && !isPeriodIncomplete}>
+            {!canViewProfit ? 'No disponible' : renderPeriodValue(<FancyPrice amount={kpiStats.net} />)}
           </KpiValue>
           <div className={`absolute bottom-0 left-0 w-full h-1 ${!canViewProfit ? 'bg-slate-300' : isNetNegative ? 'bg-rose-400' : 'bg-emerald-400'}`}></div>
         </div>
@@ -132,7 +145,7 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
       return (
         <div className="bg-white p-3 rounded-lg shadow-sm border border-slate-200 relative overflow-hidden flex flex-col justify-between h-24" aria-busy={isRefreshing}>
           <div className="flex justify-between items-start mb-1 z-10">
-            <span className="text-[11px] font-black text-slate-400 uppercase tracking-wide">Caja Inicial</span>
+            <span className="text-[11px] font-black leading-[14px] text-slate-400 uppercase tracking-wide">Caja Inicial</span>
             {canManageRegister && (
               <button
                 onClick={() => {
@@ -156,15 +169,15 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
       return (
         <div className="bg-white p-3 rounded-lg shadow-sm border border-indigo-100 relative overflow-hidden flex flex-col justify-between h-24" aria-busy={isRefreshing}>
           <div className="flex justify-between items-start z-10">
-            <span className="text-[11px] font-black text-indigo-400 uppercase tracking-wide">Ticket Promedio</span>
+            <span className="text-[11px] font-black leading-[14px] text-indigo-400 uppercase tracking-wide">Ticket Promedio</span>
             <div className="flex items-center gap-1.5">
               <KpiRefreshControl isStale={isStale} isRefreshing={isRefreshing} isRefreshBlocked={isRefreshBlocked} refreshError={refreshError} onRefreshData={onRefreshData} refreshLabel={refreshLabel} />
               <Percent size={14} className="text-indigo-500" />
             </div>
           </div>
           {/* ♻️ FIX: FancyPrice */}
-          <KpiValue className="text-xl font-black text-indigo-600 z-10" isRefreshing={isRefreshing}>
-            <FancyPrice amount={Math.round(averageTicket)} />
+          <KpiValue className="text-xl font-black text-indigo-600 z-10" isRefreshing={isRefreshing && !isPeriodIncomplete}>
+            {renderPeriodValue(<FancyPrice amount={Math.round(averageTicket)} />)}
           </KpiValue>
           <div className="absolute bottom-0 left-0 w-full h-1 bg-indigo-400"></div>
         </div>
@@ -173,7 +186,7 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
       return (
         <div className="bg-white p-3 rounded-lg shadow-sm border border-red-100 relative overflow-hidden flex flex-col justify-between h-24" aria-busy={isRefreshing}>
           <div className="flex justify-between items-start z-10">
-            <span className="text-[11px] font-black text-red-400 uppercase tracking-wide">{getPeriodText('Gastos')}</span>
+            <span className="text-[11px] font-black leading-[14px] text-red-400 uppercase tracking-wide">{getPeriodText('Gastos')}</span>
             <div className="flex items-center gap-1.5">
               <KpiRefreshControl isStale={isStale} isRefreshing={isRefreshing} isRefreshBlocked={isRefreshBlocked} refreshError={refreshError} onRefreshData={onRefreshData} refreshLabel={refreshLabel} />
               {onOpenExpenseModal && canManageExpenses ? (
@@ -188,8 +201,8 @@ export const KpiCard = ({ widgetKey, kpiStats, averageTicket, openingBalance, cu
             </div>
           </div>
           {/* ♻️ FIX: FancyPrice */}
-          <KpiValue className="text-xl font-black text-red-600 z-10" isRefreshing={isRefreshing}>
-            <FancyPrice amount={totalExpenses} />
+          <KpiValue className="text-xl font-black text-red-600 z-10" isRefreshing={isRefreshing && !isPeriodIncomplete}>
+            {renderPeriodValue(<FancyPrice amount={totalExpenses} />)}
           </KpiValue>
           <div className="absolute bottom-0 left-0 w-full h-1 bg-gradient-to-r from-red-400 to-red-600"></div>
         </div>

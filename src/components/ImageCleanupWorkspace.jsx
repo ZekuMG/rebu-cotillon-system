@@ -229,7 +229,7 @@ const buildRows = (products) =>
       watermarkPlacement: '',
       status: 'pending',
       approved: false,
-      message: 'Lista para limpiar con IA',
+      message: '',
       prompt: DEFAULT_CLEANUP_PROMPT,
     };
   });
@@ -557,9 +557,6 @@ export default function ImageCleanupWorkspace({
             <Sparkles size={13} />
             Limpieza IA
           </p>
-          <p className="mt-2 text-xs font-bold leading-relaxed text-slate-700">
-            Prepara las fotos actuales del inventario, edita una por una con tu prompt y guarda solo las aprobadas.
-          </p>
           <button
             type="button"
             onClick={prepareQueue}
@@ -570,16 +567,17 @@ export default function ImageCleanupWorkspace({
           </button>
           <p className="mt-2 text-[10px] font-bold leading-snug text-fuchsia-900/70">
             {selectedProductsWithImage.length > 0
-              ? `Usando ${selectedProductsWithImage.length} productos seleccionados.`
-              : 'Sin seleccion: usa todos los productos con foto.'}
+              ? 'Solo los productos seleccionados con foto.'
+              : 'Sin selección se usan todos los productos con foto.'}
           </p>
         </section>
 
         <section className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-          <label className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+          <label htmlFor="cleanup-prompt" className="block text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
             Prompt base
           </label>
           <textarea
+            id="cleanup-prompt"
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
             rows={8}
@@ -595,12 +593,13 @@ export default function ImageCleanupWorkspace({
                 Marca y referencias
               </p>
               <p className="mt-1 text-[11px] font-bold leading-snug text-sky-900/75">
-                Adjunta logo y fotos guia. La IA recibe todo con instrucciones; la marca automatica busca una zona limpia.
+                La IA recibe el logo y las referencias. La marca automática busca una zona libre.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setWatermarkEnabled((current) => !current)}
+              aria-label="Marca de agua automática"
               className={`h-6 w-11 shrink-0 rounded-full p-0.5 transition-colors ${
                 watermarkEnabled ? 'bg-sky-600' : 'bg-slate-300'
               }`}
@@ -614,7 +613,7 @@ export default function ImageCleanupWorkspace({
             </button>
           </div>
 
-          <div className="mt-3 rounded-lg border border-sky-200 bg-white p-2.5">
+          <div className="mt-3 border-t border-sky-200 pt-2.5">
             <div className="grid grid-cols-[58px_1fr] gap-2.5">
               <div className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
                 <img
@@ -626,9 +625,6 @@ export default function ImageCleanupWorkspace({
               <div className="min-w-0">
                 <p className="truncate text-[11px] font-black text-slate-800">
                   {watermarkLogoSrc ? 'Logo elegido por vos' : 'Logo Rebu predeterminado'}
-                </p>
-                <p className="mt-0.5 text-[10px] font-bold text-slate-500">
-                  Se manda como imagen separada para que el prompt lo interprete bien.
                 </p>
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   <label className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-sky-600 px-2 py-1 text-[10px] font-black text-white transition hover:bg-sky-700">
@@ -657,7 +653,7 @@ export default function ImageCleanupWorkspace({
 
             <label className="mt-2 block">
               <span className="text-[10px] font-black uppercase tracking-[0.1em] text-sky-800">
-                Instruccion para el logo
+                Instrucción para el logo
               </span>
               <textarea
                 value={logoInstruction}
@@ -667,18 +663,18 @@ export default function ImageCleanupWorkspace({
               />
             </label>
             <p className="mt-1 text-[10px] font-bold leading-snug text-sky-900/70">
-              Opacidad, tamano, posicion o uso del logo se aclaran en el prompt cuando queres que lo resuelva la IA.
+              Podés indicar opacidad, tamaño y posición.
             </p>
           </div>
 
-          <div className="mt-3 rounded-lg border border-slate-200 bg-white p-2.5">
+          <div className="mt-3 border-t border-sky-200 pt-2.5">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <p className="text-[10px] font-black uppercase tracking-[0.1em] text-slate-500">
                   Adjuntos para OpenAI
                 </p>
                 <p className="mt-0.5 text-[10px] font-bold leading-snug text-slate-500">
-                  Hasta 6 imagenes extra con rol e instruccion corta. Usadas junto al producto.
+                  Hasta 6 imágenes con rol e instrucción.
                 </p>
               </div>
               <label className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[10px] font-black text-white transition ${
@@ -750,32 +746,15 @@ export default function ImageCleanupWorkspace({
                   </div>
                 ))}
               </div>
-            ) : (
-              <p className="mt-2 rounded-md bg-slate-50 p-2 text-[10px] font-bold leading-snug text-slate-400">
-                Sin extras. Si agregas imagenes, OpenAI las recibira como referencias numeradas junto al producto.
-              </p>
-            )}
+            ) : null}
           </div>
 
         </section>
 
-        <section className="grid grid-cols-2 gap-2">
-          {[
-            ['Lote', stats.total],
-            ['Revisar', stats.review],
-            ['Aplicadas', stats.applied],
-            ['Errores', stats.error],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-lg border border-slate-200 bg-white p-2">
-              <p className="text-[9px] font-black uppercase tracking-[0.1em] text-slate-400">{label}</p>
-              <p className="mt-1 text-lg font-black text-slate-900">{value}</p>
-            </div>
-          ))}
-        </section>
       </aside>
 
       <section className="flex min-h-0 flex-col">
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white p-3">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-3 py-2">
           <label className="relative block w-72">
             <Search size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
             <input
@@ -783,12 +762,17 @@ export default function ImageCleanupWorkspace({
               value={searchTerm}
               onChange={(event) => setSearchTerm(event.target.value)}
               placeholder="Buscar en cola..."
+              aria-label="Buscar en cola"
               className="h-9 w-full rounded-md border border-slate-200 py-2 pl-8 pr-3 text-xs font-bold outline-none focus:border-fuchsia-300"
             />
           </label>
-          <p className="text-[11px] font-bold text-slate-400">
-            El original se conserva para poder restaurar.
-          </p>
+          <div className="flex flex-wrap justify-end gap-x-3 text-[11px] font-bold tabular-nums text-slate-500">
+            {stats.total > 0 && <span>Lote {stats.total}</span>}
+            {stats.review > 0 && <span className="text-sky-700">Revisar {stats.review}</span>}
+            {stats.applied > 0 && <span className="text-emerald-700">Aplicadas {stats.applied}</span>}
+            {stats.error > 0 && <span className="text-red-700">Errores {stats.error}</span>}
+            <span>Se conserva el original.</span>
+          </div>
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(260px,0.38fr)_minmax(0,1fr)] overflow-hidden">
@@ -796,7 +780,7 @@ export default function ImageCleanupWorkspace({
             {visibleRows.length === 0 ? (
               <div className="flex min-h-[260px] items-center justify-center rounded-lg border border-dashed border-slate-200 text-center">
                 <p className="max-w-xs text-xs font-bold leading-relaxed text-slate-400">
-                  Prepara el lote para ver las fotos disponibles.
+                  {rows.length ? 'No hay fotos para esa búsqueda.' : 'Prepará el lote para ver las fotos disponibles.'}
                 </p>
               </div>
             ) : (
@@ -809,17 +793,21 @@ export default function ImageCleanupWorkspace({
                       key={row.rowId}
                       type="button"
                       onClick={() => setActiveRowId(row.rowId)}
+                      aria-pressed={isActive}
+                      title={row.title}
                       className={`grid w-full grid-cols-[52px_1fr] gap-2 rounded-lg border p-2 text-left transition ${
                         isActive ? 'border-fuchsia-300 bg-fuchsia-50' : 'border-slate-200 bg-white hover:bg-slate-50'
                       }`}
                     >
                       <img src={row.editedDataUrl || row.originalThumbUrl || row.originalImageUrl} alt="" className="h-12 w-12 rounded-md object-cover" />
                       <span className="min-w-0">
-                        <span className="block truncate text-xs font-black text-slate-800">{row.title}</span>
-                        <span className="mt-1 block truncate text-[10px] font-bold text-slate-400">{row.barcode || row.category || 'Sin codigo'}</span>
-                        <span className={`mt-1 inline-flex rounded-md border px-1.5 py-0.5 text-[8px] font-black uppercase tracking-[0.08em] ${meta.className}`}>
-                          {meta.label}
-                        </span>
+                        <span className="line-clamp-2 break-words text-xs font-black leading-tight text-slate-800">{row.title}</span>
+                        <span className="mt-1 block truncate text-[10px] font-bold text-slate-500">{row.barcode || row.category || 'Sin código'}</span>
+                        {row.status !== 'pending' && (
+                          <span className={`mt-1 inline-flex rounded-md border px-1.5 py-0.5 text-[10px] font-black ${meta.className}`}>
+                            {meta.label}
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
@@ -828,33 +816,40 @@ export default function ImageCleanupWorkspace({
             )}
           </div>
 
-          <div className="min-h-0 overflow-y-auto bg-slate-100 p-4 custom-scrollbar">
+          <div className="min-h-0 min-w-0 overflow-y-auto bg-slate-100 p-2.5 custom-scrollbar 2xl:p-4">
             {!activeRow ? (
               <div className="flex min-h-[360px] items-center justify-center rounded-xl bg-white">
-                <p className="text-sm font-black text-slate-400">Todavia no hay foto seleccionada.</p>
+                <p className="text-sm font-black text-slate-400">Todavía no hay foto seleccionada.</p>
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+              <div className="grid min-h-full grid-rows-[auto_1fr_auto] gap-2 2xl:gap-3">
+                <div className="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 2xl:py-3">
                   <div className="min-w-0">
-                    <h3 className="truncate text-lg font-black text-slate-900">{activeRow.title}</h3>
-                    <p className="mt-1 text-xs font-bold text-slate-500">{activeRow.barcode || 'Sin codigo'} · {activeRow.category || 'Sin categoria'}</p>
-                    {activeRow.message ? <p className="mt-2 text-xs font-bold text-slate-500">{activeRow.message}</p> : null}
+                    <h3 className="line-clamp-2 break-words text-base font-black leading-tight text-slate-900 2xl:text-lg" title={activeRow.title}>{activeRow.title}</h3>
+                    <p className="mt-1 break-words text-xs font-bold text-slate-500">{activeRow.barcode || 'Sin código'} · {activeRow.category || 'Sin categoría'}</p>
+                    {activeRow.status === 'error' ? (
+                      <p role="alert" className="mt-1 flex items-start gap-1 break-words text-xs font-bold text-red-700">
+                        <XCircle size={14} className="mt-0.5 shrink-0" />
+                        <span className="min-w-0">{activeRow.message}</span>
+                      </p>
+                    ) : activeRow.message ? <p className="mt-1 break-words text-xs font-bold text-slate-500">{activeRow.message}</p> : null}
                   </div>
                   <span className={`shrink-0 rounded-md border px-2 py-1 text-[10px] font-black uppercase tracking-[0.08em] ${getStatusMeta(activeRow.status).className}`}>
                     {getStatusMeta(activeRow.status).label}
                   </span>
                 </div>
 
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <figure className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-                    <figcaption className="border-b border-slate-100 px-3 py-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+                <div className="grid min-w-0 gap-2 lg:grid-cols-2 2xl:gap-3">
+                  <figure className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <figcaption className="border-b border-slate-100 px-3 py-1 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
                       Original
                     </figcaption>
-                    <img src={activeRow.originalImageUrl} alt="" className="h-[360px] w-full object-contain bg-slate-50" />
+                    <div className="relative min-h-[150px] flex-1 bg-slate-50">
+                      <img src={activeRow.originalImageUrl} alt="Foto original" className="absolute inset-0 h-full w-full object-contain" />
+                    </div>
                   </figure>
-                  <figure className="overflow-hidden rounded-xl border border-slate-200 bg-white">
-                    <figcaption className="flex items-center justify-between gap-3 border-b border-slate-100 px-3 py-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+                  <figure className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+                    <figcaption className="flex items-center justify-between gap-3 border-b border-slate-100 px-3 py-1 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
                       <span>Editada</span>
                       {activeRow.watermarked ? (
                         <span className="rounded-md bg-sky-50 px-2 py-0.5 text-sky-700">
@@ -862,38 +857,37 @@ export default function ImageCleanupWorkspace({
                         </span>
                       ) : null}
                     </figcaption>
-                    {activeRow.status === 'editing' || watermarkingRowId === activeRow.rowId ? (
-                      <div className="flex h-[360px] items-center justify-center bg-slate-50 text-amber-700">
-                        <Loader2 size={28} className="animate-spin" />
-                      </div>
-                    ) : activeRow.editedDataUrl ? (
-                      <img src={activeRow.editedDataUrl} alt="" className="h-[360px] w-full object-contain bg-slate-50" />
-                    ) : (
-                      <div className="flex h-[360px] items-center justify-center bg-slate-50 text-center">
-                        <p className="max-w-xs text-xs font-bold leading-relaxed text-slate-400">
-                          Edita con IA para ver una propuesta limpia antes de aprobar.
+                    <div className="relative flex min-h-[150px] flex-1 items-center justify-center bg-slate-50 text-center">
+                      {activeRow.status === 'editing' || watermarkingRowId === activeRow.rowId ? (
+                        <Loader2 size={28} className="animate-spin text-amber-700" />
+                      ) : activeRow.editedDataUrl ? (
+                        <img src={activeRow.editedDataUrl} alt="Foto editada" className="absolute inset-0 h-full w-full object-contain" />
+                      ) : (
+                        <p className="max-w-xs px-2 text-xs font-bold leading-relaxed text-slate-500">
+                          Revisá la propuesta antes de guardar.
                         </p>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </figure>
                 </div>
 
-                <section className="rounded-xl border border-slate-200 bg-white p-4">
-                  <label className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
+                <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-2 2xl:p-3">
+                  <label htmlFor="cleanup-row-prompt" className="block text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
                     Prompt para esta foto
                   </label>
                   <textarea
+                    id="cleanup-row-prompt"
                     value={activeRow.prompt || prompt}
                     onChange={(event) => updateRow(activeRow.rowId, { prompt: event.target.value })}
                     rows={4}
-                    className="mt-2 w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs font-semibold leading-relaxed text-slate-800 outline-none focus:border-fuchsia-300"
+                    className="mt-1 block h-[clamp(78px,20vh-76px,144px)] w-full resize-none rounded-lg border border-slate-200 bg-slate-50 p-2 text-xs font-semibold leading-snug text-slate-800 outline-none focus:border-fuchsia-300"
                   />
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  <div className="mt-2 flex flex-wrap gap-1.5 2xl:gap-2">
                     <button
                       type="button"
                       onClick={() => editRow(activeRow)}
                       disabled={activeRow.status === 'editing' || activeRow.status === 'applying' || watermarkingRowId === activeRow.rowId}
-                      className="inline-flex items-center gap-2 rounded-lg bg-fuchsia-600 px-4 py-2 text-xs font-black text-white transition hover:bg-fuchsia-700 disabled:cursor-wait disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-fuchsia-600 px-2 py-1.5 text-xs 2xl:gap-2 2xl:px-4 2xl:py-2 font-black text-white transition hover:bg-fuchsia-700 disabled:cursor-wait disabled:opacity-50"
                     >
                       {activeRow.status === 'editing' ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
                       {activeRow.editedDataUrl ? 'Reintentar con prompt' : 'Editar con IA'}
@@ -902,7 +896,7 @@ export default function ImageCleanupWorkspace({
                       type="button"
                       onClick={() => applyWatermarkToRow(activeRow)}
                       disabled={activeRow.status === 'editing' || activeRow.status === 'applying' || watermarkingRowId === activeRow.rowId}
-                      className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs font-black text-white transition hover:bg-sky-700 disabled:cursor-wait disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2 py-1.5 text-xs 2xl:gap-2 2xl:px-4 2xl:py-2 font-black text-white transition hover:bg-sky-700 disabled:cursor-wait disabled:opacity-50"
                     >
                       {watermarkingRowId === activeRow.rowId ? <Loader2 size={14} className="animate-spin" /> : <LocateFixed size={14} />}
                       Marca/logo auto
@@ -911,7 +905,7 @@ export default function ImageCleanupWorkspace({
                       type="button"
                       onClick={() => applyRow(activeRow)}
                       disabled={!activeRow.editedDataUrl || activeRow.status === 'editing' || activeRow.status === 'applying' || watermarkingRowId === activeRow.rowId}
-                      className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-black text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2 py-1.5 text-xs 2xl:gap-2 2xl:px-4 2xl:py-2 font-black text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <CheckCircle size={14} />
                       Aprobar y guardar
@@ -920,17 +914,11 @@ export default function ImageCleanupWorkspace({
                       type="button"
                       onClick={() => restoreRow(activeRow)}
                       disabled={activeRow.status === 'editing' || activeRow.status === 'applying' || watermarkingRowId === activeRow.rowId}
-                      className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-black text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs 2xl:gap-2 2xl:px-4 2xl:py-2 font-black text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {activeRow.status === 'applied' ? <Undo2 size={14} /> : <RotateCcw size={14} />}
                       {activeRow.status === 'applied' ? 'Restaurar original' : 'Volver en cola'}
                     </button>
-                    {activeRow.status === 'error' ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">
-                        <XCircle size={14} />
-                        {activeRow.message}
-                      </span>
-                    ) : null}
                   </div>
                 </section>
               </div>

@@ -17,13 +17,14 @@ const getPaymentBarStyle = (methodId) => (
   PAYMENT_BAR_STYLES[methodId] || { bar: '#60a5fa', glow: 'rgba(96, 165, 250, 0.3)' }
 );
 
-export const PaymentBreakdown = ({ paymentStats, totalGross, periodLabel = 'Hoy' }) => {
+export const PaymentBreakdown = ({ paymentStats, totalGross, periodLabel = 'Hoy', periodStatus }) => {
   return (
     <div className="bg-white px-4 py-3.5 rounded-lg shadow-sm border h-full min-h-0 flex flex-col overflow-visible">
       <h3 className="font-bold text-sm text-slate-800 flex items-center gap-2 mb-3 shrink-0">
         <DollarSign size={16} className="text-green-500" />
         Métodos de Pago · {periodLabel}
       </h3>
+      {periodStatus || <>
       <div className="custom-scrollbar -mx-1 space-y-2 overflow-y-auto overflow-x-visible px-1 pr-2">
         {paymentStats.map((m) => {
           const percent = totalGross > 0 ? (m.total / totalGross) * 100 : 0;
@@ -64,6 +65,7 @@ export const PaymentBreakdown = ({ paymentStats, totalGross, periodLabel = 'Hoy'
       {totalGross === 0 && (
         <p className="text-center text-xs text-slate-400 mt-5 italic">No hay pagos registrados en este período</p>
       )}
+      </>}
     </div>
   );
 };

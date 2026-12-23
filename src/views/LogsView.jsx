@@ -24,6 +24,7 @@ const HIDDEN_ACTIONS_IN_GENERAL_LOGS = new Set(
   SESSION_LOG_ACTIONS.map((action) => normalizeLogAction(action))
 );
 const LOGS_SEARCH_SCAN_PAGES = 2;
+const EMPTY_LIST = [];
 const DEFAULT_LOG_FILTERS = {
   dateStart: '',
   dateEnd: '',
@@ -110,21 +111,24 @@ const _buildUserFilterLabel = (presentation, user, duplicateCount = 1) => {
     : presentation.displayName;
 };
 
+const logDateFormatter = new Intl.DateTimeFormat('es-AR', {
+  day: '2-digit',
+  month: '2-digit',
+  year: '2-digit',
+});
+const logTimeFormatter = new Intl.DateTimeFormat('es-AR', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 const formatFullDate = (isoString) => {
   if (!isoString) return '--/--/---- --:--';
 
   try {
     const d = new Date(isoString);
-    const datePart = d.toLocaleDateString('es-AR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: '2-digit',
-    });
-    const timePart = d.toLocaleTimeString('es-AR', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+    const datePart = logDateFormatter.format(d);
+    const timePart = logTimeFormatter.format(d);
     return `${datePart} a las ${timePart} hs`;
   } catch {
     return '--/--/---- --:--';
@@ -256,11 +260,11 @@ const retrofitLogDetails = (log) => {
 };
 
 export default function LogsView({
-  initialLogs = [],
+  initialLogs = EMPTY_LIST,
   onUpdateLogNote,
   onReprintPdf,
   userCatalog,
-  inventory = [],
+  inventory = EMPTY_LIST,
   isActive = false,
   onSoftReload,
 }) {
@@ -322,7 +326,7 @@ export default function LogsView({
   );
   const productSearchTerms = useMemo(() => {
     const rawTerm = String(effectiveProductSearch || '').trim();
-    if (!rawTerm) return [];
+    if (!rawTerm) return EMPTY_LIST;
 
     const normalizedTerm = normalizeSearchText(rawTerm);
     const terms = new Set([rawTerm]);
@@ -845,6 +849,7 @@ export default function LogsView({
       ) : (
         <LogsTable
           sortedLogs={paginatedVisibleLogs}
+          resetKey={JSON.stringify([currentPage, appliedFilters, sortColumn, sortDirection])}
           sortColumn={sortColumn}
           sortDirection={sortDirection}
           onSort={handleSort}

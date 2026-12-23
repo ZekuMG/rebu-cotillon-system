@@ -1,0 +1,74 @@
+.dashboard-birthday-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--rebu-border);
+  border-left: 3px solid var(--rebu-brand);
+  border-radius: 5px;
+  background: var(--rebu-surface-1);
+  color: var(--rebu-text-primary);
+}
+
+.dashboard-birthday-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--rebu-brand);
+}
+
+.dashboard-birthday-content { flex: 1; min-width: 0; }
+.dashboard-birthday-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.dashboard-birthday-heading h3 { font-size: 13px; font-weight: 700; line-height: 18px; }
+.dashboard-birthday-heading > span { color: var(--rebu-text-tertiary); font-size: 11px; line-height: 18px; }
+.dashboard-birthday-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  max-height: 96px;
+  overflow-y: auto;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+}
+.dashboard-birthday-members li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; min-width: 0; overflow-wrap: anywhere; }
+.dashboard-birthday-number { color: var(--rebu-text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.dashboard-birthday-member {
+  min-width: 0;
+  padding: 3px 0;
+  border-radius: 2px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: var(--rebu-border-strong);
+  text-underline-offset: 3px;
+  touch-action: manipulation;
+}
+.dashboard-birthday-member:hover { text-decoration-color: var(--rebu-brand); text-decoration-thickness: 2px; }
+.dashboard-birthday-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 4px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--rebu-border);
+  border-radius: 5px;
+  background: var(--rebu-control);
+  color: var(--rebu-text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  touch-action: manipulation;
+}
+.dashboard-birthday-action:hover { background: var(--rebu-surface-2); border-color: var(--rebu-brand-border); }
+.dashboard-birthday-action:focus-visible,
+.dashboard-birthday-member:focus-visible,
+.dashboard-birthday-members:focus-visible { outline: 2px solid var(--rebu-brand); outline-offset: 2px; }
+
+@media (max-width: 480px) {
+  .dashboard-birthday-notice { flex-wrap: wrap; gap: 8px; }
+  .dashboard-birthday-content { flex-basis: calc(100% - 28px); }
+  .dashboard-birthday-action { margin-left: 28px; }
+}

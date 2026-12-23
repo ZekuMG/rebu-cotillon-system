@@ -69,7 +69,17 @@ test('permite corregir un alta desde Excel y aplica solo la diferencia de stock'
   await expect(row.getByText('Aplicado', { exact: true })).toBeVisible();
   await expect(apply).toBeDisabled();
   await page.getByRole('button', { name: 'Editor masivo', exact: true }).click();
-  const saved = page.locator('tr').filter({ hasText: title });
+  // En pantallas bajas el editor monta los últimos productos al desplazarse.
+  const rows = page.locator('tr.bulk-editor-product-row');
+  await expect(rows.first()).toBeVisible();
+  const more = page.getByText('Seguí bajando para cargar más...', { exact: true });
+  while (await more.isVisible()) {
+    const count = await rows.count();
+    await more.scrollIntoViewIfNeeded();
+    await expect(rows.nth(count)).toBeAttached();
+  }
+  const saved = rows.filter({ hasText: title });
+  await expect(saved).toBeVisible();
   await expect(saved.locator('input[type="number"]').last()).toHaveValue('12');
   await expect(saved.locator('input[type="number"]').nth(0)).toHaveValue('711');
   await expect(saved.locator('input[type="number"]').nth(1)).toHaveValue('1500');

@@ -47,6 +47,25 @@ test('la semana calendario empieza el lunes incluso al cruzar de año', () => {
   assert.equal(range.label, 'Semana calendario');
 });
 
+test('el lunes calendario no incluye ventas ni gastos del domingo local', () => {
+  const now = localDate(2026, 12, 14);
+  const transactions = [
+    { id: 1, createdAt: '2026-12-14T02:59:59Z', total: 3000 },
+    { id: 2, createdAt: '2026-12-14T03:00:00Z', total: 5000 },
+  ];
+  const expenses = [
+    { id: 1, expenseDate: '2026-12-13', amount: 700 },
+    { id: 2, expenseDate: '2026-12-14', amount: 1300 },
+  ];
+  const calendar = buildSalesDataset({ transactions, expenses, range: makeDashboardRange('week', now, 'calendar') });
+  const rolling = buildSalesDataset({ transactions, expenses, range: makeDashboardRange('week', now, 'rolling') });
+  assert.equal(calendar.stats.revenue, 5000);
+  assert.equal(calendar.stats.expenses, 1300);
+  assert.equal(calendar.stats.net, 3700);
+  assert.equal(rolling.stats.revenue, 8000);
+  assert.equal(rolling.stats.expenses, 2000);
+});
+
 test('el mes calendario respeta febrero bisiesto y los meses de 30 y 31 días', () => {
   const leapFebruary = makeDashboardRange('month', localDate(2028, 2, 29), 'calendar');
   const april = makeDashboardRange('month', localDate(2026, 4, 30), 'calendar');
@@ -95,4 +114,21 @@ test('ventas y gastos usan juntos el rango calendario local', () => {
   assert.equal(dataset.stats.revenue, 50);
   assert.equal(dataset.stats.expenses, 18);
   assert.equal(dataset.stats.net, 32);
+});
+
+test('el ingreso de Mes cambia solo por las ventas que entran en cada rango', () => {
+  const now = localDate(2026, 12, 12);
+  const transactions = [
+    { id: 1, createdAt: '2026-11-12T23:59:59-03:00', total: 50000 },
+    { id: 2, createdAt: '2026-11-13T00:00:00-03:00', total: 500 },
+    { id: 3, createdAt: '2026-11-30T23:59:59-03:00', total: 700 },
+    { id: 4, createdAt: '2026-12-01T00:00:00-03:00', total: 2000 },
+    { id: 5, createdAt: '2026-12-12T09:00:00-03:00', total: 1100 },
+    { id: 6, createdAt: '2026-12-13T00:00:00-03:00', total: 30000 },
+    { id: 7, createdAt: '2026-12-12T09:00:00-03:00', total: 40000, status: 'voided' },
+  ];
+  const revenue = (mode) => buildSalesDataset({ transactions, range: makeDashboardRange('month', now, mode) }).stats.revenue;
+  assert.equal(revenue('rolling'), 4300);
+  assert.equal(revenue('calendar'), 3100);
+  assert.equal(revenue('rolling'), 4300);
 });

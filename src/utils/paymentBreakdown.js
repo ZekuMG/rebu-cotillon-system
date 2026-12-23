@@ -70,7 +70,11 @@ export const createOrderPaymentEntry = (overrides = {}) => {
   return {
     id: overrides.id || buildRandomId('order_entry'),
     entryType: overrides.entryType || overrides.type || 'payment',
-    createdAt: overrides.createdAt || overrides.created_at || new Date().toISOString(),
+    createdAt: overrides.createdAt || overrides.created_at || (
+      Object.hasOwn(overrides, 'createdAt') || Object.hasOwn(overrides, 'created_at')
+        ? null
+        : new Date().toISOString()
+    ),
     amount: roundCurrency(
       overrides.amount ??
       lines.reduce((sum, line) => sum + roundCurrency(line.amount), 0),
@@ -198,7 +202,7 @@ export const normalizeOrderPaymentHistory = (
 
     if (entryLike) {
       return paymentHistory
-        .map((entry) => createOrderPaymentEntry(entry))
+        .map((entry) => createOrderPaymentEntry({ ...entry, createdAt: entry?.createdAt || entry?.created_at || null }))
         .filter((entry) => entry.lines.length > 0 && Number(entry.amount || 0) > 0);
     }
 
@@ -215,6 +219,7 @@ export const normalizeOrderPaymentHistory = (
       ? [createOrderPaymentEntry({
           id: 'legacy_order_payment',
           entryType: 'legacy',
+          createdAt: null,
           amount: fallbackPaidTotal,
           lines: legacyLines.map((line) => createOrderPaymentLine(line)),
         })]
@@ -236,6 +241,7 @@ export const normalizeOrderPaymentHistory = (
   return [createOrderPaymentEntry({
     id: 'legacy_order_payment',
     entryType: 'legacy',
+    createdAt: null,
     amount: paidTotal,
     lines: legacyLines.map((line) => createOrderPaymentLine(line)),
   })];
@@ -391,6 +397,27 @@ export const normalizePaymentBreakdown = (
     cashReceived,
     cashChange,
   }];
+};
+
+// Al editar una venta solo se reutilizan los datos ingresados. Los importes
+// cobrados, recargos y vueltos de la venta original pueden haber cambiado.
+export const rebuildEditedSalePayments = (lines, subtotal) => {
+  const total = roundCurrency(subtotal);
+  const split = lines.length > 1;
+  const firstAmount = split
+    ? Math.min(Math.max(roundCurrency(lines[0].amount), 0), total)
+    : total;
+  const payments = lines.slice(0, 2).map((line, index) => ({
+    id: line.id,
+    method: line.method,
+    amount: index === 0 ? firstAmount : Math.max(roundCurrency(total - firstAmount), 0),
+    installments: line.installments,
+    // En pagos divididos la parte en efectivo se cobra por su importe exacto.
+    cashReceived: !split && line.method === 'Efectivo' && Number(line.cashReceived) > 0
+      ? line.cashReceived
+      : undefined,
+  }));
+  return normalizePaymentBreakdown(payments, 'Efectivo', 0, 0, 0, total);
 };
 
 export const getPaymentBreakdownTotals = (paymentLines = []) => {

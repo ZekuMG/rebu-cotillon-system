@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Calculator, Percent } from 'lucide-react';
+import { Calculator, Percent } from 'lucide-react';
 import { FancyPrice } from '../FancyPrice';
 import {
   DEFAULT_VAT_PERCENT,
@@ -40,12 +40,12 @@ export const PricingFormulaControls = ({
 
   return (
     <div className={flat ? '' : `rounded-lg border ${compact ? 'p-2' : 'p-2.5'} ${shellClass}`}>
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 leading-snug">
         <span className={`flex items-center gap-1.5 text-[9px] font-black uppercase tracking-[0.12em] ${mutedClass}`}>
           <Calculator size={12} /> Margen real sobre la venta
         </span>
         {explainMultiplier && currentMultiplier > 0 ? (
-          <span className={`text-[9px] font-black tabular-nums ${dark ? 'text-emerald-200' : 'text-emerald-700'}`}>
+          <span className={`shrink-0 text-[10px] font-black tabular-nums ${dark ? 'text-emerald-200' : 'text-emerald-700'}`}>
             Venta ×{formatMultiplier(currentMultiplier)}
           </span>
         ) : (
@@ -53,8 +53,8 @@ export const PricingFormulaControls = ({
         )}
       </div>
 
-      <div className={`mt-2 grid gap-2 ${explainMultiplier ? 'grid-cols-2' : 'grid-cols-[1fr_72px]'}`}>
-        <div className={`grid gap-1 ${explainMultiplier ? 'col-span-2 grid-cols-2' : 'grid-cols-4'}`}>
+      <div className="mt-1.5 grid grid-cols-[minmax(0,1fr)_68px] gap-1.5">
+        <div className="grid grid-cols-4 gap-1">
           {GROSS_MARGIN_PRESETS.map((preset) => (
             <button
               key={preset}
@@ -62,47 +62,35 @@ export const PricingFormulaControls = ({
               onClick={() => onMarginChange?.(preset)}
               aria-pressed={Number(marginPercent) === preset}
               aria-label={explainMultiplier ? `${preset}% de margen real, venta por ${formatMultiplier(getGrossMarginSaleMultiplier(preset))}` : undefined}
-              className={`${explainMultiplier ? 'flex h-12 flex-col items-start justify-center px-2.5 text-left' : 'h-8'} rounded-md border text-[10px] font-black tabular-nums transition-colors ${
+              title={explainMultiplier ? `${preset}% de margen · Venta ×${formatMultiplier(getGrossMarginSaleMultiplier(preset))}` : undefined}
+              className={`h-8 rounded-md border text-[10px] font-black tabular-nums transition-colors ${
                 Number(marginPercent) === preset
                   ? activeMarginClass
                   : inactiveMarginClass
               }`}
             >
-              {explainMultiplier ? (
-                <>
-                  <span className="whitespace-nowrap text-[11px]">Venta ×{formatMultiplier(getGrossMarginSaleMultiplier(preset))}</span>
-                  <span className={`mt-0.5 whitespace-nowrap text-[8px] ${Number(marginPercent) === preset ? 'opacity-80' : mutedClass}`}>{preset}% margen real</span>
-                </>
-              ) : `${preset}%`}
+              {preset}%
             </button>
           ))}
         </div>
-        <label className={`${explainMultiplier ? 'col-span-2' : ''} flex h-8 overflow-hidden rounded-md border ${controlClass}`}>
-          {explainMultiplier ? (
-            <span className={`flex items-center px-2 text-[9px] font-black uppercase tracking-wide ${mutedClass}`}>Otro margen</span>
-          ) : null}
+        <label title="Margen real manual" className={`flex h-8 overflow-hidden rounded-md border focus-within:border-emerald-400 ${controlClass}`}>
           <input
             type="text"
             inputMode="decimal"
             aria-label="Margen real manual"
             value={marginPercent}
             onChange={(event) => onMarginChange?.(event.target.value)}
-            className="min-w-0 flex-1 bg-transparent px-2 text-right text-xs font-black tabular-nums outline-none"
+            className="min-w-0 flex-1 bg-transparent px-1 text-right text-xs font-black tabular-nums outline-none"
           />
           <span className={`flex w-6 items-center justify-center border-l ${dark ? 'border-slate-700' : 'border-slate-200'} ${mutedClass}`}>
             <Percent size={11} />
           </span>
-          {explainMultiplier && currentMultiplier > 0 ? (
-            <span className={`flex min-w-[76px] items-center justify-center gap-1 border-l px-2 text-[9px] font-black tabular-nums ${dark ? 'border-slate-700 text-emerald-200' : 'border-slate-200 text-emerald-700'}`}>
-              <ArrowRight size={10} /> venta ×{formatMultiplier(currentMultiplier)}
-            </span>
-          ) : null}
         </label>
       </div>
 
       {showVatMode ? (
-        <div className="mt-3">
-          <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="mt-2">
+          <div className="mb-1 flex items-center justify-between gap-2 leading-snug">
             <span className={`text-[9px] font-black uppercase tracking-[0.12em] ${mutedClass}`}>El costo cargado</span>
             <span className={`text-[9px] font-bold tabular-nums ${mutedClass}`}>IVA {String(DEFAULT_VAT_PERCENT).replace('.', ',')}%</span>
           </div>
@@ -133,11 +121,13 @@ export const PricingFormulaControls = ({
         </div>
       ) : null}
 
-      <p className={`mt-2 text-[9px] font-bold leading-snug ${mutedClass}`}>
-        {showVatMode && costIncludesVat
-          ? `El costo ya trae el IVA: se multiplica por ${formatMultiplier(currentMultiplier)} para llegar a la venta (${marginPercent}% de margen).`
-          : `Primero se le suma el IVA al costo y después se multiplica por ${formatMultiplier(currentMultiplier)} (${marginPercent}% de margen).`}
-      </p>
+      {!(compact && explainMultiplier) && (
+        <p className={`mt-2 text-[9px] font-bold leading-snug ${mutedClass}`}>
+          {showVatMode && costIncludesVat
+            ? 'El costo ya trae el IVA. Se usa tal cual para calcular la venta.'
+            : 'Primero se le suma el IVA al costo y después se calcula la venta.'}
+        </p>
+      )}
     </div>
   );
 };
@@ -158,7 +148,7 @@ export const PricingFormulaTrace = ({
   return (
     <div className={`flex flex-wrap items-center gap-1.5 text-[9px] font-black tabular-nums ${
       flat
-        ? `border-t pt-2 ${dark ? 'border-slate-700/70' : 'border-slate-200'}`
+        ? `mt-1 border-t pt-1 leading-snug ${dark ? 'border-slate-700/70' : 'border-slate-200'}`
         : `rounded-md border px-2 py-1.5 ${dark ? 'border-slate-700/70 bg-slate-950/25' : 'border-slate-200 bg-slate-50/80'}`
     }`}>
       <span className={labelClass}>Costo</span>
@@ -177,10 +167,14 @@ export const PricingFormulaTrace = ({
           <span className={dark ? 'text-sky-200' : 'text-sky-700'}><FancyPrice amount={realCost} /></span>
         </>
       )}
-      <span className={separatorClass}>→</span>
-      <span className={dark ? 'text-emerald-200' : 'text-emerald-700'}>
-        × {formatMultiplier(getGrossMarginSaleMultiplier(marginPercent))} ({marginPercent}% de margen)
-      </span>
+      {!flat && (
+        <>
+          <span className={separatorClass}>→</span>
+          <span className={dark ? 'text-emerald-200' : 'text-emerald-700'}>
+            × {formatMultiplier(getGrossMarginSaleMultiplier(marginPercent))} ({marginPercent}% de margen)
+          </span>
+        </>
+      )}
       <span className={separatorClass}>→</span>
       <span className={dark ? 'text-emerald-100' : 'text-emerald-800'}>Venta <FancyPrice amount={salePrice} /></span>
       {Number(excelSalePrice) > 0 ? (

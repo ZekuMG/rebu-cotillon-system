@@ -70,9 +70,12 @@ _rebu_analysis_temp/
 /supabase/.temp/
 /src/*.bak-*
 /mobile/dist/
+/purchases/dist/
 
 # Local release checks and Python bytecode.
 /.codex-tmp/
 /.codex-build-check/
 __pycache__/
 *.pyc
+/.playwright-cli/
+/purchases/.openai/

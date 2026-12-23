@@ -1,16 +1,23 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 
-export default function useDialogFocus(dialogRef, onClose, busyRef) {
+export default function useDialogFocus(dialogRef, onClose, busyRef, enabled = true) {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   useEffect(() => {
+    if (!enabled || !dialogRef.current) return undefined;
     const previousFocus = document.activeElement;
     const dialog = dialogRef.current;
+    const isTopDialog = () => [...document.querySelectorAll('[aria-modal="true"]')]
+      .filter((element) => !element.closest('[data-rebu-notification]') && element.getClientRects().length > 0).at(-1) === dialog;
     const notificationButton = document.querySelector('[data-rebu-notification] button');
     if (notificationButton) notificationButton.focus();
     else if (window.matchMedia('(min-width: 641px)').matches) {
-      dialog?.querySelector('[data-dialog-initial-focus], input, button')?.focus();
+      const initial = dialog.querySelector('[data-dialog-initial-focus]:not(:disabled)')
+        || dialog.querySelector('input:not(:disabled), button:not(:disabled)');
+      (initial || dialog).focus();
     } else dialog?.focus();
     const handleKey = (event) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || !isTopDialog()) return;
       const notification = document.querySelector('[data-rebu-notification]');
       if (notification?.getClientRects().length) {
         const acknowledge = notification.querySelector('button');
@@ -26,7 +33,7 @@ export default function useDialogFocus(dialogRef, onClose, busyRef) {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        if (!busyRef.current) onClose();
+        if (!busyRef.current) onCloseRef.current();
       }
       if (event.key !== 'Tab') return;
       const controls = [...dialog.querySelectorAll('button, input, textarea, select, [tabindex="0"]')]
@@ -44,5 +51,5 @@ export default function useDialogFocus(dialogRef, onClose, busyRef) {
       if (topNoticeButton) topNoticeButton.focus();
       else if (previousFocus?.isConnected) previousFocus.focus();
     };
-  }, [dialogRef, onClose, busyRef]);
+  }, [dialogRef, busyRef, enabled]);
 }

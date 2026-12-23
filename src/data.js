@@ -15,7 +15,7 @@ export const INITIAL_MEMBERS = [
     name: 'Socio Prueba',
     dni: '12345678',
     phone: '1122334455',
-    email: 'socio@test.com',
+    email: 'socio@demo.invalid',
     extraInfo: 'Socio inicial del sistema',
     points: 50,
     history: [],

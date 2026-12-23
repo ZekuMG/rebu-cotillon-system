@@ -1,12 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CalendarRange, CheckCircle2, ChevronDown, ClipboardList, CreditCard, FileText, Package, Pencil, Plus, ReceiptText, Search, Trash2, Wallet, X } from 'lucide-react';
 import Swal from 'sweetalert2';
 import BudgetBuilderModal from '../components/BudgetBuilderModal';
+import ProductDepositModal from '../components/ProductDepositModal';
+import ProductDepositDetail, { ProductDepositCard } from '../components/ProductDepositDetail';
+import ProductDepositPaymentModal from '../components/ProductDepositPaymentModal';
 import AsyncActionButton from '../components/AsyncActionButton';
 import { FancyPrice } from '../components/FancyPrice';
+import useDialogFocus from '../hooks/useDialogFocus';
 import usePendingAction from '../hooks/usePendingAction';
 import { calculateBudgetLineSubtotal, deriveOrderStatus, formatBudgetItemQuantity, hydrateBudgetSnapshot } from '../utils/budgetHelpers';
-import { formatCurrency, formatDateAR } from '../utils/helpers';
+import { formatCurrency } from '../utils/helpers';
+import {
+  formatOrderCreatedDate, formatOrderPickupDate, getOrderPickupDateError,
+  normalizeOrderPickupDate, sortOrdersByCreatedDate,
+} from '../utils/orderDates';
 import {
   createPaymentLine,
   getPaymentBreakdownDisplayItems,
@@ -18,14 +27,19 @@ import {
   normalizeOrderPaymentHistory,
 } from '../utils/paymentBreakdown';
 import { hasPermission } from '../utils/userPermissions';
-import { isOrderStockPending } from '../utils/orderStockPolicy';
+import { isOrderStockPending, isOrderStockReserved } from '../utils/orderStockPolicy';
+import { getProductDepositStage, isProductDeposit } from '../utils/productDeposits';
+import { getSearchTerms, normalizeSearchText } from '../utils/searchText';
 import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import { formatRecordCode as codigoDeRegistro } from '../utils/recordCode';
 
 const RECORD_TYPE_LABELS = { budget: 'Presupuesto', order: 'Pedido' };
+const getRecordTypeLabel = (record) => isProductDeposit(record) ? 'Producto señado' : RECORD_TYPE_LABELS[record.type];
+const getCustomRecordTitle = (record) => {
+  const title = record?.documentTitle?.trim();
+  return title && title.toLowerCase() !== getRecordTypeLabel(record).toLowerCase() ? title : '';
+};
 const STATUS_STYLES = {
-  Presupuesto: 'bg-slate-100 text-slate-600 border-slate-200',
-  Creado: 'bg-sky-50 text-sky-700 border-sky-200',
   Pendiente: 'bg-amber-50 text-amber-700 border-amber-200',
   'Se\u00f1ado': 'bg-sky-50 text-sky-700 border-sky-200',
   Pagado: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -33,7 +47,6 @@ const STATUS_STYLES = {
   Retirado: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200',
 };
 const STATUS_TONES = {
-  Creado: 'info',
   Pendiente: 'warning',
   'Se\u00f1ado': 'info',
   Pagado: 'success',
@@ -67,7 +80,7 @@ const ORDER_PAYMENT_METHODS = [
 const roundOrderPaymentValue = (value) => Math.round((Number(value) || 0) * 100) / 100;
 
 const normalizeLegacyOrderStatus = (value = '') => String(value || '').replace('Se?ado', 'Se\u00f1ado').replace('Se?ado', 'Se\u00f1ado');
-const formatPickupDate = (pickupDate) => (!pickupDate ? 'Sin fecha' : formatDateAR(`${pickupDate}T12:00:00`));
+const formatPickupDate = formatOrderPickupDate;
 const getSharedRecordId = (recordOrType, id, budgetId) => {
   if (recordOrType && typeof recordOrType === 'object') {
     return recordOrType.type === 'order' && recordOrType.budgetId ? recordOrType.budgetId : recordOrType.id;
@@ -285,17 +298,54 @@ const buildRecordView = (record, membersMap, type) => {
   };
 };
 
-function MiniModal({ title, children, onClose, maxWidth = 'max-w-md' }) {
-  return (
+function MiniModal({
+  title, children, onClose, onConfirm, confirmLabel, pending, loadingLabel = 'Guardando...',
+  maxWidth = 'max-w-md', correction = false, alignActionsRight = false,
+}) {
+  const dialogRef = useRef(null);
+  const busyRef = useRef(pending);
+  const titleId = useId();
+  busyRef.current = pending;
+  useDialogFocus(dialogRef, onClose, busyRef);
+
+  return createPortal(
     <div className="orders-view fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/70 p-4">
-      <div className={`w-full ${maxWidth} max-h-[92vh] overflow-hidden rounded-[24px] border border-slate-200 bg-white shadow-2xl`}>
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
-          <h3 className="text-sm font-black uppercase tracking-[0.16em] text-slate-800">{title}</h3>
-          <button type="button" onClick={onClose} className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 transition hover:bg-slate-100"><X size={16} /></button>
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-busy={pending}
+        tabIndex={-1}
+        className={`order-mini-dialog flex max-h-[calc(100dvh-36px)] w-full ${maxWidth} flex-col overflow-hidden rounded-[24px] border border-slate-200 bg-white shadow-2xl outline-none`}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-200 px-4 py-2">
+          <h3 id={titleId} className="text-sm font-black uppercase tracking-[0.16em] text-slate-800">{title}</h3>
+          <button type="button" aria-label="Cerrar" disabled={pending} onClick={onClose} className="rounded-xl border border-slate-200 bg-white p-2 text-slate-500 transition hover:bg-slate-100"><X size={16} /></button>
         </div>
-        <div className="max-h-[calc(92vh-58px)] overflow-y-auto p-3 scrollbar-hide">{children}</div>
+        <div className="scrollbar-visible min-h-0 overflow-y-auto overscroll-contain p-3">
+          <fieldset disabled={pending} className="min-w-0">{children}</fieldset>
+        </div>
+        <footer className="shrink-0 border-t border-slate-200 px-3 py-2">
+          <div className={`grid grid-cols-2 gap-2 ${alignActionsRight ? 'lg:ml-auto lg:w-[44%]' : ''}`}>
+            <button type="button" onClick={onClose} disabled={pending} className="rounded-[14px] border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-600 transition hover:bg-slate-100">
+              Cancelar
+            </button>
+            <AsyncActionButton
+              onAction={onConfirm}
+              pending={pending}
+              loadingLabel={loadingLabel}
+              className={`rounded-[14px] border px-4 py-2 text-sm font-black transition disabled:cursor-not-allowed disabled:opacity-60 ${correction
+                ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
+                : 'border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100'}`}
+            >
+              {confirmLabel}
+            </AsyncActionButton>
+          </div>
+        </footer>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -366,36 +416,35 @@ function FilterSelect({ label, value, options, onChange }) {
   );
 }
 
-function RecordCard({ record, isActive, onSelect }) {
-  const statusLabel = record.type === 'budget' ? 'Creado' : record.status;
+const RecordCard = React.memo(function RecordCard({ record, isActive, onSelect }) {
   const hasPendingStock = record.type === 'order' && isOrderStockPending(record);
   const itemCount = record.items?.length || record.itemsSnapshot?.length || 0;
-  const recordTitle = record.documentTitle || (record.type === 'order' ? 'PEDIDO' : 'PRESUPUESTO');
+  const recordTitle = getCustomRecordTitle(record);
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={() => onSelect(`${record.type}-${record.id}`)}
       aria-pressed={isActive}
       className={`order-record-card ${isActive ? 'is-active' : ''}`}
     >
       <div className="order-record-topline">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] text-slate-600">{RECORD_TYPE_LABELS[record.type]}</span>
-          <span className={`rounded-full border px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] ${STATUS_STYLES[statusLabel] || STATUS_STYLES.Pendiente}`}>{statusLabel}</span>
-          {hasPendingStock && <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] text-amber-700">Stock pendiente</span>}
+        <div className="order-record-labels">
+          <span>{getRecordTypeLabel(record)}</span>
+          {record.type === 'order' && (
+            <span className={`order-record-status rounded-full border uppercase ${STATUS_STYLES[record.status] || STATUS_STYLES.Pendiente}`}>{record.status}</span>
+          )}
+          {hasPendingStock && <span className="order-record-stock">Stock pendiente</span>}
         </div>
         <div className="order-record-reference">
-          <span>{formatDateAR(record.createdAt)}</span>
+          <span>{formatOrderCreatedDate(record)}</span>
           <span>{formatRecordCode(record)}</span>
         </div>
       </div>
 
       <div className="order-record-main">
         <div className="min-w-0">
-          <p className="order-record-customer">{record.customerName}</p>
-          <p className="order-record-title" title={recordTitle}>
-            <span>Título:</span> {recordTitle}
-          </p>
+          <p className="order-record-customer" title={record.customerName}>{record.customerName}</p>
+          {recordTitle && <p className="order-record-title" title={recordTitle}><span>Título:</span> {recordTitle}</p>}
         </div>
         <p className="order-record-amount"><FancyPrice amount={record.totalAmount} /></p>
       </div>
@@ -407,18 +456,13 @@ function RecordCard({ record, isActive, onSelect }) {
         <div className="order-record-stats">
           {record.type === 'budget' ? <span>Items: {itemCount}</span> : <><span>Seña: {formatCurrency(record.depositAmount || 0)}</span><span>Restante: {formatCurrency(record.remainingAmount || 0)}</span></>}
         </div>
-        {isActive && (
-          <span className="order-record-selected">
-            <CheckCircle2 size={10} />
-            Seleccionado
-          </span>
-        )}
       </div>
     </button>
   );
-}
+});
 
-function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint = '', compact = false }) {
+function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint = '', compact = false, variant = 'default', error = '' }) {
+  const editorId = useId();
   const normalizedLines = useMemo(() => getNormalizedOrderDraftLines(draft), [draft]);
   const totalAmount = Math.max(roundOrderPaymentValue(draft?.amountInput || 0), 0);
   const paymentSummary = getPaymentSummary(
@@ -437,10 +481,10 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
     });
   };
 
-  const handleMethodSelect = (methodId) => {
+  const handleMethodSelect = (methodId, lineIndex) => {
     updateDraft((prev) => {
       const nextLines = getNormalizedOrderDraftLines(prev).map((line) => ({ ...line }));
-      const targetIndex = prev.isSplitPayment ? (prev.activeLineIndex === 1 ? 1 : 0) : 0;
+      const targetIndex = prev.isSplitPayment ? (lineIndex ?? (prev.activeLineIndex === 1 ? 1 : 0)) : 0;
       nextLines[targetIndex] = {
         ...nextLines[targetIndex],
         method: methodId,
@@ -521,8 +565,26 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
     ? normalizedLines[draft.activeLineIndex === 1 ? 1 : 0]?.method || normalizedLines[0]?.method || 'Efectivo'
     : normalizedLines[0]?.method || 'Efectivo';
 
+  if (variant === 'deposit') return (
+    <div className="pd-payment-editor">
+      <label htmlFor={`${editorId}-amount`}><span>{title}</span><input id={`${editorId}-amount`} name="deposit-payment-amount" type="number" inputMode="decimal" autoComplete="off" min="0.01" max={maxAmount} step="0.01" aria-label={title} value={draft?.amountInput || ''} aria-invalid={Boolean(error)} aria-describedby={error ? `${editorId}-error` : undefined} onChange={(event) => onChange((prev) => setOrderPaymentDraftAmount(prev, event.target.value))} placeholder="0,00" /></label>
+      {error && <p id={`${editorId}-error`} role="alert" className="pd-field-error">{error}</p>}
+      {normalizedLines.map((line, index) => {
+        const cashMissing = line.method === 'Efectivo' ? getPaymentLineCashMissing(line) : 0;
+        const change = line.method === 'Efectivo' ? getPaymentLineCashChange(line) : 0;
+        return <div className="pd-payment-line" key={line.id}>
+          <fieldset className="pd-methods"><legend>{draft.isSplitPayment ? `Medio de pago ${index + 1}` : 'Medio de pago'}</legend>{ORDER_PAYMENT_METHODS.map(({ id, label, icon: Icon }) => <label key={id}><input type="radio" name={`${editorId}-method-${index}`} value={id} checked={line.method === id} onChange={() => handleMethodSelect(id, index)} /><Icon size={14} aria-hidden="true" /><span>{label}</span></label>)}</fieldset>
+          {draft.isSplitPayment && (index === 0 ? <label><span>Importe con {getPaymentMethodLabel(line.method)}</span><input type="number" inputMode="decimal" min="0" max={totalAmount} step="0.01" name="deposit-first-payment" aria-label="Importe del primer medio de pago" value={line.amount} onChange={(event) => handlePrimaryAmountChange(event.target.value)} /></label> : <p className="pd-split-balance">Resto con {getPaymentMethodLabel(line.method)}<strong>{formatCurrency(line.amount)}</strong></p>)}
+          {line.method === 'Credito' && <label><span>Cuotas</span><select aria-label={`Cuotas del pago ${index + 1}`} value={Number(line.installments || 1)} onChange={(event) => handleInstallmentsChange(index, event.target.value)}>{[1, 3, 6, 12].map((value) => <option key={value} value={value}>{value === 1 ? '1 pago' : `${value} cuotas`}</option>)}</select></label>}
+          {line.method === 'Efectivo' && <><label><span>Efectivo recibido <small>(opcional)</small></span><input type="number" inputMode="decimal" name={`deposit-cash-${index}`} min="0" step="0.01" value={line.cashReceived === '' ? '' : line.cashReceived} onChange={(event) => handleCashReceivedChange(index, event.target.value)} placeholder="Importe exacto" aria-label={`Efectivo recibido${draft.isSplitPayment ? ` en el pago ${index + 1}` : ''}`} aria-invalid={cashMissing > 0} /><small className="pd-cash-hint">Si dejás este campo vacío, se toma el importe exacto.</small></label>{cashMissing > 0 ? <p className="pd-cash-result is-error" role="status">Faltan para cubrir este pago<strong>{formatCurrency(cashMissing)}</strong></p> : change > 0 && <p className="pd-cash-result" role="status">Vuelto a entregar<strong>{formatCurrency(change)}</strong></p>}</>}
+        </div>;
+      })}
+      <button type="button" className="pd-split-toggle" aria-pressed={draft.isSplitPayment} onClick={handleSplitToggle}>{draft.isSplitPayment ? 'Usar un solo medio de pago' : 'Dividir entre dos medios de pago'}</button>
+    </div>
+  );
+
   return (
-    <div className={compact ? 'space-y-2' : 'space-y-3'}>
+    <div data-order-payment-editor data-order-payment-split={draft?.isSplitPayment ? 'true' : 'false'} className={compact ? 'space-y-2' : 'space-y-3'}>
       <label className={`block border px-3 py-2 ${compact ? 'rounded-[14px] border-sky-100 bg-sky-50/70' : 'rounded-2xl border-slate-200 bg-slate-50'}`}>
         <span className="mb-1 flex items-center gap-1 text-[10px] font-black uppercase tracking-[0.16em] text-slate-400">
           <Wallet size={11} />
@@ -530,6 +592,8 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
         </span>
         <input
           type="number"
+          data-dialog-initial-focus
+          aria-label={title}
           min="0"
           step="0.01"
           value={draft?.amountInput || ''}
@@ -564,7 +628,7 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
           </button>
         </div>
 
-        <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+        <div data-order-payment-methods className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
           {ORDER_PAYMENT_METHODS.map(({ id, label, icon: Icon }) => {
             const isActive = activeMethod === id;
             return (
@@ -593,6 +657,7 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
             return (
               <div
                 key={line.id || `order_line_${index}`}
+                data-order-payment-line
                 className={`border p-3 ${compact ? 'rounded-[14px]' : 'rounded-2xl'} ${
                   draft?.isSplitPayment && draft?.activeLineIndex === index
                     ? 'border-sky-200 bg-white shadow-sm'
@@ -621,7 +686,7 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
                   ) : null}
                 </div>
 
-                <div className={`mt-2 rounded-xl border px-3 py-2 ${compact ? 'border-sky-100 bg-white/90' : 'border-slate-200 bg-slate-50'}`}>
+                <div data-order-payment-amount className={`mt-2 rounded-xl border px-3 py-2 ${compact ? 'border-sky-100 bg-white/90' : 'border-slate-200 bg-slate-50'}`}>
                   <p className="text-[9px] font-black uppercase tracking-[0.1em] text-slate-400">Monto</p>
                   {draft?.isSplitPayment && index === 0 ? (
                     <input
@@ -685,11 +750,15 @@ function OrderPaymentEditor({ draft, onChange, maxAmount, title = 'Abono', hint 
   );
 }
 
-export default function OrdersView({ budgets, orders, members, inventory, categories, offers, currentUser = null, isLoading = false, emptyStateMessage = '', onCreateBudget, onUpdateBudget, onUpdateOrder, onUpdateOrderDeposit, onDeleteBudget, onDeleteOrder, onConvertBudgetToOrder, onRegisterOrderPayment, onCancelOrder, onMarkOrderRetired, onPrintRecord }) {
+export default function OrdersView({ budgets, orders, members, inventory, categories, offers, currentUser = null, isLoading = false, emptyStateMessage = '', onCreateBudget, onCreateProductDeposit, onUpdateBudget, onUpdateOrder, onUpdateOrderDeposit, onDeleteBudget, onDeleteOrder, onConvertBudgetToOrder, onRegisterOrderPayment, onCancelOrder, onMarkOrderRetired, onPrintRecord }) {
+  const [section, setSection] = useState('budgets');
+  const [depositMobileDetail, setDepositMobileDetail] = useState(false);
+  const [depositModal, setDepositModal] = useState(null);
+  const [productDepositPaymentDraft, setProductDepositPaymentDraft] = useState(() => createOrderPaymentDraft(0));
+  const closeProductDepositModal = useCallback(() => setDepositModal(null), []);
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [selectedKey, setSelectedKey] = useState(null);
   const [isBudgetModalOpen, setIsBudgetModalOpen] = useState(false);
   const [editingBudget, setEditingBudget] = useState(null);
   const [isSavingBudget, setIsSavingBudget] = useState(false);
@@ -700,13 +769,13 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
   const [paymentTarget, setPaymentTarget] = useState(null);
   const [paymentDraft, setPaymentDraft] = useState(() => createOrderPaymentDraft(0));
   const [isSavingPayment, setIsSavingPayment] = useState(false);
+  const paymentSaveRef = useRef(false);
+  const closeOrderPayment = useCallback(() => { if (!paymentSaveRef.current) setPaymentTarget(null); }, []);
   const [depositEditTarget, setDepositEditTarget] = useState(null);
   const [depositEditDraft, setDepositEditDraft] = useState(() => createOrderPaymentDraft(0));
   const [isSavingDepositEdit, setIsSavingDepositEdit] = useState(false);
   const depositAmount = convertPaymentDraft.amountInput;
   const setDepositAmount = (value) => setConvertPaymentDraft((prev) => setOrderPaymentDraftAmount(prev, value));
-  const paymentAmount = paymentDraft.amountInput;
-  const setPaymentAmount = (value) => setPaymentDraft((prev) => setOrderPaymentDraftAmount(prev, value));
   const { isPending, runAction } = usePendingAction();
   const canCreateBudget = hasPermission(currentUser, 'orders.createBudget');
   const canEditBudget = hasPermission(currentUser, 'orders.editBudget');
@@ -741,19 +810,16 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
   );
 
   const membersMap = useMemo(() => new Map((members || []).map((member) => [String(member.id), member])), [members]);
-  const inventoryById = useMemo(
-    () => new Map((inventory || []).map((product) => [String(product.id), product])),
-    [inventory]
-  );
-  const inventoryByTitle = useMemo(
-    () =>
-      new Map(
-        (inventory || [])
-          .filter((product) => String(product.title || '').trim() !== '')
-          .map((product) => [String(product.title || '').trim().toLowerCase(), product])
-      ),
-    [inventory]
-  );
+  const { inventoryById, inventoryByTitle } = useMemo(() => {
+    const byId = new Map();
+    const byTitle = new Map();
+    for (const product of inventory || []) {
+      byId.set(String(product.id), product);
+      const title = String(product.title || '').trim().toLowerCase();
+      if (title) byTitle.set(title, product);
+    }
+    return { inventoryById: byId, inventoryByTitle: byTitle };
+  }, [inventory]);
   const allRecords = useMemo(() => {
     const activeOrders = (orders || []).filter((record) => record.isActive !== false);
     const linkedBudgetIds = new Set(
@@ -767,32 +833,43 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
       .filter((record) => !linkedBudgetIds.has(String(record.id)))
       .map((record) => buildRecordView(record, membersMap, 'budget'));
     const orderRecords = activeOrders.map((record) => buildRecordView(record, membersMap, 'order'));
-    return [...budgetRecords, ...orderRecords].sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    return sortOrdersByCreatedDate([...budgetRecords, ...orderRecords]);
   }, [budgets, orders, membersMap]);
-  const filteredRecords = useMemo(() => {
-    const searchWords = search.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const eligibleRecords = useMemo(() => {
     return allRecords.filter((record) => {
+      if (isProductDeposit(record) !== (section === 'deposits')) return false;
       if (typeFilter !== 'all' && record.type !== typeFilter) return false;
-      if (statusFilter !== 'all' && record.status !== statusFilter) return false;
-      if (searchWords.length === 0) return true;
-      const haystack = [record.customerName, record.customerPhone, record.documentTitle, record.eventLabel, record.status, record.customerKind, formatRecordCode(record)].filter(Boolean).join(' ').toLowerCase();
-      return searchWords.every((word) => haystack.includes(word));
+      if (section === 'deposits') {
+        const stage = getProductDepositStage(record).id;
+        if (statusFilter === 'pending' && stage !== 'pending') return false;
+        if (statusFilter === 'ready' && stage !== 'ready') return false;
+        if (statusFilter === 'closed' && !['collected', 'cancelled'].includes(stage)) return false;
+      } else if (statusFilter !== 'all' && record.status !== statusFilter) return false;
+      return true;
     });
-  }, [allRecords, search, statusFilter, typeFilter]);
+  }, [allRecords, statusFilter, typeFilter, section]);
+  const recordTexts = useMemo(() => eligibleRecords.map((record) => normalizeSearchText([
+    record.customerName, record.customerPhone, record.documentTitle, record.eventLabel,
+    record.status, record.customerKind, ...record.items.map((item) => item.title), formatRecordCode(record),
+  ].filter(Boolean).join(' '))), [eligibleRecords]);
+  const filteredRecords = useMemo(() => {
+    const words = getSearchTerms(search);
+    if (!words.length) return eligibleRecords;
+    return eligibleRecords.filter((_, index) => words.every((word) => recordTexts[index].includes(word)));
+  }, [eligibleRecords, recordTexts, search]);
   const visibleRecordsFeed = useIncrementalFeed(filteredRecords, {
-    resetKey: `${search}|${typeFilter}|${statusFilter}|${filteredRecords.length}`,
+    batchSize: 15,
+    compactBatchSize: 8,
+    resetKey: `${section}|${search}|${typeFilter}|${statusFilter}`,
   });
+  const firstKey = filteredRecords.length ? `${filteredRecords[0].type}-${filteredRecords[0].id}` : null;
+  const [selectedKey, setSelectedKey] = useState(firstKey);
+  const selectedRecord = useMemo(() => selectedKey
+    ? filteredRecords.find(record => `${record.type}-${record.id}` === selectedKey) || null
+    : null, [filteredRecords, selectedKey]);
   useEffect(() => {
-    if (filteredRecords.length === 0) {
-      if (selectedKey !== null) setSelectedKey(null);
-      return;
-    }
-    const hasSelected = filteredRecords.some((record) => `${record.type}-${record.id}` === selectedKey);
-    if (!hasSelected) {
-      setSelectedKey(`${filteredRecords[0].type}-${filteredRecords[0].id}`);
-    }
-  }, [filteredRecords, selectedKey]);
-  const selectedRecord = filteredRecords.find((record) => `${record.type}-${record.id}` === selectedKey) || null;
+    if (!selectedRecord && selectedKey !== firstKey) setSelectedKey(firstKey);
+  }, [firstKey, selectedKey, selectedRecord]);
   const hasSourceRecords = (budgets?.length || 0) > 0 || (orders?.length || 0) > 0;
   if (isLoading && !hasSourceRecords) {
     return (
@@ -816,11 +893,17 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
     );
   }
   const linkedOrderForBudget = selectedRecord?.type === 'budget' ? orders.find((order) => String(order.budgetId) === String(selectedRecord.id) && order.isActive !== false) : null;
-  const selectedRecordStatus = selectedRecord ? (selectedRecord.type === 'budget' ? 'Creado' : selectedRecord.status) : '';
+  const selectedRecordTitle = getCustomRecordTitle(selectedRecord);
+  const selectedRecordStatus = selectedRecord?.type === 'order' ? selectedRecord.status : '';
   const selectedRecordStatusTone = STATUS_TONES[selectedRecordStatus] || 'warning';
-  const selectedRecordPaymentItems = selectedRecord ? getPaymentBreakdownDisplayItems(selectedRecord.paymentBreakdown, selectedRecord.paymentMethod || 'Efectivo', selectedRecord.installments || 0, 0, 0, selectedRecord.totalAmount || 0) : [];
-  const selectedRecordPaymentSummary = selectedRecord ? getPaymentSummary(selectedRecord.paymentBreakdown, selectedRecord.paymentMethod || 'Efectivo', selectedRecord.installments || 0) : 'Efectivo';
   const selectedOrderPaymentHistory = selectedRecord?.type === 'order' ? (selectedRecord.paymentHistory || []) : [];
+  const showPaymentMethods = selectedRecord?.type === 'budget' ||
+    (selectedRecord?.paidTotal > 0 && !selectedOrderPaymentHistory.length);
+  const paymentMethods = showPaymentMethods ? getPaymentBreakdownDisplayItems(
+    selectedRecord.paymentBreakdown, selectedRecord.paymentMethod || 'Efectivo',
+    selectedRecord.installments || 0, 0, 0,
+    selectedRecord.type === 'budget' ? selectedRecord.totalAmount : selectedRecord.paidTotal,
+  ).map((item) => item.title).join(' + ') : '';
   const resolveRecordItemProduct = (item) => {
     if (item?.productId !== null && item?.productId !== undefined) {
       const productFromId = inventoryById.get(String(item.productId));
@@ -830,6 +913,20 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
     const normalizedTitle = String(item?.title || '').trim().toLowerCase();
     if (!normalizedTitle) return null;
     return inventoryByTitle.get(normalizedTitle) || null;
+  };
+
+  const handleSaveProductDeposit = async (payload) => {
+    if (depositModal?.record) return onUpdateOrder(depositModal.record.id, payload);
+    const payment = buildOrderPaymentPayload(productDepositPaymentDraft, payload.totalAmount);
+    if (payment.error) throw new Error(payment.error);
+    const saved = await onCreateProductDeposit(payload, payment);
+    if (saved) {
+      setSearch('');
+      setStatusFilter('all');
+      setSelectedKey(`order-${saved.id}`);
+      setDepositMobileDetail(true);
+    }
+    return saved;
   };
 
   const handleSaveBudget = async (payload) => {
@@ -850,6 +947,8 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
 
   const handleConvertBudget = async () => {
     if (!convertTarget) return;
+    const pickupError = getOrderPickupDateError(pickupDate);
+    if (pickupError) return void Swal.fire('Fecha inválida', pickupError, 'warning');
     const normalizedDepositPayload = buildOrderPaymentPayload(convertPaymentDraft, convertTarget.totalAmount || 0);
     if (convertPaymentDraft.amountInput && normalizedDepositPayload.error) {
       return void Swal.fire('Seña inválida', normalizedDepositPayload.error, 'warning');
@@ -874,7 +973,7 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
     setIsConverting(true);
     try {
       const newOrder = await onConvertBudgetToOrder(convertTarget, {
-        pickupDate: pickupDate || null,
+        pickupDate: normalizeOrderPickupDate(pickupDate) || null,
         depositPayment: normalizedDeposit > 0 ? normalizedDepositPayload : { amount: 0, paymentBreakdown: [] },
       });
       if (newOrder?.id) {
@@ -889,15 +988,29 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
   };
 
   const handleSavePayment = async () => {
+    if (paymentSaveRef.current) return null;
     const normalizedPayment = buildOrderPaymentPayload(paymentDraft, paymentTarget?.remainingAmount || 0);
-    if (normalizedPayment.error) return void Swal.fire('Monto inválido', normalizedPayment.error, 'warning');
-    if (!paymentTarget || Number(paymentAmount) <= 0) return void Swal.fire('Monto inválido', 'Ingresá un pago mayor a cero para continuar.', 'warning');
+    if (normalizedPayment.error) {
+      if (isProductDeposit(paymentTarget)) throw new Error(normalizedPayment.error);
+      await Swal.fire('Monto inválido', normalizedPayment.error, 'warning');
+      return null;
+    }
+    if (!paymentTarget) return null;
+    paymentSaveRef.current = true;
     setIsSavingPayment(true);
     try {
-      await onRegisterOrderPayment(paymentTarget, normalizedPayment);
+      const saved = await onRegisterOrderPayment(paymentTarget, normalizedPayment);
+      if (!saved) return null;
+      if (isProductDeposit(paymentTarget)) {
+        setStatusFilter('all');
+        setSelectedKey(`order-${saved.id}`);
+        setDepositMobileDetail(true);
+      }
       setPaymentTarget(null);
       setPaymentDraft(createOrderPaymentDraft(0));
+      return saved;
     } finally {
+      paymentSaveRef.current = false;
       setIsSavingPayment(false);
     }
   };
@@ -950,8 +1063,11 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
 
   const handleRetireOrder = async (orderRecord) => {
     if (Number(orderRecord.remainingAmount || 0) > 0) return void Swal.fire('Saldo pendiente', 'El pedido debe estar totalmente abonado para retirarse.', 'warning');
-    const result = await Swal.fire({ title: 'Marcar como retirado', text: 'El pedido quedará cerrado como entregado.', icon: 'question', showCancelButton: true, confirmButtonText: 'Sí, marcar', cancelButtonText: 'Cancelar', confirmButtonColor: '#059669', cancelButtonColor: '#94a3b8' });
-    if (result.isConfirmed) await onMarkOrderRetired(orderRecord);
+    const result = await Swal.fire({ title: 'Marcar como retirado', text: isProductDeposit(orderRecord) ? 'Confirmá que el socio recibió los productos. La reserva quedará cerrada como entregada.' : 'El pedido quedará cerrado como entregado.', icon: 'question', showCancelButton: true, confirmButtonText: 'Sí, marcar', cancelButtonText: 'Cancelar', confirmButtonColor: '#059669', cancelButtonColor: '#94a3b8' });
+    if (result.isConfirmed) {
+      const saved = await onMarkOrderRetired(orderRecord);
+      if (saved && isProductDeposit(orderRecord)) { setStatusFilter('all'); setSelectedKey(`order-${saved.id}`); }
+    }
   };
 
   const handleCancelSelectedOrder = async (orderRecord) => {
@@ -959,8 +1075,10 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
     const currentPaid = Number(orderRecord.paidTotal || 0);
     const hasDeposit = currentDeposit > 0 || currentPaid > 0;
     const result = await Swal.fire({
-      title: 'Cancelar pedido',
-      text: hasDeposit ? 'Elegí si querés conservar la seña o devolverla.' : 'El pedido pasará a estado cancelado.',
+      title: isProductDeposit(orderRecord) ? 'Cancelar reserva' : 'Cancelar pedido',
+      text: isProductDeposit(orderRecord)
+        ? `Los productos volverán al stock disponible. Podés devolver ${formatCurrency(currentPaid)} o conservar la seña inicial de ${formatCurrency(Math.min(currentDeposit, currentPaid))}.${currentPaid > currentDeposit ? ` Si conservás la seña, se devolverán ${formatCurrency(currentPaid - currentDeposit)} de los otros abonos.` : ''}`
+        : hasDeposit ? 'Elegí si querés conservar la seña o devolverla.' : 'El pedido pasará a estado cancelado.',
       icon: 'warning',
       showCancelButton: true,
       showDenyButton: hasDeposit,
@@ -972,7 +1090,8 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
       cancelButtonColor: '#94a3b8',
     });
     if (!result.isConfirmed && !result.isDenied) return;
-    await onCancelOrder(orderRecord, { keepDeposit: result.isConfirmed });
+    const saved = await onCancelOrder(orderRecord, { keepDeposit: result.isConfirmed });
+    if (saved && isProductDeposit(orderRecord)) { setStatusFilter('all'); setSelectedKey(`order-${saved.id}`); }
   };
 
   const handleDeleteSelectedBudget = async (budgetRecord) => {
@@ -1010,22 +1129,26 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
 
   return (
     <>
-      <div className="orders-view grid h-full min-h-0 gap-0 xl:grid-cols-[356px_minmax(0,1fr)]">
-        <div className="min-h-0 border-b border-slate-200 bg-white xl:border-b-0 xl:border-r">
+      <div className={`orders-view grid h-full min-h-0 gap-0 xl:grid-cols-[356px_minmax(0,1fr)] ${section === 'deposits' ? 'product-deposits-workspace' : ''}`} data-mobile-detail={depositMobileDetail}>
+        <div className="pd-rail min-h-0 border-b border-slate-200 bg-white xl:border-b-0 xl:border-r">
           <div className="flex h-full min-h-0 flex-col">
             <div className="orders-rail-toolbar">
+              <div className="orders-section-tabs" role="group" aria-label="Apartados de presupuestos">
+                <button type="button" aria-pressed={section === 'budgets'} onClick={() => { setSection('budgets'); setDepositMobileDetail(false); setTypeFilter('all'); setStatusFilter('all'); setSearch(''); }}>Presupuestos y pedidos</button>
+                <button type="button" aria-pressed={section === 'deposits'} onClick={() => { setSection('deposits'); setDepositMobileDetail(false); setTypeFilter('all'); setStatusFilter('all'); setSearch(''); }}>Productos señados</button>
+              </div>
               <div className="orders-rail-heading">
                 <div className="min-w-0">
-                  <p className="orders-rail-title">Pedidos y presupuestos</p>
+                  <p className="orders-rail-title">{section === 'deposits' ? 'Productos señados' : 'Pedidos y presupuestos'}</p>
                   <p className="orders-rail-subtitle">Seña, saldo y retiro en un solo lugar.</p>
                 </div>
-                {canCreateBudget && <button
+                {(section === 'deposits' ? canCreateOrder : canCreateBudget) && <button
                     type="button"
-                    onClick={() => { setEditingBudget(null); setIsBudgetModalOpen(true); }}
+                    onClick={() => { if (section === 'deposits') { setProductDepositPaymentDraft(createOrderPaymentDraft(0)); setDepositModal({ record: null }); } else { setEditingBudget(null); setIsBudgetModalOpen(true); } }}
                     className="orders-create-budget"
                   >
                     <Plus size={12} />
-                    Nuevo presupuesto
+                    {section === 'deposits' ? 'Registrar seña' : 'Nuevo presupuesto'}
                   </button>}
               </div>
 
@@ -1035,15 +1158,15 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Buscar cliente, título, teléfono o ID..."
-                  aria-label="Buscar pedidos y presupuestos"
+                  placeholder="Socio, producto o código…"
+                  aria-label={section === 'deposits' ? 'Buscar productos señados' : 'Buscar pedidos y presupuestos'}
                 />
               </label>
 
               <div className="orders-filter-heading">
                 <span>Organizar listado</span>
                 <div>
-                  <span>{filteredRecords.length} resultado(s)</span>
+                  <span>{filteredRecords.length} {filteredRecords.length === 1 ? 'resultado' : 'resultados'}</span>
                   {(search || typeFilter !== 'all' || statusFilter !== 'all') && (
                     <button type="button" onClick={() => { setSearch(''); setTypeFilter('all'); setStatusFilter('all'); }}>
                       Limpiar
@@ -1052,38 +1175,49 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                 </div>
               </div>
 
-              <div className="orders-filter-grid">
+              {section === 'deposits' ? <div className="pd-filters" role="group" aria-label="Filtrar reservas">{[['all', 'Todos'], ['pending', 'Falta pagar'], ['ready', 'Para retirar'], ['closed', 'Cerrados']].map(([value, label]) => <button type="button" key={value} aria-pressed={statusFilter === value} onClick={() => setStatusFilter(value)}>{label}</button>)}</div> : <div className="orders-filter-grid">
                 <FilterSelect label="Tipo" value={typeFilter} options={ORDER_TYPE_FILTER_OPTIONS} onChange={setTypeFilter} />
                 <FilterSelect label="Estado" value={statusFilter} options={ORDER_STATUS_FILTER_OPTIONS} onChange={setStatusFilter} />
-              </div>
+              </div>}
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto bg-slate-50/70 px-2 py-1.5 scrollbar-hide" onScroll={visibleRecordsFeed.handleScroll}>
+            <div ref={visibleRecordsFeed.scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-slate-50/70 px-2 py-1.5 scrollbar-visible" onScroll={visibleRecordsFeed.handleScroll}>
               <div className="space-y-1.5">
-                {visibleRecordsFeed.visibleItems.map((record) => <RecordCard key={`${record.type}-${record.id}`} record={record} isActive={`${record.type}-${record.id}` === selectedKey} onSelect={() => setSelectedKey(`${record.type}-${record.id}`)} />)}
-                {filteredRecords.length === 0 && <div className="rounded-[24px] border border-dashed border-slate-300 bg-slate-50 px-4 py-12 text-center"><p className="text-sm font-bold text-slate-500">No hay registros que coincidan con la búsqueda.</p></div>}
+                {visibleRecordsFeed.visibleItems.map((record) => section === 'deposits' ? <ProductDepositCard key={record.id} record={record} isActive={`order-${record.id}` === selectedKey} onSelect={() => { setSelectedKey(`order-${record.id}`); setDepositMobileDetail(true); }} /> : <RecordCard key={`${record.type}-${record.id}`} record={record} isActive={`${record.type}-${record.id}` === selectedKey} onSelect={setSelectedKey} />)}
+                {filteredRecords.length === 0 && <div className="rounded-[24px] border border-dashed border-slate-300 bg-slate-50 px-4 py-12 text-center"><p className="text-sm font-bold text-slate-500">{section === 'deposits' && !search && statusFilter === 'all' ? 'Todavía no hay productos señados. Registrá una seña para apartar productos.' : 'No hay registros que coincidan con la búsqueda.'}</p></div>}
               </div>
             </div>
             {filteredRecords.length > 0 && (
               <div className="border-t border-slate-200 bg-white px-3 py-2 text-[11px] font-semibold text-slate-500">
-                Mostrando <span className="font-black text-slate-700">{visibleRecordsFeed.visibleCount}</span> de <span className="font-black text-slate-700">{filteredRecords.length}</span> registros
+                Mostrando <span className="font-black text-slate-700">{visibleRecordsFeed.visibleCount}</span> de <span className="font-black text-slate-700">{filteredRecords.length}</span> {filteredRecords.length === 1 ? 'registro' : 'registros'}
               </div>
             )}
           </div>
         </div>
-        <div className="min-h-0 bg-slate-50">
-          {selectedRecord ? (
+        <div className="pd-main min-h-0 bg-slate-50">
+          {section === 'deposits' && <button type="button" className="pd-mobile-back" onClick={() => setDepositMobileDetail(false)}>← Volver al listado</button>}
+          {section === 'deposits' ? (selectedRecord ? <ProductDepositDetail key={selectedRecord.id} record={selectedRecord}
+            permissions={{ edit: canEditOrder, payment: canRegisterOrderPayment, retire: canMarkRetired, cancel: canCancelOrder, delete: canDeleteOrder }}
+            pending={isPending(`deposit:${selectedRecord.id}`)}
+            onPrint={() => onPrintRecord(selectedRecord)}
+            onPay={() => { setPaymentTarget(selectedRecord); setPaymentDraft(createOrderPaymentDraft(selectedRecord.remainingAmount)); }}
+            onEdit={() => setDepositModal({ record: selectedRecord })}
+            onEditDeposit={() => openDepositEditor(selectedRecord)}
+            onRetire={() => runAction(`deposit:${selectedRecord.id}`, () => handleRetireOrder(selectedRecord))}
+            onCancel={() => runAction(`deposit:${selectedRecord.id}`, () => handleCancelSelectedOrder(selectedRecord))}
+            onDelete={() => runAction(`deposit:${selectedRecord.id}`, () => handleDeleteSelectedOrder(selectedRecord))}
+          /> : <div className="pd-empty-detail"><p>Elegí una reserva del listado para ver sus productos, cobrar el saldo o confirmar el retiro.</p></div>) : selectedRecord ? (
             <div className="flex h-full min-h-0 flex-col">
               <div className="border-b border-slate-200 bg-white px-2.5 py-2">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="order-detail-identity">
                     <h2>{selectedRecord.customerName}</h2>
-                    <p className="order-detail-title">{selectedRecord.documentTitle || (selectedRecord.type === 'order' ? 'PEDIDO' : 'PRESUPUESTO')}</p>
+                    {selectedRecordTitle && <p className="order-detail-title" title={selectedRecordTitle}>{selectedRecordTitle}</p>}
                     <div className="order-detail-meta">
-                      <span className={`order-detail-status is-${selectedRecordStatusTone}`}>
+                      {selectedRecordStatus && <span className={`order-detail-status is-${selectedRecordStatusTone}`}>
                         <i aria-hidden="true" />
                         {selectedRecordStatus}
-                      </span>
-                      <span>{RECORD_TYPE_LABELS[selectedRecord.type]}</span>
+                      </span>}
+                      <span>{getRecordTypeLabel(selectedRecord)}</span>
                       <span className="order-detail-id">{formatRecordCode(selectedRecord)}</span>
                       <span>{selectedRecord.customerKind} · {selectedRecord.customerPhone}</span>
                       {selectedRecord.eventLabel && <span>{selectedRecord.eventLabel}</span>}
@@ -1097,20 +1231,20 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                       {canDeleteBudget && <AsyncActionButton type="button" onAction={() => runAction(`delete-budget:${selectedRecord.id}`, () => handleDeleteSelectedBudget(selectedRecord))} pending={isPending(`delete-budget:${selectedRecord.id}`)} loadingContent={<Trash2 size={12} className="animate-pulse" />} className={DANGER_BUTTON_CLASS}><Trash2 size={12} />Eliminar</AsyncActionButton>}
                     </>}
                     {selectedRecord.type === 'order' && <>
-                      {!['Pagado', 'Retirado', 'Cancelado'].includes(selectedRecord.status) && canEditOrder && <button type="button" onClick={() => { setEditingBudget(selectedRecord); setIsBudgetModalOpen(true); }} className={NEUTRAL_BUTTON_CLASS}><FileText size={12} />Editar</button>}
+                      {!['Pagado', 'Retirado', 'Cancelado'].includes(selectedRecord.status) && canEditOrder && <button type="button" onClick={() => { if (isProductDeposit(selectedRecord)) setDepositModal({ record: selectedRecord }); else { setEditingBudget(selectedRecord); setIsBudgetModalOpen(true); } }} className={NEUTRAL_BUTTON_CLASS}><FileText size={12} />Editar</button>}
                       {!['Pagado', 'Retirado', 'Cancelado'].includes(selectedRecord.status) && canRegisterOrderPayment && <button type="button" onClick={() => { setPaymentTarget(selectedRecord); setPaymentDraft(createOrderPaymentDraft(selectedRecord.remainingAmount || 0)); }} className={PRIMARY_BUTTON_CLASS}><Wallet size={12} />Registrar pago</button>}
-                      {!['Retirado', 'Cancelado'].includes(selectedRecord.status) && canCancelOrder && <AsyncActionButton type="button" onAction={() => runAction(`cancel-order:${selectedRecord.id}`, () => handleCancelSelectedOrder(selectedRecord))} pending={isPending(`cancel-order:${selectedRecord.id}`)} loadingContent={<X size={12} className="animate-pulse" />} className={DANGER_BUTTON_CLASS}><X size={12} />Cancelar pedido</AsyncActionButton>}
-                      {!['Retirado', 'Cancelado'].includes(selectedRecord.status) && canMarkRetired && <AsyncActionButton type="button" onAction={() => runAction(`retire-order:${selectedRecord.id}`, () => handleRetireOrder(selectedRecord))} pending={isPending(`retire-order:${selectedRecord.id}`)} loadingContent={<CheckCircle2 size={12} className="animate-pulse" />} className={SUCCESS_BUTTON_CLASS}><CheckCircle2 size={12} />Marcar retirado</AsyncActionButton>}
-                      {canDeleteOrder && <AsyncActionButton type="button" onAction={() => runAction(`delete-order:${selectedRecord.id}`, () => handleDeleteSelectedOrder(selectedRecord))} pending={isPending(`delete-order:${selectedRecord.id}`)} loadingContent={<Trash2 size={12} className="animate-pulse" />} className={DANGER_BUTTON_CLASS}><Trash2 size={12} />Eliminar pedido</AsyncActionButton>}
+                      {!['Retirado', 'Cancelado'].includes(selectedRecord.status) && canCancelOrder && <AsyncActionButton type="button" onAction={() => runAction(`cancel-order:${selectedRecord.id}`, () => handleCancelSelectedOrder(selectedRecord))} pending={isPending(`cancel-order:${selectedRecord.id}`)} loadingContent={<X size={12} className="animate-pulse" />} className={DANGER_BUTTON_CLASS}><X size={12} />{isProductDeposit(selectedRecord) ? 'Cancelar seña' : 'Cancelar pedido'}</AsyncActionButton>}
+                      {!['Retirado', 'Cancelado'].includes(selectedRecord.status) && canMarkRetired && <AsyncActionButton type="button" onAction={() => runAction(`retire-order:${selectedRecord.id}`, () => handleRetireOrder(selectedRecord))} pending={isPending(`retire-order:${selectedRecord.id}`)} disabled={Number(selectedRecord.remainingAmount || 0) > 0} title={Number(selectedRecord.remainingAmount || 0) > 0 ? 'Completá el pago antes de retirar' : undefined} loadingContent={<CheckCircle2 size={12} className="animate-pulse" />} className={SUCCESS_BUTTON_CLASS}><CheckCircle2 size={12} />Marcar retirado</AsyncActionButton>}
+                      {canDeleteOrder && <AsyncActionButton type="button" onAction={() => runAction(`delete-order:${selectedRecord.id}`, () => handleDeleteSelectedOrder(selectedRecord))} pending={isPending(`delete-order:${selectedRecord.id}`)} loadingContent={<Trash2 size={12} className="animate-pulse" />} className={DANGER_BUTTON_CLASS}><Trash2 size={12} />{isProductDeposit(selectedRecord) ? 'Eliminar seña' : 'Eliminar pedido'}</AsyncActionButton>}
                     </>}
                   </div>
                 </div>
               </div>
-              <div className="grid min-h-0 flex-1 gap-1.5 p-2 lg:grid-cols-[1.44fr_0.56fr]">
-                <aside className="order-summary-panel scrollbar-hide lg:order-2">
+              <div key={selectedKey} className="order-detail-body grid min-h-0 flex-1 gap-1.5 p-2">
+                <aside className="order-summary-panel scrollbar-visible lg:order-2">
                   <div className="order-summary-heading">
                     <p>Resumen operativo</p>
-                    <span>{RECORD_TYPE_LABELS[selectedRecord.type]}</span>
+                    <span>{getRecordTypeLabel(selectedRecord)}</span>
                   </div>
 
                   <dl className="order-summary-facts">
@@ -1120,7 +1254,7 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                     </div>
                     <div>
                       <dt>Creado</dt>
-                      <dd>{formatDateAR(selectedRecord.createdAt)}</dd>
+                      <dd>{formatOrderCreatedDate(selectedRecord)}</dd>
                     </div>
                     <div>
                       <dt>Retiro</dt>
@@ -1157,6 +1291,12 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                     </div>
                   </div>
 
+                  {isProductDeposit(selectedRecord) && isOrderStockReserved(selectedRecord) && (
+                    <div className="mx-2 mt-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-emerald-700">
+                      <p className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.14em]"><Package size={12} />Stock apartado</p>
+                      <p className="mt-1 text-[11px] font-semibold leading-relaxed">Estos productos ya están descontados del stock disponible y quedan guardados para el socio.</p>
+                    </div>
+                  )}
                   {selectedRecord.type === 'order' && isOrderStockPending(selectedRecord) && (
                     <div className="mx-2 mt-2 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-800">
                       <p className="flex items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.14em]"><Package size={12} />Stock pendiente</p>
@@ -1172,23 +1312,21 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                     {selectedRecord.type === 'budget' && (
                       <div className="order-summary-subsection">
                         <span>Pago previsto</span>
-                        <strong>{selectedRecordPaymentSummary}</strong>
-                        {selectedRecordPaymentItems.length > 1 && <div className="order-summary-methods">{selectedRecordPaymentItems.map((item, itemIndex) => (<span key={`${item.key || 'payment'}_${itemIndex}`}>{item.title}</span>))}</div>}
+                        <strong>{paymentMethods}</strong>
                       </div>
                     )}
 
                     {selectedRecord.type === 'order' && (
                       <div className="order-summary-subsection">
-                        <span>Pagos registrados</span>
-                        <strong>{selectedRecordPaymentSummary}</strong>
-                        {selectedRecordPaymentItems.length > 0 && <div className="order-summary-methods">{selectedRecordPaymentItems.map((item, itemIndex) => (<span key={`${item.key || 'payment'}_${itemIndex}`}>{item.title}</span>))}</div>}
+                        <span>{selectedOrderPaymentHistory.length || paymentMethods ? 'Pagos registrados' : 'Sin pagos registrados'}</span>
+                        {paymentMethods && <strong>{paymentMethods}</strong>}
                         {selectedOrderPaymentHistory.length > 0 && (
                           <div className="order-summary-history">
                             {selectedOrderPaymentHistory.map((entry) => (
                               <div key={entry.id} className="order-summary-history-entry">
                                 <div>
                                   <span>{entry.entryType === 'deposit' ? 'Seña inicial' : entry.entryType === 'legacy' ? 'Pago previo' : 'Pago'}</span>
-                                  <time>{entry.createdAt ? formatDateAR(entry.createdAt) : 'Sin fecha'}</time>
+                                  <time>{formatOrderCreatedDate(entry, 'Sin fecha')}</time>
                                 </div>
                                 <strong>{formatCurrency(entry.amount || 0)}</strong>
                                 <p>{(entry.lines || []).map((line) => `${getPaymentMethodLabel(line.method)}${line.method === 'Credito' && Number(line.installments) > 1 ? ` · ${line.installments} cuotas` : ''}${line.method === 'Efectivo' && Number(line.cashChange || 0) > 0 ? ` · cambio ${formatCurrency(line.cashChange || 0)}` : ''}`).join(' · ')}</p>
@@ -1203,12 +1341,11 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                     {linkedOrderForBudget && <div className="order-summary-subsection"><span>Pedido vinculado</span><strong className="is-mono">{formatRecordCode(linkedOrderForBudget)}</strong></div>}
                   </section>
                 </aside>
-                <div className="order-items-ledger min-h-0 overflow-y-auto rounded-[18px] border border-slate-200 bg-white p-2 scrollbar-hide lg:order-1">
-                  <p className="text-[11px] font-black uppercase tracking-[0.18em] text-slate-500">Artículos del {selectedRecord.type === 'budget' ? 'presupuesto' : 'pedido'}</p>
+                <div className="order-items-ledger min-h-0 overflow-y-auto rounded-[18px] border border-slate-200 bg-white p-2 scrollbar-visible lg:order-1">
                   <div className="order-items-ledger-head">
                     <div className="min-w-0">
-                      <p className="order-items-ledger-kicker">Articulos del {selectedRecord.type === 'budget' ? 'presupuesto' : 'pedido'}</p>
-                      <p className="order-items-ledger-subtitle">{selectedRecord.items.length} articulo(s) en este registro</p>
+                      <p className="order-items-ledger-kicker">Artículos del {getRecordTypeLabel(selectedRecord).toLowerCase()}</p>
+                      <p className="order-items-ledger-subtitle">{selectedRecord.items.length} {selectedRecord.items.length === 1 ? 'artículo' : 'artículos'} en este registro</p>
                     </div>
                     <div className="order-items-ledger-total">
                       <span>Total</span>
@@ -1216,20 +1353,21 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                     </div>
                   </div>
 
-                  <div className="order-items-ledger-table" role="table" aria-label="Articulos del presupuesto o pedido">
+                  <div className="order-items-ledger-table" role="table" aria-label="Artículos del presupuesto o pedido">
                     <div className="order-items-ledger-columns" role="row">
-                      <span>Articulo</span>
-                      <span>Cant.</span>
-                      <span>Precio</span>
-                      <span>Stock</span>
-                      <span>Subtotal</span>
+                      <span role="columnheader">Artículo</span>
+                      <span role="columnheader">Cant.</span>
+                      <span role="columnheader">Precio</span>
+                      <span role="columnheader">Stock</span>
+                      <span role="columnheader">Subtotal</span>
                     </div>
                     <div className="order-items-ledger-body">
                     {selectedRecord.items.map((item, itemIndex) => {
                       const subtotal = calculateBudgetLineSubtotal(item);
                       const linkedProduct = resolveRecordItemProduct(item);
                       const resolvedCategory = linkedProduct?.category || item.category || 'Sin categoría';
-                      const stockLabel =
+                      const isReservedDeposit = isProductDeposit(selectedRecord) && isOrderStockReserved(selectedRecord);
+                      const stockLabel = isReservedDeposit ? `Apartado: ${formatBudgetItemQuantity(item)}` :
                         linkedProduct?.stock !== undefined
                           ? item.product_type === 'weight'
                             ? `Disp. ${formatBudgetItemQuantity({ ...item, qty: linkedProduct.stock })}`
@@ -1238,7 +1376,7 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
                             ? `Stock #${item.productId}`
                             : 'Item manual';
 
-                      const stockTone = getOrderItemStockTone(item, linkedProduct);
+                      const stockTone = isReservedDeposit ? 'emerald' : getOrderItemStockTone(item, linkedProduct);
                       const originLabel = item.productId ? `Stock #${item.productId}` : 'Manual';
 
                       return (
@@ -1281,19 +1419,43 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
               </div>
             </div>
           ) : (
-            <div className="flex h-full items-center justify-center px-6 text-center"><div className="max-w-md"><ClipboardList size={42} className="mx-auto mb-4 text-slate-300" /><p className="text-base font-black text-slate-600">Seleccioná un presupuesto o pedido</p><p className="mt-2 text-sm font-medium text-slate-400">Acá vas a ver artículos, cantidades, precios, seña, saldo pendiente y fecha de retiro.</p></div></div>
+            <div className="flex h-full items-center justify-center px-6 text-center">
+              <div className="max-w-md">
+                <ClipboardList size={42} className="mx-auto mb-4 text-slate-300" />
+                <p className="text-base font-black text-slate-600">
+                  {filteredRecords.length ? 'Seleccioná un presupuesto o pedido' : 'No hay registros para mostrar'}
+                </p>
+                <p className="mt-2 text-sm font-medium text-slate-500">
+                  {!filteredRecords.length && (search || typeFilter !== 'all' || statusFilter !== 'all')
+                    ? 'Probá con otra búsqueda o limpiá los filtros.'
+                    : 'Acá vas a ver artículos, cantidades, precios, seña, saldo pendiente y fecha de retiro.'}
+                </p>
+              </div>
+            </div>
           )}
         </div>
       </div>
 
+      {depositModal && <ProductDepositModal inventory={inventory} members={members} initialRecord={depositModal.record} depositAmount={productDepositPaymentDraft.amountInput} renderPayment={(total, error) => <OrderPaymentEditor variant="deposit" error={error} draft={productDepositPaymentDraft} onChange={setProductDepositPaymentDraft} maxAmount={total} title="Monto de seña" />} onSave={handleSaveProductDeposit} onClose={closeProductDepositModal} />}
+
       <BudgetBuilderModal isOpen={isBudgetModalOpen} onClose={() => { setIsBudgetModalOpen(false); setEditingBudget(null); }} inventory={inventory} categories={categories} members={members} offers={offers} initialRecord={editingBudget} onSave={handleSaveBudget} isSaving={isSavingBudget} />
 
-      {convertTarget && <MiniModal title="Convertir a pedido" maxWidth="max-w-4xl" onClose={() => { setConvertTarget(null); setConvertPaymentDraft(createOrderPaymentDraft(0)); }}><div className="grid min-h-[420px] gap-2.5 lg:grid-cols-[1.05fr_0.85fr]">
+      {convertTarget && <MiniModal
+        title="Convertir a pedido"
+        maxWidth="max-w-4xl"
+        alignActionsRight
+        onClose={() => { setConvertTarget(null); setConvertPaymentDraft(createOrderPaymentDraft(0)); }}
+        onConfirm={handleConvertBudget}
+        confirmLabel="Crear pedido"
+        pending={isConverting}
+        loadingLabel="Convirtiendo..."
+      >
+      <div className="grid min-h-[420px] gap-2.5 lg:grid-cols-[1.05fr_0.85fr]">
         <div className="flex min-h-0 flex-col gap-2">
           <div className="shrink-0 rounded-[14px] border border-slate-200 bg-slate-50 p-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.1em] text-slate-500">Presupuesto</span>
-              <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[9px] font-black text-sky-700">{formatRecordCode(convertTarget)}</span>
+            <div className="order-record-labels">
+              <span>Presupuesto</span>
+              <span className="is-mono">{formatRecordCode(convertTarget)}</span>
             </div>
             <p className="mt-1.5 truncate text-[15px] font-black leading-tight text-slate-800" title={convertTarget.customerName}>{convertTarget.customerName}</p>
             <p className="mt-0.5 text-[11px] font-semibold text-slate-500">{convertTarget.customerKind} - {convertTarget.customerPhone}</p>
@@ -1305,16 +1467,16 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
               </div>
               <label className="block rounded-[12px] border border-slate-200 bg-white px-2.5 py-1.5">
                 <span className="flex items-center gap-1 text-[9px] font-black uppercase tracking-[0.1em] text-slate-400"><CalendarRange size={11} />Retiro</span>
-                <input type="date" value={pickupDate} onChange={(e) => setPickupDate(e.target.value)} className="mt-0.5 w-full bg-transparent text-[13px] font-black text-slate-800 outline-none" />
+                <input type="date" data-dialog-initial-focus value={pickupDate} onChange={(e) => setPickupDate(e.target.value)} className="mt-0.5 w-full bg-transparent text-[13px] font-black text-slate-800 outline-none" />
               </label>
             </div>
           </div>
           <div className="flex min-h-0 flex-1 flex-col rounded-[14px] border border-slate-200 bg-white p-2">
             <div className="flex shrink-0 items-center justify-between gap-2 px-1">
-              <p className="text-[10px] font-black uppercase tracking-[0.16em] text-slate-500">Articulos</p>
+              <p className="text-[10px] font-black uppercase tracking-[0.16em] text-slate-500">Artículos</p>
               <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[9px] font-black text-slate-500">{convertTarget.items?.length || 0}</span>
             </div>
-            <div className="scrollbar-visible mt-1.5 min-h-[170px] flex-1 space-y-1 overflow-y-auto pr-1">
+            <div className="scrollbar-visible mt-1.5 min-h-[170px] flex-1 space-y-1 overflow-y-auto pr-1 lg:[contain:size]" role="region" aria-label="Artículos del presupuesto" tabIndex={0}>
               {(convertTarget.items || []).map((item) => {
                 const subtotal = calculateBudgetLineSubtotal(item);
                 return (
@@ -1343,11 +1505,7 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
               </div>
             </div>
           </div>
-          <OrderPaymentEditor compact draft={convertPaymentDraft} onChange={setConvertPaymentDraft} maxAmount={convertTarget.totalAmount || 0} title="Monto de seña" hint="Podes cobrarla con uno o dos metodos." />
-          <div className="sticky bottom-0 mt-auto grid grid-cols-2 gap-2 border-t border-slate-200 bg-white pt-2">
-            <button type="button" onClick={() => { setConvertTarget(null); setConvertPaymentDraft(createOrderPaymentDraft(0)); }} className="rounded-[14px] border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-600 transition hover:bg-slate-100">Cancelar</button>
-            <AsyncActionButton type="button" onAction={handleConvertBudget} pending={isConverting} disabled={isConverting} loadingLabel="Convirtiendo..." className="rounded-[14px] border border-sky-200 bg-sky-50 px-4 py-2.5 text-sm font-black text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60">Crear pedido</AsyncActionButton>
-          </div>
+          <OrderPaymentEditor compact draft={convertPaymentDraft} onChange={setConvertPaymentDraft} maxAmount={convertTarget.totalAmount || 0} title="Monto de seña" hint="Podés cobrarla con uno o dos métodos." />
         </div>
         {import.meta.env.VITE_SHOW_LEGACY_ORDER_DEPOSIT === 'true' && <div className="hidden">
         <label className="block rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2"><span className="mb-1 flex items-center gap-1 text-[10px] font-black uppercase tracking-[0.16em] text-slate-400"><CreditCard size={11} />Seña inicial</span><input type="number" min="0" step="0.01" value={depositAmount} onChange={(e) => setDepositAmount(e.target.value)} className="w-full bg-transparent text-sm font-semibold text-slate-700 outline-none" /></label>
@@ -1360,8 +1518,16 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
       </div>}</div></MiniModal>}
 
       {depositEditTarget && (
-        <MiniModal title={'Editar se\u00f1a inicial'} maxWidth="max-w-lg" onClose={closeDepositEditor}>
-          <div className="space-y-3">
+        <MiniModal
+          title="Editar seña inicial"
+          maxWidth="max-w-lg"
+          correction
+          onClose={closeDepositEditor}
+          onConfirm={handleSaveDepositEdit}
+          confirmLabel="Guardar corrección"
+          pending={isSavingDepositEdit}
+        >
+          <div className="space-y-2">
             <div className="rounded-[16px] border border-amber-200 bg-amber-50 px-3 py-2.5">
               <p className="text-[10px] font-black uppercase tracking-[0.14em] text-amber-700">{'Correcci\u00f3n contable'}</p>
               <p className="mt-1 text-[11px] font-semibold leading-relaxed text-amber-800">
@@ -1396,35 +1562,26 @@ export default function OrdersView({ budgets, orders, members, inventory, catego
               title={'Nueva se\u00f1a'}
               hint={'Pod\u00e9s corregir tambi\u00e9n el m\u00e9todo o dividir la se\u00f1a en dos medios de pago.'}
             />
-
-            <div className="grid grid-cols-2 gap-2 border-t border-slate-200 pt-2">
-              <button type="button" onClick={closeDepositEditor} className="rounded-[14px] border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-600 transition hover:bg-slate-100">
-                Cancelar
-              </button>
-              <AsyncActionButton
-                type="button"
-                onAction={handleSaveDepositEdit}
-                pending={isSavingDepositEdit}
-                disabled={isSavingDepositEdit}
-                loadingLabel="Guardando..."
-                className="rounded-[14px] border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-black text-amber-700 transition hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {'Guardar correcci\u00f3n'}
-              </AsyncActionButton>
-            </div>
           </div>
         </MiniModal>
       )}
 
-      {paymentTarget && <MiniModal title="Registrar pago" onClose={() => { setPaymentTarget(null); setPaymentDraft(createOrderPaymentDraft(0)); }}><div className="space-y-3">
-        <div className="rounded-2xl border border-slate-200 bg-slate-50 px-3 py-3 text-sm font-semibold text-slate-600">Restante actual: <span className="font-black text-slate-800">{formatCurrency(paymentTarget.remainingAmount)}</span></div>
-        <OrderPaymentEditor draft={paymentDraft} onChange={setPaymentDraft} maxAmount={paymentTarget.remainingAmount || 0} title="Monto a registrar" hint="Podés repartir este abono entre dos métodos si hace falta." />
-        <label className="block rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2"><span className="mb-1 flex items-center gap-1 text-[10px] font-black uppercase tracking-[0.16em] text-slate-400"><Wallet size={11} />Monto a registrar</span><input type="number" min="0" step="0.01" value={paymentAmount} onChange={(e) => setPaymentAmount(e.target.value)} className="w-full bg-transparent text-sm font-semibold text-slate-700 outline-none" /></label>
-        <div className="flex gap-2 pt-1">
-          <button type="button" onClick={() => { setPaymentTarget(null); setPaymentDraft(createOrderPaymentDraft(0)); }} className="flex-1 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-600 transition hover:bg-slate-100">Cancelar</button>
-          <AsyncActionButton type="button" onAction={handleSavePayment} pending={isSavingPayment} disabled={isSavingPayment} loadingLabel="Guardando..." className="flex-1 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-2.5 text-sm font-black text-sky-700 transition hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-60">Aplicar pago</AsyncActionButton>
-        </div>
-      </div></MiniModal>}
+      {paymentTarget && isProductDeposit(paymentTarget) && <ProductDepositPaymentModal record={paymentTarget} amount={paymentDraft.amountInput} onSave={handleSavePayment} onClose={closeOrderPayment} validatePayment={() => buildOrderPaymentPayload(paymentDraft, paymentTarget.remainingAmount).error} renderPayment={(error) => <OrderPaymentEditor variant="deposit" error={error} draft={paymentDraft} onChange={setPaymentDraft} maxAmount={paymentTarget.remainingAmount} title="Monto a cobrar" />} />}
+
+      {paymentTarget && !isProductDeposit(paymentTarget) && (
+        <MiniModal
+          title="Registrar pago"
+          onClose={() => { setPaymentTarget(null); setPaymentDraft(createOrderPaymentDraft(0)); }}
+          onConfirm={handleSavePayment}
+          confirmLabel="Aplicar pago"
+          pending={isSavingPayment}
+        >
+          <div className="space-y-3">
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 px-3 py-3 text-sm font-semibold text-slate-600">Restante actual: <span className="font-black text-slate-800">{formatCurrency(paymentTarget.remainingAmount)}</span></div>
+            <OrderPaymentEditor draft={paymentDraft} onChange={setPaymentDraft} maxAmount={paymentTarget.remainingAmount || 0} title="Monto a registrar" hint="Podés repartir este abono entre dos métodos si hace falta." />
+          </div>
+        </MiniModal>
+      )}
     </>
   );
 }

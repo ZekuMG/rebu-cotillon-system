@@ -1,4 +1,4 @@
-const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+import { applyDateClock, parseDateValue } from './dateParsing.js';
 
 const padDatePart = (value) => String(value).padStart(2, '0');
 
@@ -13,34 +13,34 @@ export const formatLocalDateInputValue = (value = new Date()) => {
   ].join('-');
 };
 
-export const parseExpenseDateValue = (value) => {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : new Date(value.getTime());
+export const parseExpenseDateValue = parseDateValue;
+
+const withExpenseTime = (date, time, fallback) => {
+  if (fallback) {
+    date.setHours(fallback.getHours(), fallback.getMinutes(), fallback.getSeconds(), fallback.getMilliseconds());
+  }
+  return applyDateClock(date, time);
+};
+
+// JSON snapshots turn Date instances into strings. Resolve both representations
+// from the operational date before considering cached or registration dates.
+export const getExpenseHistoryDate = (expense) => {
+  if (!expense || expense instanceof Date || typeof expense === 'string') {
+    return parseExpenseDateValue(expense);
   }
 
-  const rawValue = String(value || '').trim();
-  if (!rawValue) return null;
+  const operationalDate = parseExpenseDateValue(expense.expenseDate) || parseExpenseDateValue(expense.expense_date);
+  const createdAt = parseExpenseDateValue(expense.createdAt) || parseExpenseDateValue(expense.created_at);
+  const derivedDate = parseExpenseDateValue(expense.metricDate)
+    || parseExpenseDateValue(expense.parsedDate)
+    || parseExpenseDateValue(expense.sortDate);
+  const time = expense.timestamp || expense.time;
 
-  const dateOnlyMatch = rawValue.match(DATE_ONLY_PATTERN);
-  if (dateOnlyMatch) {
-    const year = Number(dateOnlyMatch[1]);
-    const month = Number(dateOnlyMatch[2]);
-    const day = Number(dateOnlyMatch[3]);
-    const parsedDate = new Date(year, month - 1, day);
+  if (operationalDate) return withExpenseTime(operationalDate, time, createdAt || derivedDate);
+  if (derivedDate || createdAt) return derivedDate || createdAt;
 
-    if (
-      parsedDate.getFullYear() !== year ||
-      parsedDate.getMonth() !== month - 1 ||
-      parsedDate.getDate() !== day
-    ) {
-      return null;
-    }
-
-    return parsedDate;
-  }
-
-  const parsedDate = new Date(rawValue);
-  return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
+  const legacyDate = parseExpenseDateValue(expense.date);
+  return legacyDate ? withExpenseTime(legacyDate, time) : null;
 };
 
 export const normalizeExpenseDateValue = (value, fallback = new Date()) => {

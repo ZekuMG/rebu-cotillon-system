@@ -11,6 +11,7 @@ import {
 import { formatCurrency, formatNumber } from '../../utils/helpers';
 import { FancyPrice } from '../FancyPrice';
 import UserDisplayBadge from '../UserDisplayBadge';
+import useIncrementalFeed from '../../hooks/useIncrementalFeed';
 import { extractRealNote, normalizeLogAction } from './logHelpers'; // ✨ NUEVA IMPORTACIÓN
 
 const getTransactionId = (details) => {
@@ -140,7 +141,8 @@ const c = {
   bk: "bg-[#1e293b] text-white",
 };
 
-export default function LogsTable({ sortedLogs, sortColumn, sortDirection, onSort, onViewDetails, selectedLogId, userCatalog, onScroll }) {
+export default function LogsTable({ sortedLogs, sortColumn, sortDirection, onSort, onViewDetails, selectedLogId, userCatalog, resetKey }) {
+  const feed = useIncrementalFeed(sortedLogs, { batchSize: 15, resetKey });
 
   const getLogReasonUI = (log) => {
     const note = extractRealNote(log);
@@ -900,7 +902,7 @@ export default function LogsTable({ sortedLogs, sortColumn, sortDirection, onSor
   };
 
   return (
-    <div className="action-logs-table flex-1 overflow-y-auto" onScroll={onScroll}>
+    <div ref={feed.scrollRef} className="action-logs-table flex-1 overflow-y-auto" onScroll={feed.handleScroll}>
       <table className={s.table}>
         <thead className="sticky top-0 z-10">
           <tr>
@@ -918,7 +920,7 @@ export default function LogsTable({ sortedLogs, sortColumn, sortDirection, onSor
           </tr>
         </thead>
         <tbody>
-          {(sortedLogs || []).map((log) => {
+          {feed.visibleItems.map((log) => {
             const userClass = log.user === 'Dueño' || log.user === 'admin' ? s.ubAdm : log.user === 'Caja' || log.user === 'seller' ? s.ubSel : s.ubSys;
             const normalizedAction = normalizeLogAction(log.action);
             void userClass;

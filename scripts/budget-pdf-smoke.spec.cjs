@@ -1,6 +1,8 @@
 const { test, expect } = require('playwright/test');
 
 test('un presupuesto puede generar PDF sin depender del stock', async ({ page }) => {
+  // La primera visita también compila los módulos de Vite en una instalación limpia.
+  test.setTimeout(90000);
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await page.addInitScript(() => {
@@ -10,8 +12,10 @@ test('un presupuesto puede generar PDF sin depender del stock', async ({ page })
     };
   });
 
-  await page.goto('http://127.0.0.1:5174/?demo=1', { waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: /Caja/i }).click();
+  await page.goto(process.env.REBU_SMOKE_URL || 'http://127.0.0.1:5174/?demo=1', { waitUntil: 'domcontentloaded' });
+  const caja = page.getByRole('button', { name: /Caja/i });
+  await expect(caja).toBeVisible({ timeout: 60000 });
+  await caja.click();
   await page.locator('input[type="password"]').fill('4321');
   await page.getByRole('button', { name: /^Ingresar$/i }).click();
   await expect(page.getByText('Modo demo local', { exact: true })).toBeVisible();

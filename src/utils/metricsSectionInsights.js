@@ -2,7 +2,7 @@
 // y dos o tres datos que ayudan a decidir. Igual que el Resumen, no calcula nada nuevo: traduce
 // lo que ya arma useMetricsData.
 import { formatNumber } from './helpers.js';
-import { describeChange, formatMoneyShort, getPreviousLabel } from './metricsStory.js';
+import { describeChange, formatMoneyShort, formatSalesCount, getPreviousLabel } from './metricsStory.js';
 
 const toNumber = (value) => Number(value) || 0;
 const count = (n, singular, plural) => `${formatNumber(n)} ${n === 1 ? singular : plural}`;
@@ -20,9 +20,20 @@ const pickMax = (rows, key) => rows.reduce((best, row) => (
 
 const point = (tone, text) => ({ tone, text });
 
-const buildSales = ({ metrics, isHourlyMode, weeklyRhythm = [] }) => {
+const buildSales = ({ metrics, filters = {}, isHourlyMode, weeklyRhythm = [] }) => {
   const { stats } = metrics.current;
-  if (!stats.salesCount) return { headline: 'No hubo ventas en este período.', points: [] };
+  const isVoidedOrDeleted = filters.status === 'voided' || filters.status === 'deleted';
+  if (!stats.salesCount) {
+    const status = filters.status === 'voided' ? ' anuladas' : filters.status === 'deleted' ? ' eliminadas' : '';
+    return { headline: `No hubo ventas${status} en este período.`, points: [] };
+  }
+  const salesCount = formatSalesCount(stats.salesCount, filters.status);
+  if (isVoidedOrDeleted) {
+    return {
+      headline: `${salesCount} por ${formatMoneyShort(stats.revenue)}, con un promedio de ${formatMoneyShort(stats.averageTicket)} por venta.`,
+      points: [],
+    };
+  }
   const points = [];
   const best = pickMax(metrics.current.dailySeries || [], 'revenue');
   if (best && toNumber(best.revenue) > 0) {
@@ -36,7 +47,7 @@ const buildSales = ({ metrics, isHourlyMode, weeklyRhythm = [] }) => {
   if (change) points.push(point(change.tone === 'down' ? 'warn' : change.tone === 'up' ? 'good' : 'info', `Vendiste ${change.text}.`));
 
   return {
-    headline: `Vendiste ${formatMoneyShort(stats.revenue)} en ${count(stats.salesCount, 'venta', 'ventas')}: en promedio, ${formatMoneyShort(stats.averageTicket)} por venta.`,
+    headline: `Vendiste ${formatMoneyShort(stats.revenue)} en ${salesCount}: en promedio, ${formatMoneyShort(stats.averageTicket)} por venta.`,
     points,
   };
 };
@@ -151,10 +162,14 @@ const buildProfit = ({ metrics }) => {
     { key: 'other', label: 'Otros gastos' },
   ].map((type) => ({ ...type, value: toNumber(byType[type.key]) })).filter((type) => type.value > 0);
   const biggest = pickMax(expenseTypes, 'value');
-  if (biggest) points.push(point('info', `El gasto más grande fue ${biggest.label.toLowerCase()}: ${formatMoneyShort(biggest.value)}.`));
   const opex = expenseTypes.reduce((sum, type) => sum + type.value, 0);
+  if (biggest && biggest.key !== 'other') {
+    points.push(point('info', `El mayor gasto fue de ${formatMoneyShort(biggest.value)} en ${biggest.label.toLowerCase()}.`));
+  }
   if (opex > 0 && toNumber(byType.other) / opex > 0.2) {
-    points.push(point('warn', `${formatMoneyShort(byType.other)} están cargados como "Otros". Si alguno es mercadería o un retiro, la ganancia real es distinta.`));
+    const amount = formatMoneyShort(byType.other);
+    const summary = biggest?.key === 'other' ? `"Otros" es el mayor gasto con ${amount}.` : `Hay ${amount} en "Otros".`;
+    points.push(point('warn', `${summary} Revisá si incluye mercadería o retiros que cambien la ganancia.`));
   }
   if (toNumber(business.withdrawals) > 0) {
     points.push(point('info', `Además salieron ${formatMoneyShort(business.withdrawals)} en retiros y préstamos (no cuentan como gasto del negocio).`));
@@ -216,13 +231,11 @@ const buildOrders = ({ metrics }) => {
 const buildCash = ({ metrics }) => {
   const closures = metrics.closureStats || {};
   if (!toNumber(closures.count)) return { headline: 'No se cerró la caja en este período.', points: [] };
-  const points = [point('info', `Según los cierres, se vendieron ${formatMoneyShort(closures.totalSales)}.`)];
-  if (toNumber(closures.automatic)) {
-    points.push(point('info', `${count(toNumber(closures.automatic), 'cierre lo hizo', 'cierres los hizo')} el sistema al llegar el horario de cierre, porque nadie la cerró antes a mano.`));
-  }
   return {
-    headline: `Se cerró la caja ${count(toNumber(closures.count), 'vez', 'veces')}: ${formatNumber(toNumber(closures.manual))} a mano y ${formatNumber(toNumber(closures.automatic))} automáticamente.`,
-    points,
+    headline: `Se cerró la caja ${count(toNumber(closures.count), 'vez', 'veces')} con ventas por ${formatMoneyShort(closures.totalSales)}.`,
+    points: toNumber(closures.automatic)
+      ? [point('info', 'El sistema cierra la caja a la hora programada si sigue abierta.')]
+      : [],
   };
 };
 

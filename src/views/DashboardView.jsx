@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   ShoppingCart, 
   TrendingDown, 
@@ -11,9 +11,12 @@ import {
 } from 'lucide-react';
 
 import useDashboardData from '../hooks/useDashboardData';
+import BirthdayNotice from '../components/dashboard/BirthdayNotice';
 import { hasOwnerAccess } from '../utils/appUsers';
 import {
   dashboardWidgetsShareSources,
+  getDashboardWidgetSources,
+  getDashboardPeriodBackfillSources,
   getDashboardWidgetDataState,
 } from '../utils/dashboardPeriodAvailability';
 import { canAccessTab, getAllowedDashboardFilters } from '../utils/userPermissions';
@@ -26,12 +29,37 @@ import {
   LayoutManagerControls,
 } from '../components/dashboard';
 import { FancyPrice } from '../components/FancyPrice';
+import { formatLocalDateInputValue } from '../utils/expenseDates';
 import { formatTimeAR, isTestRecord } from '../utils/helpers'; // ✨ Importado el escudo anti-test
-import { normalizeDashboardRangeMode, parseMetricDate } from '../utils/salesMetricsCore';
+import { getRecordDate, normalizeDashboardRangeMode } from '../utils/salesMetricsCore';
 
 const DEFAULT_BOTTOM_ORDER = ['payments', 'topProducts', 'lowStock', 'financialActivity'];
 const DEFAULT_TOP_ORDER = ['sales', 'revenue', 'net', 'opening', 'average', 'expenses'];
 const DASHBOARD_FEED_BATCH = 50;
+const INITIAL_ACTIVITY_ROWS = 10;
+
+// Al volver a Caja se reutilizan las listas inmutables del estado.
+// Una entrada por lista evita indexar miles de objetos al abrir por primera vez.
+const dashboardRecordCache = new WeakMap();
+const getDashboardRecords = (records) => {
+  if (!records) return [];
+  const cached = dashboardRecordCache.get(records);
+  if (cached) return cached;
+  const visible = records.filter(record => !isTestRecord(record));
+  dashboardRecordCache.set(records, visible);
+  return visible;
+};
+const activityDateFormat = new Intl.DateTimeFormat('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+
+const WidgetPeriodStatus = ({ isLoading, sources }) => {
+  const label = sources.length > 1 ? 'datos' : sources[0] === 'expenses' ? 'gastos' : 'ventas';
+  return (
+    <p role="status" className="flex min-h-12 items-center justify-center gap-2 py-3 text-center text-xs font-semibold text-[var(--rebu-text-secondary)]">
+      {isLoading && <RefreshCw size={13} className="shrink-0 motion-safe:animate-spin" aria-hidden="true" />}
+      {isLoading ? `Cargando ${label}…` : 'Historial incompleto'}
+    </p>
+  );
+};
 const RETIRED_BOTTOM_WIDGETS = new Set(['chart', 'expirations', 'systemLogs']);
 const BOTTOM_WIDGETS = new Set(DEFAULT_BOTTOM_ORDER);
 const DASHBOARD_RANGE_MODE_STORAGE_KEY = 'rebu_dashboard_range_mode_v1';
@@ -42,39 +70,6 @@ const getStoredDashboardRangeMode = () => {
   } catch {
     return 'rolling';
   }
-};
-
-const resolveActivityDate = (record = {}) => {
-  const directDate =
-    record.metricDate ||
-    record.activityDate ||
-    record.expenseDate ||
-    record.expense_date ||
-    record.createdAt ||
-    record.created_at ||
-    record.date;
-  const parsedDirect = parseMetricDate(directDate);
-  const parsedDate = parsedDirect ? new Date(parsedDirect.getTime()) : null;
-
-  if (!parsedDate) return null;
-
-  const rawTime = String(record.time || record.timestamp || '').trim();
-  const timeMatch = rawTime.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
-  if (
-    timeMatch &&
-    !record.metricDate &&
-    (!record.createdAt || record.expenseDate || record.expense_date) &&
-    (!record.created_at || record.expenseDate || record.expense_date)
-  ) {
-    parsedDate.setHours(
-      Number(timeMatch[1]) || 0,
-      Number(timeMatch[2]) || 0,
-      Number(timeMatch[3]) || 0,
-      0
-    );
-  }
-
-  return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
 };
 
 const getActivityDateKey = (date) => {
@@ -88,7 +83,7 @@ const getActivityDateKey = (date) => {
 
 const formatActivityDateLabel = (date) =>
   date && !Number.isNaN(date.getTime())
-    ? date.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' })
+    ? activityDateFormat.format(date)
     : 'Sin fecha';
 
 const formatActivityTimeLabel = (date, fallback) => {
@@ -96,6 +91,44 @@ const formatActivityTimeLabel = (date, fallback) => {
   if (cleanFallback && !cleanFallback.startsWith('--')) return cleanFallback.slice(0, 5);
   return date ? formatTimeAR(date) : '--:--';
 };
+
+function ActivityDateMenu({ children }) {
+  const menuRef = useRef(null);
+  const [openAbove, setOpenAbove] = useState(false);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const panel = menu.closest('.dashboard-view > .custom-scrollbar');
+    const updatePosition = () => {
+      const anchor = menu.parentElement.getBoundingClientRect();
+      const bounds = panel.getBoundingClientRect();
+      const below = Math.min(bounds.bottom, window.innerHeight) - anchor.bottom;
+      const above = anchor.top - Math.max(bounds.top, 0);
+      const gap = parseFloat(getComputedStyle(menu).marginTop);
+      setOpenAbove(below < menu.offsetHeight + gap && above > below);
+    };
+
+    updatePosition();
+    const observer = new ResizeObserver(updatePosition);
+    observer.observe(panel);
+    observer.observe(menu.closest('.rebu-content-frame'));
+    observer.observe(menu);
+    panel.addEventListener('scroll', updatePosition, { passive: true });
+    return () => {
+      observer.disconnect();
+      panel.removeEventListener('scroll', updatePosition);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={menuRef}
+      className={`dashboard-activity-date-menu custom-scrollbar absolute right-0 ${openAbove ? 'bottom-full' : 'top-full'} z-30 my-1 max-h-48 w-40 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-[0_8px_18px_rgba(15,23,42,0.12)]`}
+    >
+      {children}
+    </div>
+  );
+}
 
 const safeParseDashboardOrder = (value) => {
   if (!value) return null;
@@ -143,6 +176,7 @@ export default function DashboardView({
   dailyLogs,
   inventory,
   expenses = [],
+  members = [],
   isLoading = false,
   isProfitSyncing = false,
   sourceState = null,
@@ -154,29 +188,37 @@ export default function DashboardView({
   onViewTransaction,
   onViewExpense,
   onRefreshWidget,
+  onEnsurePeriodSource,
 }) {
   const isAdmin = hasOwnerAccess(currentUser);
   const canViewHistory = canAccessTab(currentUser, 'history');
   const canViewInventory = canAccessTab(currentUser, 'inventory');
+  const canViewMembers = canAccessTab(currentUser, 'clients');
 
   // ✨ LIMPIEZA ABSOLUTA DE MODO TEST ANTES DE CALCULAR NADA
-  const cleanTransactions = useMemo(() => (transactions || []).filter(t => !isTestRecord(t)), [transactions]);
-  const cleanDailyLogs = useMemo(() => (dailyLogs || []).filter(l => !isTestRecord(l)), [dailyLogs]);
-  const cleanInventory = useMemo(() => (inventory || []).filter(i => !isTestRecord(i)), [inventory]);
-  const cleanExpenses = useMemo(() => (expenses || []).filter(e => !isTestRecord(e)), [expenses]);
+  const cleanTransactions = getDashboardRecords(transactions);
+  const cleanDailyLogs = getDashboardRecords(dailyLogs);
+  const cleanInventory = getDashboardRecords(inventory);
+  const cleanExpenses = getDashboardRecords(expenses);
+  const cleanMembers = useMemo(() => canViewMembers
+    ? (members || []).filter(member => (member?.birthDate ?? member?.birth_date) && !isTestRecord(member))
+    : [], [members, canViewMembers]);
   const availableDashboardFilters = useMemo(() => getAllowedDashboardFilters(currentUser), [currentUser]);
 
   const [globalFilter, setGlobalFilter] = useState(availableDashboardFilters[0] || 'day');
   const [rangeMode, setRangeMode] = useState(getStoredDashboardRangeMode);
   const [rankingMode, setRankingMode] = useState('products');
   const [rankingCriteria, setRankingCriteria] = useState('revenue');
-  const [visibleActivityCount, setVisibleActivityCount] = useState(DASHBOARD_FEED_BATCH);
+  const [visibleActivityCount, setVisibleActivityCount] = useState(INITIAL_ACTIVITY_ROWS);
   const [visibleLogsCount, setVisibleLogsCount] = useState(DASHBOARD_FEED_BATCH);
   const [showOnlyActivityExpenses, setShowOnlyActivityExpenses] = useState(false);
   const [isActivityDateMenuOpen, setIsActivityDateMenuOpen] = useState(false);
   const [refreshingWidgets, setRefreshingWidgets] = useState(() => new Set());
   const [refreshErrors, setRefreshErrors] = useState({});
+  const [loadingPeriodSources, setLoadingPeriodSources] = useState([]);
   const refreshingWidgetsRef = useRef(new Set());
+  const periodLoadsRef = useRef(new Set());
+  const periodAttemptsRef = useRef({ scope: '', sources: new Set() });
   const activityScrollRef = useRef(null);
   const activityDateRefs = useRef({});
   const pendingActivityDateKeyRef = useRef(null);
@@ -192,7 +234,7 @@ export default function DashboardView({
     try {
       window.localStorage.setItem(DASHBOARD_RANGE_MODE_STORAGE_KEY, rangeMode);
     } catch {
-      // El selector funciona aunque no se pueda conservar la preferencia.
+      // El panel sigue funcionando aunque el almacenamiento local no esté disponible.
     }
   }, [rangeMode]);
 
@@ -266,6 +308,7 @@ export default function DashboardView({
     rankingStats,
     lowStockProducts,
     expiringProducts,
+    birthdayMembers,
     dashboardRange,
     getEmptyStateMessage,
     filteredData,       
@@ -278,42 +321,40 @@ export default function DashboardView({
     rangeMode,
     rankingMode, 
     rankingCriteria,
-    expenses: cleanExpenses 
+    expenses: cleanExpenses,
+    members: cleanMembers,
   });
 
+  const birthdayNotice = <BirthdayNotice members={birthdayMembers}
+    onViewMembers={onNavigate ? () => onNavigate('clients') : undefined}
+    onViewMember={onNavigate ? (member) => onNavigate('clients', { memberId: member.id }) : undefined} />;
+  const emptyActivityLabel = showOnlyActivityExpenses ? 'Sin gastos' : 'Sin movimientos';
   const emptyActivityMessage = globalFilter === 'day'
-    ? 'Sin movimientos hoy'
-    : `Sin movimientos en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
+    ? `${emptyActivityLabel} hoy`
+    : `${emptyActivityLabel} en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
 
   const combinedActivity = useMemo(() => {
-    const sales = (filteredData || []).map((t) => {
-      const activityDate = resolveActivityDate(t);
+    const dates = new Map();
+    const activity = (record, type) => {
+      const activityDate = record.metricDate ?? getRecordDate(record);
+      const activityDateKey = getActivityDateKey(activityDate);
+      if (!dates.has(activityDateKey)) dates.set(activityDateKey, formatActivityDateLabel(activityDate));
       return {
-        ...t,
-        type: 'sale',
+        ...record,
+        type,
         activityDate,
-        activityDateKey: getActivityDateKey(activityDate),
-        activityDateLabel: formatActivityDateLabel(activityDate),
-        activityTimeLabel: formatActivityTimeLabel(activityDate, t.time),
+        activityDateKey,
+        activityDateLabel: dates.get(activityDateKey),
         sortTime: activityDate ? activityDate.getTime() : 0,
       };
-    });
-    const exps = (filteredExpenses || []).map((e) => {
-      const activityDate = resolveActivityDate(e);
-      return {
-        ...e,
-        type: 'expense',
-        activityDate,
-        activityDateKey: getActivityDateKey(activityDate),
-        activityDateLabel: formatActivityDateLabel(activityDate),
-        activityTimeLabel: formatActivityTimeLabel(activityDate, e.time),
-        sortTime: activityDate ? activityDate.getTime() : 0,
-      };
-    });
-    return (showOnlyActivityExpenses ? exps : [...sales, ...exps]).sort((a, b) => b.sortTime - a.sortTime);
+    };
+    const rows = showOnlyActivityExpenses ? [] : filteredData.map(item => activity(item, 'sale'));
+    filteredExpenses.forEach(item => rows.push(activity(item, 'expense')));
+    return rows.sort((a, b) => b.sortTime - a.sortTime);
   }, [filteredData, filteredExpenses, showOnlyActivityExpenses]);
 
   const activityDateOptions = useMemo(() => {
+    if (globalFilter === 'day') return [];
     const dates = new Map();
     const todayLabel = formatActivityDateLabel(new Date());
 
@@ -327,7 +368,7 @@ export default function DashboardView({
     });
 
     return Array.from(dates.values());
-  }, [combinedActivity]);
+  }, [combinedActivity, globalFilter]);
 
   const scrollActivityToDate = useCallback((dateKey) => {
     const container = activityScrollRef.current;
@@ -367,13 +408,13 @@ export default function DashboardView({
   }, [visibleActivityCount, combinedActivity, scrollActivityToDate]);
 
   useEffect(() => {
-    setVisibleActivityCount(DASHBOARD_FEED_BATCH);
+    setVisibleActivityCount(INITIAL_ACTIVITY_ROWS);
     pendingActivityDateKeyRef.current = null;
   }, [combinedActivity, globalFilter]);
 
   useEffect(() => {
     setIsActivityDateMenuOpen(false);
-  }, [globalFilter, rangeMode]);
+  }, [globalFilter, rangeMode, showOnlyActivityExpenses]);
 
   useEffect(() => {
     setVisibleLogsCount(DASHBOARD_FEED_BATCH);
@@ -393,6 +434,9 @@ export default function DashboardView({
     cleanTransactions.length > 0 ||
     cleanDailyLogs.length > 0 ||
     cleanExpenses.length > 0;
+  const hasDashboardSourceResult = hasDashboardSourceData ||
+    sourceState?.transactions?.ready === true ||
+    sourceState?.expenses?.ready === true;
   const normalizedSourceState = sourceState && typeof sourceState === 'object'
     ? sourceState
     : {
@@ -400,15 +444,62 @@ export default function DashboardView({
         expenses: { loading: isProfitSyncing, stale: false },
         inventory: { loading: false, stale: false },
       };
-  const isRefreshingDashboardData = Object.values(normalizedSourceState)
+  const periodDate = formatLocalDateInputValue(dashboardRange.end);
+  const incompletePeriodSources = getDashboardPeriodBackfillSources(globalFilter, periodCoverage, periodDate);
+  const needsTransactions = incompletePeriodSources.includes('transactions');
+  const needsExpenses = incompletePeriodSources.includes('expenses');
+  const periodRequestScope = globalFilter === 'day' ? periodDate : globalFilter;
+  const isRefreshingDashboardData = loadingPeriodSources.length > 0 || Object.values(normalizedSourceState)
     .some((state) => state?.loading);
+  const ensurePeriodSource = useCallback(async (source, filter, date) => {
+    if (!onEnsurePeriodSource || periodLoadsRef.current.has(source)) return;
+    const widgetKey = source === 'transactions' ? 'revenue' : 'expenses';
+    const failureMessage = source === 'transactions'
+      ? 'No se pudo completar el historial de ventas.'
+      : 'No se pudo completar el historial de gastos.';
+    periodLoadsRef.current.add(source);
+    setLoadingPeriodSources([...periodLoadsRef.current]);
+    setRefreshErrors((current) => ({ ...current, [widgetKey]: '' }));
+    try {
+      if (await onEnsurePeriodSource(source, { filter, date }) === false) {
+        setRefreshErrors((current) => ({ ...current, [widgetKey]: failureMessage }));
+      }
+    } catch (error) {
+      console.error(failureMessage, error);
+      setRefreshErrors((current) => ({ ...current, [widgetKey]: failureMessage }));
+    } finally {
+      periodLoadsRef.current.delete(source);
+      setLoadingPeriodSources([...periodLoadsRef.current]);
+    }
+  }, [onEnsurePeriodSource]);
+  useEffect(() => {
+    // One automatic attempt per selection or reconnection; failures leave a manual retry.
+    if (!onEnsurePeriodSource || periodAttemptsRef.current.scope !== periodRequestScope) {
+      periodAttemptsRef.current = { scope: onEnsurePeriodSource ? periodRequestScope : '', sources: new Set() };
+    }
+    if (!onEnsurePeriodSource || !availableDashboardFilters.includes(globalFilter)) return;
+
+    const attempted = periodAttemptsRef.current.sources;
+    for (const [source, needed] of [['transactions', needsTransactions], ['expenses', needsExpenses]]) {
+      if (needed && !attempted.has(source) && !loadingPeriodSources.includes(source)) {
+        attempted.add(source);
+        void ensurePeriodSource(source, globalFilter, periodDate);
+      }
+    }
+  }, [
+    availableDashboardFilters, ensurePeriodSource, globalFilter, loadingPeriodSources,
+    needsExpenses, needsTransactions, onEnsurePeriodSource, periodDate, periodRequestScope,
+  ]);
   const targetedWidgetKeys = Array.from(refreshingWidgets);
+  const refreshingSources = targetedWidgetKeys.flatMap(getDashboardWidgetSources);
   const getWidgetDataState = (widgetKey) => {
     return getDashboardWidgetDataState({
       widgetKey,
       filter: globalFilter,
       sourceState: normalizedSourceState,
       periodCoverage,
+      date: periodDate,
+      expensesOnly: showOnlyActivityExpenses,
       targetedWidgetKeys,
     });
   };
@@ -427,18 +518,18 @@ export default function DashboardView({
     setRefreshingWidgets(nextRefreshingWidgets);
     setRefreshErrors((current) => ({ ...current, [widgetKey]: '' }));
     try {
-      const refreshed = await onRefreshWidget(widgetKey, { filter: globalFilter });
+      const refreshed = await onRefreshWidget(widgetKey, { filter: globalFilter, date: periodDate });
       if (refreshed === false) {
         setRefreshErrors((current) => ({
           ...current,
-          [widgetKey]: 'No se pudo actualizar desde la nube. El valor anterior se conserva.',
+          [widgetKey]: 'No se pudo actualizar desde la nube.',
         }));
       }
     } catch (error) {
       console.error(`No se pudo actualizar el widget ${widgetKey}:`, error);
       setRefreshErrors((current) => ({
         ...current,
-        [widgetKey]: 'No se pudo actualizar desde la nube. El valor anterior se conserva.',
+        [widgetKey]: 'No se pudo actualizar desde la nube.',
       }));
     } finally {
       const next = new Set(refreshingWidgetsRef.current);
@@ -447,10 +538,24 @@ export default function DashboardView({
       setRefreshingWidgets(next);
     }
   };
+  const renderWidgetPeriodStatus = (widgetKey) => {
+    const state = getWidgetDataState(widgetKey);
+    const pendingSources = state.sources.filter((source) => (
+      state.incompleteSources.includes(source) ||
+      state.loadingSources.includes(source) ||
+      refreshingSources.includes(source)
+    ));
+    if (!pendingSources.length) return null;
+    const loading = pendingSources.some((source) => (
+      loadingPeriodSources.includes(source) || normalizedSourceState[source]?.loading || refreshingSources.includes(source)
+    ));
+    return <WidgetPeriodStatus isLoading={loading} sources={pendingSources} />;
+  };
   const renderWidgetContent = (widgetKey) => {
+    const periodStatus = renderWidgetPeriodStatus(widgetKey);
     switch (widgetKey) {
       case 'payments':
-        return <PaymentBreakdown paymentStats={paymentStats} totalGross={kpiStats.gross} periodLabel={dashboardRange.shortLabel} />;
+        return <PaymentBreakdown paymentStats={paymentStats} totalGross={kpiStats.gross} periodLabel={dashboardRange.shortLabel} periodStatus={periodStatus} />;
       case 'topProducts':
         return (
           <TopRanking 
@@ -460,6 +565,7 @@ export default function DashboardView({
             rankingCriteria={rankingCriteria}
             setRankingCriteria={setRankingCriteria}
             getEmptyStateMessage={getEmptyStateMessage}
+            periodStatus={periodStatus}
             onSelectEntry={(entry, mode) => {
               if (mode === 'categories') {
                 if (canViewHistory && onNavigate) {
@@ -519,13 +625,14 @@ export default function DashboardView({
                     <button
                       type="button"
                       onClick={() => {
-                        if (globalFilter !== 'day' && activityDateOptions.length > 0) {
+                        if (!periodStatus && globalFilter !== 'day' && activityDateOptions.length > 0) {
                           setIsActivityDateMenuOpen((value) => !value);
                         }
                       }}
-                      disabled={globalFilter === 'day' || activityDateOptions.length === 0}
+                      disabled={Boolean(periodStatus) || globalFilter === 'day' || activityDateOptions.length === 0}
+                      aria-expanded={!periodStatus && isActivityDateMenuOpen && globalFilter !== 'day'}
                       className={`flex h-6 items-center gap-1 rounded border px-1.5 text-[9px] font-bold uppercase tracking-wider transition-colors ${
-                        globalFilter !== 'day' && activityDateOptions.length > 0
+                        !periodStatus && globalFilter !== 'day' && activityDateOptions.length > 0
                           ? 'cursor-pointer border-blue-200 bg-blue-50 text-blue-600 hover:bg-blue-100'
                           : 'cursor-default border-blue-200 bg-blue-50 text-blue-600'
                       }`}
@@ -533,10 +640,10 @@ export default function DashboardView({
                     >
                       <CalendarDays size={10} />
                       {dashboardRange.shortLabel}
-                      {globalFilter !== 'day' && activityDateOptions.length > 0 ? <ChevronDown size={10} /> : null}
+                      {!periodStatus && globalFilter !== 'day' && activityDateOptions.length > 0 ? <ChevronDown size={10} /> : null}
                     </button>
-                    {isActivityDateMenuOpen && globalFilter !== 'day' ? (
-                      <div className="dashboard-activity-date-menu absolute right-0 top-full z-30 mt-1 max-h-48 w-40 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-[0_8px_18px_rgba(15,23,42,0.12)]">
+                    {!periodStatus && isActivityDateMenuOpen && globalFilter !== 'day' ? (
+                      <ActivityDateMenu>
                         {activityDateOptions.map((option) => (
                           <button
                             key={option.key}
@@ -547,7 +654,7 @@ export default function DashboardView({
                             <span>{option.isToday ? 'HOY - ' : ''}{option.label}</span>
                           </button>
                         ))}
-                      </div>
+                      </ActivityDateMenu>
                     ) : null}
                   </div>
                   <button 
@@ -561,11 +668,11 @@ export default function DashboardView({
 
               <div
                 ref={activityScrollRef}
-                className="custom-scrollbar flex-1 min-h-0 overflow-y-auto pr-1"
+                className="custom-scrollbar flex-1 min-h-0 max-h-[var(--rebu-dashboard-widget-tall)] overflow-y-auto pr-1"
                 onScroll={(event) => handleInfiniteFeedScroll(event, combinedActivity.length, setVisibleActivityCount)}
               >
                   <div className="space-y-1">
-                    {combinedActivity.length > 0 ? (
+                    {periodStatus || (combinedActivity.length > 0 ? (
                       (() => {
                         let lastDateStr = null;
                         const elements = [];
@@ -604,6 +711,7 @@ export default function DashboardView({
                           if (item.type === 'expense') clientName = item.category;
 
                           const isSale = item.type === 'sale';
+                          const itemCount = item.items?.length ?? 0;
                           const handleItemClick = () => {
                             if (isSale && onViewTransaction) {
                               // ✨ Como esto es visual, buscamos en cleanTransactions para asegurar congruencia
@@ -641,7 +749,7 @@ export default function DashboardView({
                                     <p className="font-bold text-[11px] text-slate-700 truncate leading-tight">{clientName}</p>
                                   )}
                                   <p className="text-[8px] font-medium text-slate-400 truncate leading-tight">
-                                    {isSale ? `${item.payment} • ${item.items?.length || 0} ítems` : `${item.paymentMethod} • ${item.description || item.note || '-'}`}
+                                    {isSale ? `${item.payment} • ${itemCount} ${itemCount === 1 ? 'ítem' : 'ítems'}` : `${item.paymentMethod} • ${item.description || item.note || '-'}`}
                                   </p>
                                 </div>
                               </div>
@@ -651,7 +759,7 @@ export default function DashboardView({
                                   <FancyPrice amount={isSale ? item.total : item.amount} />
                                 </p>
                                 <p className="text-[8px] font-bold text-slate-400 mt-0.5 leading-tight">
-                                  {item.activityTimeLabel}
+                                  {formatActivityTimeLabel(item.activityDate, item.time)}
                                 </p>
                               </div>
                             </div>
@@ -665,7 +773,7 @@ export default function DashboardView({
                         <Clock size={32} className="mb-2 text-slate-300" />
                         <p className="text-xs font-bold text-slate-400 text-center">{emptyActivityMessage}</p>
                       </div>
-                    )}
+                    ))}
                   </div>
               </div>
             </div>
@@ -738,12 +846,15 @@ export default function DashboardView({
   };
   const renderWidget = (widgetKey) => renderWidgetContent(widgetKey);
 
-  if (isLoading && !hasDashboardSourceData) {
+  if (isLoading && !hasDashboardSourceResult) {
     return (
-      <div className="dashboard-view flex h-full items-center justify-center rounded-[28px] border border-slate-200 bg-white/85 shadow-sm">
-        <div className="text-center">
-          <p className="text-sm font-black uppercase tracking-[0.18em] text-slate-400">Cargando panel</p>
-          <p className="mt-2 text-sm font-medium text-slate-500">Estamos trayendo ventas, logs y cierres sin bloquear el resto de la app.</p>
+      <div className="dashboard-view flex h-full min-h-0 flex-col gap-3">
+        {birthdayNotice}
+        <div className="flex flex-1 items-center justify-center rounded-[28px] border border-slate-200 bg-white/85 shadow-sm">
+          <div className="text-center">
+            <p className="text-sm font-black uppercase tracking-[0.18em] text-slate-400">Cargando panel</p>
+            <p className="mt-2 text-sm font-medium text-slate-500">Estamos trayendo ventas, logs y cierres sin bloquear el resto de la app.</p>
+          </div>
         </div>
       </div>
     );
@@ -751,10 +862,13 @@ export default function DashboardView({
 
   if (emptyStateMessage && !hasDashboardSourceData) {
     return (
-      <div className="dashboard-view flex h-full items-center justify-center rounded-[28px] border border-slate-200 bg-white/85 shadow-sm">
-        <div className="max-w-md text-center">
-          <p className="text-sm font-black uppercase tracking-[0.18em] text-slate-400">Dashboard no disponible</p>
-          <p className="mt-2 text-sm font-medium text-slate-500">{emptyStateMessage}</p>
+      <div className="dashboard-view flex h-full min-h-0 flex-col gap-3">
+        {birthdayNotice}
+        <div className="flex flex-1 items-center justify-center rounded-[28px] border border-slate-200 bg-white/85 shadow-sm">
+          <div className="max-w-md text-center">
+            <p className="text-sm font-black uppercase tracking-[0.18em] text-slate-400">Dashboard no disponible</p>
+            <p className="mt-2 text-sm font-medium text-slate-500">{emptyStateMessage}</p>
+          </div>
         </div>
       </div>
     );
@@ -764,26 +878,23 @@ export default function DashboardView({
     <div className="dashboard-view flex h-full min-h-0 flex-col">
       <div className="custom-scrollbar flex-1 min-h-0 overflow-y-auto pr-1">
         <div className="rebu-content-frame pb-6">
-      <div className="flex flex-col lg:flex-row justify-between items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-2xl font-bold text-slate-800 leading-tight">Panel de Control</h2>
-            {isRefreshingDashboardData ? (
-              <span className="dashboard-refresh-status inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[10px] font-black uppercase tracking-[0.1em]">
-                <RefreshCw size={11} className="animate-spin" />
-                Cargando widgets
-              </span>
-            ) : null}
+            <span role="status" className="inline-flex h-5 w-5 items-center justify-center text-[var(--rebu-text-tertiary)]">
+              {isRefreshingDashboardData && <>
+                <RefreshCw size={13} className="motion-safe:animate-spin" aria-hidden="true" />
+                <span className="sr-only">Cargando datos del panel</span>
+              </>}
+            </span>
           </div>
           <p className="text-xs text-slate-400">
-            {isRefreshingDashboardData
-              ? 'Cada módulo se habilita cuando termina de validar su información.'
-              : 'Resumen de operaciones en tiempo real'}
+            Resumen de operaciones en tiempo real
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="ml-auto flex max-w-full items-center gap-2">
           <LayoutManagerControls isAdmin={isAdmin} hasUnsavedChanges={hasUnsavedChanges} onSave={handleSaveLayout} onRestore={handleRestoreLayout} />
-          <div className="h-6 w-px bg-slate-200 hidden sm:block"></div>
           <GlobalTimeSwitch
             globalFilter={globalFilter}
             setGlobalFilter={setGlobalFilter}
@@ -794,6 +905,8 @@ export default function DashboardView({
           />
         </div>
       </div>
+
+      {birthdayNotice}
 
       <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {topWidgetOrder.map((widgetKey, index) => (
@@ -836,6 +949,7 @@ export default function DashboardView({
               )}
               {(() => {
                 const dataState = getWidgetDataState(widgetKey);
+                const { incompleteSources } = dataState;
                 return (
                   <KpiCard
                     widgetKey={widgetKey}
@@ -848,10 +962,11 @@ export default function DashboardView({
                     dashboardRange={dashboardRange}
                     expenses={filteredExpenses}
                     onOpenExpenseModal={onOpenExpenseModal}
-                    isRefreshing={dataState.isLoading}
+                    isRefreshing={dataState.isLoading || incompleteSources.some((source) => loadingPeriodSources.includes(source))}
+                    incompleteSources={incompleteSources}
                     isStale={dataState.isStale}
                     isRefreshBlocked={dataState.isRefreshBlocked}
-                    refreshError={refreshErrors[widgetKey] || ''}
+                    refreshError={dataState.isStale ? refreshErrors[widgetKey] || '' : ''}
                     onRefreshData={() => refreshWidget(widgetKey)}
                   />
                 );

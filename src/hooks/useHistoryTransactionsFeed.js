@@ -77,6 +77,7 @@ const findSaleIdsNeedingSnapshot = (rows = []) =>
 
 export default function useHistoryTransactionsFeed({
   enabled = true,
+  isActive = true,
   page = 1,
   pageSize = LOGS_PAGE_SIZE,
   sortOrder = 'desc',
@@ -148,7 +149,7 @@ export default function useHistoryTransactionsFeed({
 
   useEffect(() => {
     pageCacheRef.current.clear();
-  }, [pageReloadKey, reloadKey]);
+  }, [enabled, isActive, pageReloadKey, reloadKey]);
 
   // ---------------------------------------------------------------------
   // Logs de contexto: anulaciones, borrados, modificaciones y las ventas que
@@ -157,9 +158,11 @@ export default function useHistoryTransactionsFeed({
   // vez por recarga en vez de una vez por pagina.
   // ---------------------------------------------------------------------
   useEffect(() => {
+    // Al ocultar Historial conservar la página y sus logs sin iniciar lecturas.
+    if (!isActive) return undefined;
     if (!enabled) {
-      setContextLogs([]);
-      setOrphanLogIds(new Set());
+      setContextLogs(previous => previous.length ? [] : previous);
+      setOrphanLogIds(previous => previous.size ? new Set() : previous);
       return undefined;
     }
 
@@ -219,13 +222,13 @@ export default function useHistoryTransactionsFeed({
     return () => {
       cancelled = true;
     };
-  }, [enabled, reloadKey]);
+  }, [enabled, isActive, reloadKey]);
 
   // ---------------------------------------------------------------------
   // La pagina en si
   // ---------------------------------------------------------------------
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!enabled || !isActive) return undefined;
 
     const cached = pageCacheRef.current.get(cacheKey);
     if (cached) {
@@ -325,7 +328,7 @@ export default function useHistoryTransactionsFeed({
     // `pageReloadKey` refresca SOLO la pagina (una consulta de ~30 kB). Los logs
     // de contexto pesan 220 kB y no cambian al pasar de pagina: esos se rehacen
     // con `reloadKey`, o sea con el boton de recargar.
-  }, [cacheKey, enabled, pageReloadKey, reloadKey]);
+  }, [cacheKey, enabled, isActive, pageReloadKey, reloadKey]);
 
   // Mapear es barato (50 filas) y aca si depende de los logs: cuando llegan,
   // las ventas anuladas y modificadas se redibujan solas, sin volver a pedir
@@ -347,7 +350,7 @@ export default function useHistoryTransactionsFeed({
     // duplicaria una venta que ya viene paginada del servidor.
     orphanLogIds,
     totals,
-    isLoading: isLoading || isLoadingContext,
+    isLoading: enabled && isActive && (isLoading || isLoadingContext),
     error,
     invalidate,
   };

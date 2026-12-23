@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { FancyPrice } from '../components/FancyPrice';
 import { OfferWizardModal } from '../components/OfferWizardModal';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
+import useProductSearch from '../hooks/useProductSearch';
 import { hasPermission } from '../utils/userPermissions';
 import { formatNumber, isTestRecord } from '../utils/helpers';
 import { getProductImageUrl } from '../utils/productImages';
@@ -52,37 +54,8 @@ const OFFER_FREE_MODES = ['2x1', '3x2', '4x3'];
 const INCREMENTAL_BATCH_SIZE = 50;
 const SHOW_LEGACY_CATEGORIES_PANEL = false;
 
-function useIncrementalList(items, options = {}) {
-  const { initialCount = INCREMENTAL_BATCH_SIZE, step = INCREMENTAL_BATCH_SIZE, threshold = 120 } = options;
-  const totalItems = items.length;
-  const [visibleCount, setVisibleCount] = useState(() => Math.min(initialCount, totalItems));
-
-  useEffect(() => {
-    setVisibleCount(Math.min(initialCount, totalItems));
-  }, [initialCount, totalItems, items]);
-
-  const handleScroll = useCallback(
-    (event) => {
-      const element = event.currentTarget;
-      const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
-
-      if (remaining > threshold) return;
-
-      setVisibleCount((current) => {
-        if (current >= totalItems) return current;
-        return Math.min(current + step, totalItems);
-      });
-    },
-    [step, threshold, totalItems]
-  );
-
-  return {
-    visibleItems: items.slice(0, visibleCount),
-    visibleCount,
-    totalItems,
-    hasMore: visibleCount < totalItems,
-    handleScroll,
-  };
+function useIncrementalList(items, resetKey, batchSize = INCREMENTAL_BATCH_SIZE) {
+  return useIncrementalFeed(items, { batchSize, threshold: 120, resetKey });
 }
 
 const getProductCategoryNames = (product = {}) => {
@@ -257,16 +230,8 @@ function CategoryEditorModal({
   handleSaveCategoryEdit,
 }) {
   const assignedProducts = selectedCategory ? productsByCategory[selectedCategory] || [] : [];
-  const assignedProductsFeed = useIncrementalList(assignedProducts, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${selectedCategory || ''}-${assignedProducts.length}`,
-  });
-  const categoryEditorAvailableFeed = useIncrementalList(filteredAvailableProducts, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${selectedCategory || ''}-${productSearch}-${filteredAvailableProducts.length}`,
-  });
+  const assignedProductsFeed = useIncrementalList(assignedProducts, selectedCategory);
+  const categoryEditorAvailableFeed = useIncrementalList(filteredAvailableProducts, `${selectedCategory}|${productSearch}`);
 
   if (!isOpen || !selectedCategory) return null;
 
@@ -468,7 +433,7 @@ function CategoryEditorModal({
                     </div>
                   </div>
 
-                  <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4" onScroll={categoryEditorAvailableFeed.handleScroll}>
+                  <div ref={categoryEditorAvailableFeed.scrollRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4" onScroll={categoryEditorAvailableFeed.handleScroll}>
                     <div className="space-y-2">
                       {filteredAvailableProducts.length > 0 ? (
                         categoryEditorAvailableFeed.visibleItems.map((product) => (
@@ -609,16 +574,8 @@ function CategoryCreateModal({
   handleCloseCreateCategoryModal,
   handleSubmitCategory,
 }) {
-  const selectedProductsFeed = useIncrementalList(selectedProductsForNewCategory, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${selectedProductsForNewCategory.length}-${newCategory}`,
-  });
-  const createCategoryAvailableFeed = useIncrementalList(filteredProductsForNewCategory, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${createCategoryProductSearch}-${filteredProductsForNewCategory.length}-${newCategory}`,
-  });
+  const selectedProductsFeed = useIncrementalList(selectedProductsForNewCategory);
+  const createCategoryAvailableFeed = useIncrementalList(filteredProductsForNewCategory, createCategoryProductSearch);
 
   if (!isOpen) return null;
 
@@ -797,7 +754,7 @@ function CategoryCreateModal({
                 </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4" onScroll={createCategoryAvailableFeed.handleScroll}>
+              <div ref={createCategoryAvailableFeed.scrollRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4" onScroll={createCategoryAvailableFeed.handleScroll}>
                 <div className="space-y-2">
                   {filteredProductsForNewCategory.length > 0 ? (
                     createCategoryAvailableFeed.visibleItems.map((product) => (
@@ -1059,7 +1016,7 @@ export default function ExtrasView({
 
     const productById = new Map();
     (inventory || []).forEach((product) => {
-      productById.set(product.id, product);
+      if (pendingChanges.length) productById.set(product.id, product);
       getProductCategoryNames(product).forEach((cat) => {
         if (!categorySet.has(cat)) return;
         result[cat].push(product);
@@ -1112,19 +1069,13 @@ export default function ExtrasView({
       .filter(Boolean);
   }, [inventory, newCategoryProductIds]);
 
-  const filteredProductsForNewCategory = useMemo(() => {
-    if (!inventory?.length) return [];
-
+  const availableProductsForNewCategory = useMemo(() => {
+    if (!isCreateCategoryModalOpen || !inventory?.length) return [];
+    if (!newCategoryProductIds.length) return inventory;
     const selectedIds = new Set(newCategoryProductIds);
-    const availableProductsForNewCategory = inventory.filter((product) => !selectedIds.has(product.id));
-    const normalizedSearch = createCategoryProductSearch.trim().toLowerCase();
-
-    if (!normalizedSearch) return availableProductsForNewCategory;
-
-    return availableProductsForNewCategory.filter((product) =>
-      product.title?.toLowerCase().includes(normalizedSearch)
-    );
-  }, [createCategoryProductSearch, inventory, newCategoryProductIds]);
+    return inventory.filter((product) => !selectedIds.has(product.id));
+  }, [isCreateCategoryModalOpen, inventory, newCategoryProductIds]);
+  const filteredProductsForNewCategory = useProductSearch(availableProductsForNewCategory, createCategoryProductSearch);
 
   const handleAddProductToNewCategory = useCallback((product) => {
     setNewCategoryProductIds((current) =>
@@ -1267,16 +1218,10 @@ export default function ExtrasView({
   }, [orderedCategories, selectedCategory]);
 
   const availableProducts = useMemo(() => {
-    if (!activeCategoryName || !inventory) return [];
+    if (!isCategoryEditorOpen || !activeCategoryName || !inventory) return [];
     return inventory.filter((p) => !productHasCategory(p, activeCategoryName));
-  }, [activeCategoryName, inventory, productHasCategory]);
-
-  const filteredAvailableProducts = useMemo(() => {
-    if (!productSearch.trim()) return availableProducts;
-    return availableProducts.filter((p) =>
-      p.title.toLowerCase().includes(productSearch.toLowerCase())
-    );
-  }, [availableProducts, productSearch]);
+  }, [isCategoryEditorOpen, activeCategoryName, inventory, productHasCategory]);
+  const filteredAvailableProducts = useProductSearch(availableProducts, productSearch);
   const activeCategoryProducts = useMemo(
     () => (activeCategoryName ? productsByCategory[activeCategoryName] || [] : []),
     [activeCategoryName, productsByCategory]
@@ -1345,22 +1290,16 @@ export default function ExtrasView({
     [inventory, offerForm.categoryName, offerForm.productsIncluded, offerForm.scopeMode, productsByCategory]
   );
 
-  const availableProductsForOffer = useMemo(() => {
-    if (!inventory) return [];
-    const currentIds = offerForm.productsIncluded.map((product) => product.id);
-    let available = inventory.filter((product) => !currentIds.includes(product.id));
-
-    if (offerProductCategoryFilter !== 'all') {
-      available = available.filter((product) => productHasCategory(product, offerProductCategoryFilter));
-    }
-
-    if (offerProductSearch.trim()) {
-      available = available.filter((product) =>
-        product.title.toLowerCase().includes(offerProductSearch.toLowerCase())
-      );
-    }
-    return available;
-  }, [inventory, offerForm.productsIncluded, offerProductCategoryFilter, offerProductSearch, productHasCategory]);
+  const offerCatalog = useMemo(() => {
+    if (!isOfferModalOpen || !inventory) return [];
+    const currentIds = new Set(offerForm.productsIncluded.map((product) => product.id));
+    if (!currentIds.size && offerProductCategoryFilter === 'all') return inventory;
+    return inventory.filter((product) =>
+      !currentIds.has(product.id) &&
+      (offerProductCategoryFilter === 'all' || productHasCategory(product, offerProductCategoryFilter))
+    );
+  }, [isOfferModalOpen, inventory, offerForm.productsIncluded, offerProductCategoryFilter, productHasCategory]);
+  const availableProductsForOffer = useProductSearch(offerCatalog, offerProductSearch);
   const openNewOfferModal = () => {
     if (isReadOnly) return;
     setOfferForm({ ...defaultCanonicalOfferForm, productsIncluded: [] });
@@ -1628,41 +1567,15 @@ export default function ExtrasView({
     [filteredRewards, selectedRewardId]
   );
 
-  const categoriesFeed = useIncrementalList(filteredOrderedCategories, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${categorySearch}-${filteredOrderedCategories.length}-${recentCategoryName || ''}`,
-  });
-  const activeCategoryProductsFeed = useIncrementalList(activeCategoryProducts, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${activeCategoryName || ''}-${activeCategoryProducts.length}`,
-  });
-  const offersFeed = useIncrementalList(filteredOffers, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${offersSearch}-${offersTypeFilter}-${filteredOffers.length}`,
-  });
-  const selectedOfferProductsFeed = useIncrementalList(selectedOffer?.resolvedProductsIncluded || [], {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${selectedOffer?.id || ''}-${selectedOffer?.resolvedProductsIncluded?.length || 0}`,
-  });
-  const rewardsFeed = useIncrementalList(filteredRewards, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${rewardsSearch}-${rewardsTypeFilter}-${filteredRewards.length}`,
-  });
-  const offerModalAvailableFeed = useIncrementalList(availableProductsForOffer, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${offerProductSearch}-${offerProductCategoryFilter}-${availableProductsForOffer.length}-${editingOfferId || 'new'}-${offerForm.scopeMode}`,
-  });
-  const offerModalIncludedFeed = useIncrementalList(offerResolvedProducts, {
-    initialCount: INCREMENTAL_BATCH_SIZE,
-    step: INCREMENTAL_BATCH_SIZE,
-    resetKey: `${editingOfferId || 'new'}-${offerResolvedProducts.length}-${offerForm.scopeMode}-${offerForm.categoryName}`,
-  });
+  const categoriesFeed = useIncrementalList(filteredOrderedCategories, `${categorySearch}|${recentCategoryName || ''}`, 15);
+  const activeCategoryProductsFeed = useIncrementalList(activeCategoryProducts, activeCategoryName, 20);
+  const offersFeed = useIncrementalList(filteredOffers, `${offersSearch}|${offersTypeFilter}`);
+  const selectedOfferProductsFeed = useIncrementalList(selectedOffer?.resolvedProductsIncluded || [], selectedOffer?.id);
+  const rewardsFeed = useIncrementalList(filteredRewards, `${rewardsSearch}|${rewardsTypeFilter}`);
+  const offerModalAvailableFeed = useIncrementalList(availableProductsForOffer,
+    `${offerProductSearch}|${offerProductCategoryFilter}|${editingOfferId || 'new'}|${offerForm.scopeMode}`);
+  const offerModalIncludedFeed = useIncrementalList(offerResolvedProducts,
+    `${editingOfferId || 'new'}|${offerForm.scopeMode}|${offerForm.categoryName}`);
 
   const openCreateRewardModal = () => {
     if (isReadOnly) return;
@@ -1977,19 +1890,19 @@ export default function ExtrasView({
             <div className="grid h-full min-h-0 gap-2 xl:grid-cols-[minmax(0,1.1fr)_minmax(340px,0.9fr)]">
               <div className="flex min-h-0 flex-col rounded-[22px] border border-orange-200 bg-orange-50/60 p-2 sm:p-2.5">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <div className="flex shrink-0 items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.16em]">
-                      <span className="rounded-full border border-orange-200 bg-orange-50 px-2 py-1 text-orange-700">
-                        {formatNumber(categories.length)} categorias
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 max-w-full items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.16em]">
+                      <span className="shrink-0 rounded-full border border-orange-200 bg-orange-50 px-2 py-1 text-orange-700">
+                        {formatNumber(categories.length)} {categories.length === 1 ? 'categoría' : 'categorías'}
                       </span>
                       {recentCategoryName && (
-                        <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-1 text-emerald-700">
+                        <span title={recentCategoryName} className="truncate rounded-full border border-emerald-200 bg-emerald-50 px-2 py-1 text-emerald-700">
                           Nueva: {recentCategoryName}
                         </span>
                       )}
                     </div>
-                    <p className="min-w-0 text-xs font-semibold normal-case tracking-normal text-slate-600">
-                      Selecciona una categoria para ver sus productos.
+                    <p className="min-w-0 flex-[1_1_160px] text-xs font-semibold normal-case tracking-normal text-slate-600">
+                      Seleccioná una categoría para ver sus productos.
                     </p>
                   </div>
 
@@ -1998,7 +1911,8 @@ export default function ExtrasView({
                       <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={15} />
                       <input
                         type="text"
-                        placeholder="Buscar categoria..."
+                        aria-label="Buscar categoría"
+                        placeholder="Buscar categoría…"
                         className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs font-medium outline-none transition-all focus:ring-2 focus:ring-orange-500"
                         value={categorySearch}
                         onChange={(e) => setCategorySearch(e.target.value)}
@@ -2026,7 +1940,7 @@ export default function ExtrasView({
                     <p className="mt-1 text-sm text-slate-400">Crea una para empezar a organizar el inventario.</p>
                   </div>
                 ) : (
-                  <div className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={categoriesFeed.handleScroll}>
+                  <div ref={categoriesFeed.scrollRef} className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={categoriesFeed.handleScroll}>
                     <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
                     {categoriesFeed.visibleItems.map((cat) => {
                       const productCount = productsByCategory[cat]?.length || 0;
@@ -2036,7 +1950,6 @@ export default function ExtrasView({
                       return (
                         <div
                           key={cat}
-                          onClick={() => handleSelectCategory(cat)}
                           className={`group relative flex min-h-[128px] cursor-pointer flex-col rounded-[18px] border px-3 py-3 transition-all ${
                             isActive
                               ? 'border-orange-300 bg-white shadow-sm'
@@ -2044,7 +1957,7 @@ export default function ExtrasView({
                           }`}
                         >
                           {isRecent && (
-                            <span className="absolute right-2 top-2 z-10 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.18em] text-emerald-700 shadow-sm">
+                            <span className="pointer-events-none absolute right-2 top-2 z-10 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-[0.18em] text-emerald-700 shadow-sm">
                               Nueva
                             </span>
                           )}
@@ -2053,11 +1966,17 @@ export default function ExtrasView({
                             fallbackIcon={Tag}
                             accent="orange"
                           />
-                          <div className="-mt-1 min-w-0">
-                            <p className="truncate text-[13px] font-black text-slate-800">{cat}</p>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectCategory(cat)}
+                            aria-pressed={isActive}
+                            title={cat}
+                            className="-mt-1 min-w-0 text-left text-[13px] font-black text-slate-800 after:absolute after:inset-0 after:rounded-[18px] focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-fuchsia-500"
+                          >
+                            <span className="line-clamp-2 [overflow-wrap:anywhere]">{cat}</span>
+                          </button>
                           <div className="mt-3">
-                            <p className="text-xs font-medium text-slate-500">{formatNumber(productCount)} productos vinculados</p>
+                            <p className="text-xs font-medium text-slate-500">{formatNumber(productCount)} {productCount === 1 ? 'producto vinculado' : 'productos vinculados'}</p>
                           </div>
                         </div>
                       );
@@ -2075,25 +1994,23 @@ export default function ExtrasView({
               <div className="flex min-h-0 flex-col rounded-[22px] border border-orange-200 bg-orange-50/40 p-2 sm:p-2.5">
                 {activeCategoryName ? (
                   <div className="flex h-full min-h-0 flex-col">
-                    <div className="mb-2 flex items-center justify-between gap-2 border-b border-orange-100 pb-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <div className="rounded-lg border border-orange-200 bg-orange-50 p-1.5 text-orange-700">
-                            <Tag size={14} />
-                          </div>
-                          <div>
-                            <h3 className="text-base font-black text-slate-900">{activeCategoryName}</h3>
-                          </div>
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-orange-100 pb-2">
+                      <div className="flex min-w-0 flex-[1_1_150px] items-center gap-2">
+                        <div className="shrink-0 rounded-lg border border-orange-200 bg-orange-50 p-1.5 text-orange-700">
+                          <Tag size={14} />
                         </div>
+                        <h3 title={activeCategoryName} className="min-w-0 text-base font-black text-slate-900 [overflow-wrap:anywhere]">{activeCategoryName}</h3>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <p className="whitespace-nowrap text-[16px] text-slate-500">
-                          {formatNumber(productsByCategory[activeCategoryName]?.length || 0)} productos dentro de esta categoria.
+                          {formatNumber(activeCategoryProducts.length)} {activeCategoryProducts.length === 1 ? 'producto' : 'productos'}
                         </p>
                         {!isReadOnly && (
                           <>
                             <button
+                              type="button"
+                              aria-label={`Editar categoría ${activeCategoryName}`}
                               onClick={() => openCategoryEditor(activeCategoryName)}
                               className="inline-flex items-center gap-1 rounded-xl border border-orange-200 bg-orange-50 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.14em] text-orange-700 transition-colors hover:bg-orange-100"
                             >
@@ -2101,6 +2018,8 @@ export default function ExtrasView({
                               Editar
                             </button>
                             <button
+                              type="button"
+                              aria-label={`Eliminar categoría ${activeCategoryName}`}
                               onClick={() => onDeleteCategory(activeCategoryName)}
                               className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-2 py-1.5 text-[9px] font-black uppercase tracking-[0.14em] text-red-700 transition-colors hover:bg-red-100"
                             >
@@ -2112,7 +2031,7 @@ export default function ExtrasView({
                       </div>
                     </div>
 
-                    <div className="min-h-0 flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={activeCategoryProductsFeed.handleScroll}>
+                    <div ref={activeCategoryProductsFeed.scrollRef} className="min-h-0 flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={activeCategoryProductsFeed.handleScroll}>
                       {activeCategoryProducts.length > 0 ? (
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           {activeCategoryProductsFeed.visibleItems.map((product) => (
@@ -2128,18 +2047,18 @@ export default function ExtrasView({
                                     loading="lazy"
                                     decoding="async"
                                     fetchpriority="low"
-                                    className="h-10 w-10 rounded-lg border border-slate-200 object-cover"
+                                    className="h-10 w-10 shrink-0 rounded-lg border border-slate-200 object-cover"
                                     onError={(e) => {
                                       e.target.style.display = 'none';
                                     }}
                                   />
                                 ) : (
-                                  <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white">
+                                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white">
                                     <Package size={16} className="text-slate-300" />
                                   </div>
                                 )}
                                 <div className="min-w-0">
-                                  <p className="truncate text-xs font-black text-slate-800">{product.title}</p>
+                                  <p title={product.title} className="line-clamp-2 text-xs font-black text-slate-800 [overflow-wrap:anywhere]">{product.title}</p>
                                   <p className="text-[11px] text-slate-500">
                                     Stock: <span className="font-bold text-slate-700">{formatNumber(product.stock || 0)}</span>
                                   </p>
@@ -2150,7 +2069,9 @@ export default function ExtrasView({
                                   openCategoryEditor(activeCategoryName);
                                   handleRemoveProductFromCategory(product);
                                 }}
-                                className="rounded-lg border border-transparent p-1.5 text-slate-300 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                                type="button"
+                                aria-label={`Quitar ${product.title} de la categoría ${activeCategoryName}`}
+                                className="shrink-0 rounded-lg border border-transparent p-1.5 text-slate-300 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
                                 title="Quitar de la categoria"
                               >
                                 <MinusCircle size={16} />
@@ -2196,13 +2117,13 @@ export default function ExtrasView({
             <div className="grid h-full min-h-0 gap-2 xl:grid-cols-[minmax(0,0.95fr)_minmax(340px,1.05fr)]">
               <div className="flex min-h-0 flex-col rounded-[22px] border border-slate-200 bg-white p-2 sm:p-2.5">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                     <div className="flex shrink-0 items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.16em]">
                       <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-1 text-emerald-700">
                         Total: {formatNumber(offers.length)}
                       </span>
                     </div>
-                    <p className="min-w-0 text-xs font-semibold normal-case tracking-normal text-slate-600">
+                    <p className="min-w-0 flex-[1_1_130px] text-xs font-semibold normal-case tracking-normal text-slate-600">
                       Selecciona una oferta para ver sus productos.
                     </p>
                   </div>
@@ -2298,7 +2219,7 @@ export default function ExtrasView({
                     <p className="mt-1 text-sm text-slate-400">Crea una nueva oferta para verla en detalle aqui.</p>
                   </div>
                 ) : (
-                  <div className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={offersFeed.handleScroll}>
+                  <div ref={offersFeed.scrollRef} className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={offersFeed.handleScroll}>
                     <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-4">
                     {offersFeed.visibleItems.map((offer) => {
                       const accent = getCanonicalOfferAccent(offer.canonicalType);
@@ -2320,7 +2241,7 @@ export default function ExtrasView({
                             accent="emerald"
                           />
                           <div className="-mt-0.5 min-w-0">
-                              <p className="truncate text-[14px] font-black text-slate-800">{offer.name}</p>
+                              <p title={offer.name} className="line-clamp-2 text-[14px] font-black text-slate-800 [overflow-wrap:anywhere]">{offer.name}</p>
                               <div className="mt-1.5 flex flex-wrap gap-1.5">
                                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-black uppercase tracking-[0.18em] ${accent.badge}`}>
                                   {offer.canonicalTypeLabel}
@@ -2352,12 +2273,10 @@ export default function ExtrasView({
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-1.5 text-emerald-700">
+                          <div className="shrink-0 rounded-lg border border-emerald-200 bg-emerald-50 p-1.5 text-emerald-700">
                             <TicketPercent size={14} />
                           </div>
-                          <div>
-                            <h3 className="text-base font-black text-slate-900">{selectedOffer.name}</h3>
-                          </div>
+                          <h3 className="min-w-0 text-base font-black text-slate-900 [overflow-wrap:anywhere]">{selectedOffer.name}</h3>
                         </div>
                       </div>
 
@@ -2424,7 +2343,7 @@ export default function ExtrasView({
                         <p className="text-[10px] font-black uppercase tracking-[0.18em] text-slate-500">
                           {selectedOffer.canonicalType === 'coupon' ? 'Codigo' : 'Productos'}
                         </p>
-                        <p className="mt-1 text-sm font-black text-slate-900">
+                        <p className="mt-1 text-sm font-black text-slate-900 [overflow-wrap:anywhere]">
                           {selectedOffer.canonicalType === 'coupon'
                             ? selectedOffer.canonicalSubtypeLabel || 'Sin codigo'
                             : formatNumber(selectedOffer.resolvedProductsIncluded.length)}
@@ -2486,13 +2405,13 @@ export default function ExtrasView({
             <div className="grid h-full min-h-0 gap-2 xl:grid-cols-[minmax(0,0.95fr)_minmax(340px,1.05fr)]">
               <div className="flex min-h-0 flex-col rounded-[22px] border border-amber-300 bg-amber-50/60 p-2 sm:p-2.5">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                     <div className="flex shrink-0 items-center gap-1.5 text-[10px] font-black uppercase tracking-[0.16em]">
                       <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-1 text-amber-800">
                         Total: {formatNumber(rewards.length)}
                       </span>
                     </div>
-                    <p className="min-w-0 text-xs font-semibold normal-case tracking-normal text-slate-600">
+                    <p className="min-w-0 flex-[1_1_130px] text-xs font-semibold normal-case tracking-normal text-slate-600">
                       Selecciona un premio para ver su detalle.
                     </p>
                   </div>
@@ -2586,7 +2505,7 @@ export default function ExtrasView({
                     <p className="mt-1 text-sm text-slate-400">Crea uno nuevo para ver su detalle aqui.</p>
                   </div>
                 ) : (
-                  <div className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={rewardsFeed.handleScroll}>
+                  <div ref={rewardsFeed.scrollRef} className="flex-1 overflow-y-auto pr-1 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={rewardsFeed.handleScroll}>
                     <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
                     {rewardsFeed.visibleItems.map((reward) => {
                       const isActive = selectedReward?.id === reward.id;
@@ -2607,7 +2526,7 @@ export default function ExtrasView({
                             accent={reward.type === 'product' ? 'blue' : 'amber'}
                           />
                           <div className="-mt-1 min-w-0">
-                              <p className="truncate text-[13px] font-black text-slate-800">{reward.title}</p>
+                              <p title={reward.title} className="line-clamp-2 text-[13px] font-black text-slate-800 [overflow-wrap:anywhere]">{reward.title}</p>
                               <div className="mt-1.5 flex flex-wrap gap-1.5">
                                 <span className={`rounded-full border px-2 py-0.5 text-[10px] font-black uppercase tracking-[0.18em] ${
                                   reward.type === 'product'
@@ -2638,12 +2557,10 @@ export default function ExtrasView({
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 pb-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <div className="rounded-lg border border-amber-300 bg-amber-50 p-1.5 text-amber-800">
+                          <div className="shrink-0 rounded-lg border border-amber-300 bg-amber-50 p-1.5 text-amber-800">
                             <Gift size={14} />
                           </div>
-                          <div>
-                            <h3 className="text-base font-black text-slate-900">{selectedReward.title}</h3>
-                          </div>
+                          <h3 className="min-w-0 text-base font-black text-slate-900 [overflow-wrap:anywhere]">{selectedReward.title}</h3>
                         </div>
                       </div>
 

@@ -2076,16 +2076,16 @@ export default function BulkExcelImportView({
 
   return (
     <div className="bulk-excel-import flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[320px_minmax(0,1fr)] gap-3 overflow-hidden">
-      <section className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden flex flex-col min-h-0">
-        <div className="p-4 border-b border-slate-200 bg-slate-50/80">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                <FileSpreadsheet size={18} className="text-emerald-600" />
-                Importar Excel
-              </h2>
-              <p className="text-[11px] text-slate-500 font-bold mt-1">1) Carga archivo  2) Asigna productos  3) Marca cambios.</p>
-            </div>
+      <section
+        aria-label="Opciones de importación"
+        className="min-h-0 min-w-0 flex flex-col overflow-y-auto custom-scrollbar scroll-pb-[80px] rounded-xl border border-slate-200 bg-white shadow-sm"
+      >
+        <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 bg-slate-50/80">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm font-black text-slate-900 flex items-center gap-2">
+              <FileSpreadsheet size={18} className="text-emerald-600" />
+              Importar Excel
+            </h2>
             {rows.length > 0 && (
               <button
                 type="button"
@@ -2105,11 +2105,14 @@ export default function BulkExcelImportView({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={isOperationBusy}
-            className="excel-upload-button mt-4 w-full rounded-xl border border-dashed border-emerald-300 bg-emerald-50/70 px-4 py-5 text-emerald-800 hover:bg-emerald-50 hover:border-emerald-400 transition-colors flex flex-col items-center gap-2 disabled:cursor-not-allowed disabled:opacity-55"
+            title={fileName || undefined}
+            className={`excel-upload-button mt-2 w-full rounded-xl border border-dashed border-emerald-300 bg-emerald-50/70 px-3 text-emerald-800 hover:bg-emerald-50 hover:border-emerald-400 transition-colors flex items-center justify-center disabled:cursor-not-allowed disabled:opacity-55 ${rows.length ? 'gap-2 py-2' : 'flex-col gap-1 py-3'}`}
           >
-            {isParsing || !isDraftHydrated ? <Loader2 size={24} className="animate-spin" /> : <Upload size={24} />}
-            <span className="excel-upload-title text-xs font-black">{fileName || 'Seleccionar archivo .xlsx o .xls'}</span>
-            <span className="excel-upload-fields text-[10px] font-bold text-emerald-600">Codigo, Descripcion, Cantidad, Precio, Descuento, Costo, Venta</span>
+            {isParsing || !isDraftHydrated ? <Loader2 size={20} className="shrink-0 animate-spin" /> : <Upload size={20} className="shrink-0" />}
+            <span className="excel-upload-title max-w-full truncate text-xs font-black">{fileName || 'Seleccionar archivo .xlsx o .xls'}</span>
+            {rows.length === 0 && (
+              <span className="excel-upload-fields text-[10px] font-bold leading-snug text-emerald-600">Código, descripción, cantidad, precio, descuento, costo y venta</span>
+            )}
           </button>
 
           <div className="mt-3">
@@ -2120,17 +2123,17 @@ export default function BulkExcelImportView({
               onCostIncludesVatChange={onCostIncludesVatChange}
               showVatMode
               explainMultiplier
-              compact
+              flat
             />
-            <p className="mt-1.5 text-[9px] font-bold leading-snug text-slate-500">
-              La venta que trae el Excel queda solo como referencia: la sugerencia se calcula con el costo y el margen elegido.
+            <p className="mt-1 text-[10px] font-bold leading-snug text-slate-500">
+              La venta del Excel solo se usa como referencia.
             </p>
           </div>
 
-          <p className={`mt-2 text-[9px] font-black ${cacheStatus === 'error' ? 'text-red-600' : 'text-slate-400'}`} aria-live="polite">
+          <p className={`mt-1 empty:hidden text-[10px] leading-snug font-bold ${cacheStatus === 'error' ? 'text-red-600' : 'text-slate-500'}`} aria-live="polite">
             {cacheStatus === 'loading' && 'Recuperando borrador...'}
             {cacheStatus === 'saving' && 'Guardando borrador...'}
-            {cacheStatus === 'saved' && 'Borrador guardado'}
+            {cacheStatus === 'saved' && rows.length > 0 && 'Borrador guardado'}
             {cacheStatus === 'restored' && 'Borrador recuperado'}
             {cacheStatus === 'error' && 'No se pudo guardar el borrador en este equipo'}
             {cacheStatus === 'disabled' && 'Borrador desactivado: falta identificar al usuario'}
@@ -2227,52 +2230,47 @@ export default function BulkExcelImportView({
           )}
         </div>
 
-        <div className="border-b border-slate-200 bg-white px-3 py-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-[10px] uppercase tracking-wider font-black text-slate-500">Estado del lote</p>
-              <p className="mt-0.5 truncate text-[11px] font-bold text-slate-400">
-                {summary.total === 0
-                  ? 'Esperando archivo'
-                  : summary.productConflicts > 0
-                    ? 'Resolver productos repetidos'
+        {summary.total > 0 && (
+          <div className="shrink-0 border-b border-slate-200 bg-white px-3 py-2">
+            <div className="flex items-center justify-between gap-2 text-[11px] leading-snug font-bold text-slate-600">
+              <p>
+                {summary.productConflicts > 0
+                  ? 'Resolver productos repetidos'
                   : summary.unassigned > 0
                     ? 'Asignar productos pendientes'
-                    : summary.approved > 0
-                      ? 'Listo para aplicar seleccion'
+                    : currentStep === 4
+                      ? 'Listo para aplicar selección'
                       : 'Revisar y marcar campos'}
               </p>
+              <span className="shrink-0 tabular-nums">Paso {currentStep}/4</span>
             </div>
-            <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-black text-slate-600">
-              Paso {currentStep}/4
-            </span>
+            <div className="mt-1.5 grid grid-cols-4 gap-1">
+              {[1, 2, 3, 4].map((step) => (
+                <span
+                  key={step}
+                  className={`h-1.5 rounded-full ${
+                    step < currentStep
+                      ? 'bg-emerald-500'
+                      : step === currentStep
+                        ? 'bg-sky-500'
+                        : 'bg-slate-200'
+                  }`}
+                />
+              ))}
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] leading-snug font-bold tabular-nums">
+              <span className="text-slate-600">{summary.total} {summary.total === 1 ? 'fila' : 'filas'}</span>
+              {summary.unassigned > 0 && <span className="text-sky-600">{summary.unassigned} sin asignar</span>}
+              {summary.blocked > 0 && <span className="text-red-600">{summary.blocked} {summary.blocked === 1 ? 'bloqueada' : 'bloqueadas'}</span>}
+              {productConflicts.length > 0 && <span className="text-amber-700">{productConflicts.length} {productConflicts.length === 1 ? 'conflicto' : 'conflictos'}</span>}
+              {applicableRows.length > 0 && <span className="text-emerald-600">{applicableRows.length} para aplicar</span>}
+            </div>
           </div>
-          <div className="mt-2 grid grid-cols-4 gap-1">
-            {[1, 2, 3, 4].map((step) => (
-              <span
-                key={step}
-                className={`h-1.5 rounded-full ${
-                  step < currentStep
-                    ? 'bg-emerald-500'
-                    : step === currentStep
-                      ? 'bg-sky-500'
-                      : 'bg-slate-200'
-                }`}
-              />
-            ))}
-          </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[9px] font-black">
-            <span className="text-slate-500"><strong className="text-slate-800">{summary.total}</strong> filas</span>
-            <span className="text-sky-600"><strong>{summary.unassigned}</strong> sin asignar</span>
-            <span className={summary.blocked > 0 ? 'text-red-600' : 'text-slate-400'}><strong>{summary.blocked}</strong> bloqueadas</span>
-            <span className={productConflicts.length > 0 ? 'text-amber-700' : 'text-slate-400'}><strong>{productConflicts.length}</strong> conflictos</span>
-            <span className={applicableRows.length > 0 ? 'text-emerald-600' : 'text-slate-400'}><strong>{applicableRows.length}</strong> para aplicar</span>
-          </div>
-        </div>
+        )}
 
         {creatableRows.length > 0 && (
           <details
-            className="excel-create-batch border-b border-slate-200 bg-white"
+            className="excel-create-batch shrink-0 border-b border-slate-200 bg-white"
             open={isCreateSectionOpen}
             onToggle={(event) => setIsCreateSectionOpen(event.currentTarget.open)}
           >
@@ -2281,15 +2279,12 @@ export default function BulkExcelImportView({
                 <PackagePlus size={13} className="text-amber-600" />
                 Crear productos nuevos
               </span>
-              <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[9px] font-black text-amber-700">
+              <span className="text-[10px] font-black tabular-nums text-amber-700">
                 {selectedCreateRowIds.length}/{creatableRows.length}
               </span>
             </summary>
-            <div className="border-t border-slate-100 px-3 pb-3 pt-2">
-              <p className="text-[9px] font-bold text-slate-500">
-                Selecciona pendientes para crearlos juntos. También puedes crearlos desde cada búsqueda.
-              </p>
-              <div className="mt-2 grid grid-cols-[1fr_auto] gap-2">
+            <div className="px-3 pb-2">
+              <div className="grid grid-cols-[1fr_auto] gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -2316,17 +2311,19 @@ export default function BulkExcelImportView({
           </details>
         )}
 
-        <div className="p-3 space-y-2 border-b border-slate-200">
-          <p className="text-[10px] uppercase tracking-wider font-black text-slate-500">Seleccion rapida</p>
-          <div className="grid grid-cols-4 gap-1.5">
-            <button type="button" onClick={() => setFieldForEligibleRows('stock', true)} className="excel-quick-action rounded-md border border-slate-200 bg-white px-2 py-2 text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-sky-500">●</span>Stock</button>
-            <button type="button" onClick={() => setFieldForEligibleRows('cost', true)} className="excel-quick-action rounded-md border border-slate-200 bg-white px-2 py-2 text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-violet-500">●</span>Costo</button>
-            <button type="button" onClick={() => setFieldForEligibleRows('price', true)} className="excel-quick-action rounded-md border border-slate-200 bg-white px-2 py-2 text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-emerald-500">●</span>Venta</button>
-            <button type="button" onClick={clearApprovals} className="excel-quick-action rounded-md border border-slate-200 bg-white px-2 py-2 text-[10px] font-black text-slate-500 hover:bg-slate-50 flex items-center justify-center gap-1">
-              <Eraser size={11} /> Limpiar
-            </button>
+        {rows.length > 0 && (
+          <div className="sticky bottom-0 z-10 mt-auto shrink-0 px-3 py-2 space-y-1 border-t border-slate-200 bg-white">
+            <p className="text-[10px] leading-snug uppercase tracking-wider font-black text-slate-500">Selección rápida</p>
+            <div className="grid grid-cols-4 gap-1">
+              <button type="button" onClick={() => setFieldForEligibleRows('stock', true)} className="excel-quick-action h-[34px] rounded-md border border-slate-200 bg-white text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-sky-500">●</span>Stock</button>
+              <button type="button" onClick={() => setFieldForEligibleRows('cost', true)} className="excel-quick-action h-[34px] rounded-md border border-slate-200 bg-white text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-violet-500">●</span>Costo</button>
+              <button type="button" onClick={() => setFieldForEligibleRows('price', true)} className="excel-quick-action h-[34px] rounded-md border border-slate-200 bg-white text-[10px] font-black text-slate-700 hover:bg-slate-50"><span className="mr-1 text-emerald-500">●</span>Venta</button>
+              <button type="button" onClick={clearApprovals} className="excel-quick-action h-[34px] rounded-md border border-slate-200 bg-white text-[10px] font-black text-slate-500 hover:bg-slate-50 flex items-center justify-center gap-1">
+                <Eraser size={11} /> Limpiar
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
       <section
@@ -2336,10 +2333,10 @@ export default function BulkExcelImportView({
       >
         <div className="excel-review-header px-4 py-3 border-b border-slate-200 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="text-sm font-black">Revision del lote</h3>
-            <p className="text-[10px] text-slate-300 font-bold">Asigna el producto y confirma solo los valores que cambian.</p>
+            <h3 className="text-sm font-black">Revisión del lote</h3>
+            {rows.length > 0 && <p className="text-[10px] text-slate-300 font-bold">Asigná el producto y confirmá solo los cambios.</p>}
           </div>
-          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+          <div className={rows.length || lastApplyBatch?.items?.length ? 'flex flex-1 flex-wrap items-center justify-end gap-2' : 'hidden'}>
             <label className="excel-result-search relative flex h-8 min-w-[190px] max-w-[260px] flex-1 items-center rounded-md border border-white/10 bg-black/10">
               <Search size={13} className="pointer-events-none absolute left-2.5 text-slate-400" />
               <input
@@ -2348,7 +2345,7 @@ export default function BulkExcelImportView({
                 onChange={(event) => setSearchTerm(event.target.value)}
                 name="excel-import-search"
                 autoComplete="off"
-                placeholder="Buscar codigo o producto…"
+                placeholder="Buscar código o producto…"
                 aria-label="Buscar en el lote importado"
                 className="h-full w-full bg-transparent pl-8 pr-8 text-[10px] font-bold text-white outline-none placeholder:text-slate-400 focus:ring-1 focus:ring-inset focus:ring-sky-400/70"
               />
@@ -2423,8 +2420,8 @@ export default function BulkExcelImportView({
           {rows.length === 0 ? (
             <div className="h-full min-h-[360px] flex flex-col items-center justify-center text-center p-8 text-slate-400">
               <FileSpreadsheet size={42} className="mb-3 text-slate-300" />
-              <p className="font-black text-slate-600">Carga un Excel para revisar productos.</p>
-              <p className="text-xs font-bold mt-1 max-w-md">El cruce se hace solo por codigo de barras. Si no existe, vas a elegir el producto manualmente.</p>
+              <p className="font-black text-slate-600">Cargá un Excel para revisar los productos.</p>
+              <p className="text-xs font-bold mt-1 max-w-md">Si el código de barras no coincide, podés elegir el producto manualmente.</p>
             </div>
           ) : visibleRowGroups.length === 0 ? (
             <div className="h-full min-h-[300px] flex flex-col items-center justify-center text-center p-8 text-slate-400">
@@ -2514,7 +2511,7 @@ export default function BulkExcelImportView({
                             </span>
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 min-w-0">
-                                <p className="font-black text-slate-900 text-[13px] truncate" title={row.entry.description || row.entry.code || row.product?.title}>
+                                <p className="font-black text-slate-900 text-[13px] leading-snug line-clamp-2 break-words" title={row.entry.description || row.entry.code || row.product?.title}>
                                   {row.entry.description || row.entry.code || 'Fila del Excel'}
                                 </p>
                                 {row.isAssociated && (
@@ -2523,8 +2520,8 @@ export default function BulkExcelImportView({
                                   </span>
                                 )}
                               </div>
-                              <p className="text-[10px] font-bold text-slate-400 font-mono">
-                                {row.isAssociated ? 'Vinculado al codigo Excel' : 'Codigo Excel'}: {row.entry.code || '--'} / Fila {row.entry.rowNumber}
+                              <p className="text-[10px] font-bold text-slate-500 font-mono break-words">
+                                {row.isAssociated ? 'Vinculado al código Excel' : 'Código Excel'}: {row.entry.code || '--'} / Fila {row.entry.rowNumber}
                               </p>
                             </div>
                           </div>
@@ -2661,7 +2658,6 @@ export default function BulkExcelImportView({
                           sourceRow={row}
                           costIncludesVat={costIncludesVat}
                           productRows={productRows}
-                          status={status}
                           marginPercent={marginPercent}
                         />
                       ) : activeTargetId === 'article' ? (
@@ -2669,7 +2665,6 @@ export default function BulkExcelImportView({
                           sourceRow={row}
                           costIncludesVat={costIncludesVat}
                           productRows={productRows}
-                          status={status}
                           mode="article"
                           marginPercent={marginPercent}
                         />
@@ -2742,7 +2737,6 @@ export default function BulkExcelImportView({
                           sourceRow={row}
                           costIncludesVat={costIncludesVat}
                           productRows={productRows}
-                          status={status}
                           activeRow={activeReviewRow}
                           marginPercent={marginPercent}
                           onToggleApproval={toggleApproval}
@@ -3513,8 +3507,8 @@ function ReviewTargetButton({ active, label, title, subtitle, tone = 'slate', on
           {label}
         </span>
         <span className="min-w-0">
-          <span className="block truncate text-[12px] font-black">{title}</span>
-          <span className="block truncate text-[10px] font-bold text-slate-400">{subtitle}</span>
+          <span className="line-clamp-2 break-words text-[12px] leading-snug font-black" title={title}>{title}</span>
+          <span className="block truncate text-[10px] font-bold text-slate-500" title={subtitle}>{subtitle}</span>
         </span>
       </button>
       {quantitySlot && <span className="excel-target-quantity-cell">{quantitySlot}</span>}
@@ -3607,7 +3601,6 @@ function ArticleBreakdownPanel({ sourceRow, productRows, onQuantityChange, onSel
 function CompactReviewSummary({
   sourceRow,
   productRows,
-  status,
   mode = 'product',
   activeRow = null,
   marginPercent = DEFAULT_GROSS_MARGIN_PERCENT,
@@ -3623,31 +3616,23 @@ function CompactReviewSummary({
   const approvedCount = summaries.filter((item) => item.checked).length;
   const { originalQuantity, assignedQuantity, remainingQuantity } = getQuantityBalance(sourceRow, productRows);
   const balanceMeta = getQuantityBalanceMeta(remainingQuantity);
+  const showBalance = remainingQuantity !== 0 || productRows.length > 1;
   const productTitle = activeRow?.product?.title || rowsWithProduct[0]?.product?.title || 'Producto Rebu';
   const extraProducts = activeRow?.product ? 0 : Math.max(rowsWithProduct.length - 1, 0);
 
   if (mode === 'article') {
+    const lotSalePrice = sourceRow.entry.lotSalePrice || sourceRow.entry.excelSalePrice;
     return (
       <div className="excel-compact-panel excel-article-quick-panel border-l border-slate-200 pl-4">
         <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[9px] font-black uppercase tracking-wider text-slate-400">Articulo del Excel</p>
-            <p className="truncate text-[12px] font-black text-slate-900" title={sourceRow.entry.description || sourceRow.entry.code}>
-              {sourceRow.entry.description || 'Fila del Excel'}
-            </p>
-            <p className="truncate text-[10px] font-bold text-slate-500">
-              Codigo {sourceRow.entry.code || 'sin codigo'} / Fila {sourceRow.entry.rowNumber}
-            </p>
-          </div>
-          <span className={`excel-balance-pill excel-balance-${balanceMeta.tone}`}>
-            {balanceMeta.label}
-          </span>
+          <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">Artículo del Excel</p>
+          {showBalance && <span className={`excel-balance-pill excel-balance-${balanceMeta.tone}`}>{balanceMeta.label}</span>}
         </div>
         <div className="excel-article-quick-grid mt-2 grid grid-cols-2 gap-1.5 lg:grid-cols-4">
           <InlineMetric label="Cantidad" value={originalQuantity.toLocaleString('es-AR')} />
           <InlineMetric label="Asignado" value={assignedQuantity.toLocaleString('es-AR')} tone="blue" />
           <InlineMetric label="Costo base Excel" value={<FancyPrice amount={sourceRow.entry.lotCost || sourceRow.entry.baseCost} />} tone="violet" />
-          <InlineMetric label="Venta Excel" value={<FancyPrice amount={sourceRow.entry.lotSalePrice || sourceRow.entry.excelSalePrice} />} tone="green" />
+          <InlineMetric label="Venta Excel" value={<FancyPrice amount={lotSalePrice} />} tone="green" />
         </div>
         <div className="mt-2">
           <PricingFormulaTrace
@@ -3656,7 +3641,8 @@ function CompactReviewSummary({
             realCost={sourceRow.entry.cost}
             salePrice={sourceRow.entry.salePrice}
             marginPercent={marginPercent}
-            excelSalePrice={sourceRow.entry.excelSalePrice}
+            excelSalePrice={lotSalePrice !== sourceRow.entry.excelSalePrice ? sourceRow.entry.excelSalePrice : null}
+            flat
           />
         </div>
       </div>
@@ -3666,16 +3652,7 @@ function CompactReviewSummary({
   if (rowsWithProduct.length === 0) {
     return (
       <div className="excel-compact-panel excel-compact-panel-empty border-l border-slate-200 pl-4">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[9px] font-black uppercase tracking-wider text-slate-400">Producto Rebu</p>
-            <p className="truncate text-[12px] font-black text-slate-900">Falta elegir producto</p>
-            <p className="truncate text-[10px] font-bold text-slate-500">Toca la fila para buscar o crear el articulo.</p>
-          </div>
-          <span className={`shrink-0 rounded-md border px-2 py-1 text-[9px] font-black uppercase ${statusClass[status.tone]}`}>
-            {status.label}
-          </span>
-        </div>
+        <p className="text-[11px] font-bold text-slate-600">Tocá «Buscar producto Rebu» para asignar o crear el artículo.</p>
         <div className="mt-2">
           <PricingFormulaTrace
             costIncludesVat={costIncludesVat}
@@ -3694,18 +3671,20 @@ function CompactReviewSummary({
     <div className="excel-compact-panel border-l border-slate-200 pl-4">
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[9px] font-black uppercase tracking-wider text-slate-400">Cambios del producto Rebu</p>
-          <p className="truncate text-[12px] font-black text-slate-900" title={productTitle}>
-            {productTitle}{extraProducts > 0 ? ` + ${extraProducts} mas` : ''}
-          </p>
+          <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">Cambios del producto Rebu</p>
+          {productRows.length > 1 && (
+            <p className="truncate text-[12px] font-black text-slate-900" title={productTitle}>
+              {productTitle}{extraProducts > 0 ? ` + ${extraProducts} más` : ''}
+            </p>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="rounded-md border border-slate-200 bg-white/70 px-2 py-0.5 text-[9px] font-black uppercase text-slate-500">
-            {approvedCount}/{summaries.length || 3} marcados
-          </span>
-          <span className={`excel-balance-pill excel-balance-${balanceMeta.tone}`}>
-            {balanceMeta.label}
-          </span>
+          {approvedCount > 0 && (
+            <span className="text-[10px] font-bold tabular-nums text-slate-600">
+              {approvedCount}/{summaries.length} marcados
+            </span>
+          )}
+          {showBalance && <span className={`excel-balance-pill excel-balance-${balanceMeta.tone}`}>{balanceMeta.label}</span>}
         </div>
       </div>
 

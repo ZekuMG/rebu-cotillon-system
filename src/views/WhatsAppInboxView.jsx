@@ -2,6 +2,7 @@ import React, {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -96,6 +97,7 @@ import {
 } from '../utils/inboxLoadProgress';
 import WhatsAppBotSettingsPanel from '../components/WhatsAppBotSettingsPanel';
 import InboxLoadingBar from '../components/InboxLoadingBar';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import { whatsappDeviceAccess } from '../utils/whatsappDeviceAccess';
 import { qrFreshness, shouldDropStaleQr } from '../utils/qrFreshness';
 import { describeAccountChange, readStoredAccount, writeStoredAccount } from '../utils/whatsappAccountChange';
@@ -118,6 +120,8 @@ import {
   loadContactAliases,
   setContactAlias,
   resolveContactName,
+  buildWhatsAppPhoneIndex,
+  linkedMembersForPhone,
   calculateMemberSalesStats,
 } from '../utils/whatsappTags';
 import './WhatsAppInboxView.css';
@@ -307,37 +311,6 @@ const contactName = (row, options = {}) => resolveContactName(row, options);
 
 const normalizePhone = (value) => String(value || '').replace(/\D/g, '');
 
-const phoneMatchParts = (value) => {
-  const digits = normalizePhone(value);
-  if (!digits) return { full: '', national: '', subscriber: '' };
-  let national = digits;
-  if (national.startsWith('549') && national.length >= 13) national = national.slice(3);
-  else if (national.startsWith('54') && national.length >= 12) national = national.slice(2);
-  else if (national.startsWith('0') && national.length >= 11) national = national.slice(1);
-  if (national.length > 10) national = national.slice(-10);
-  return {
-    full: digits,
-    national,
-    subscriber: national.length >= 8 ? national.slice(-8) : '',
-  };
-};
-
-const linkedMembersForPhone = (members, phone) => {
-  const target = phoneMatchParts(phone);
-  if (!target.full) return [];
-  const scored = (members || []).map((member) => {
-    const candidate = phoneMatchParts(
-      member.phone || member.phoneNumber || member.telephone || member.customer_phone,
-    );
-    const score = candidate.full && candidate.full === target.full ? 3
-      : candidate.national.length >= 10 && candidate.national === target.national ? 2
-        : candidate.subscriber && candidate.subscriber === target.subscriber ? 1 : 0;
-    return { member, score };
-  }).filter(({ score }) => score > 0);
-  const bestScore = Math.max(0, ...scored.map(({ score }) => score));
-  return scored.filter(({ score }) => score === bestScore).map(({ member }) => member);
-};
-
 const rowIndicatorClass = (row) => {
   if (row?.failed_message) return 'failed';
   if (row?.handoff) return 'handoff';
@@ -380,25 +353,23 @@ const formatPhone = (value) => {
     : phone ? `+${phone}` : 'Sin teléfono';
 };
 
+const clockFormat = new Intl.DateTimeFormat('es-AR', {
+  timeZone: WHATSAPP_TIME_ZONE, hour: '2-digit', minute: '2-digit',
+});
+const dateTimeFormat = new Intl.DateTimeFormat('es-AR', {
+  timeZone: WHATSAPP_TIME_ZONE, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+});
+const moneyFormat = new Intl.NumberFormat('es-AR', {
+  style: 'currency', currency: 'ARS', maximumFractionDigits: 2,
+});
+
 const formatAt = (value, timeOnly = false) => {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '—';
-  return new Intl.DateTimeFormat('es-AR', timeOnly
-    ? { timeZone: WHATSAPP_TIME_ZONE, hour: '2-digit', minute: '2-digit' }
-    : {
-      timeZone: WHATSAPP_TIME_ZONE,
-      day: '2-digit',
-      month: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(date);
+  return (timeOnly ? clockFormat : dateTimeFormat).format(date);
 };
 
-const formatMoney = (value) => new Intl.NumberFormat('es-AR', {
-  style: 'currency',
-  currency: 'ARS',
-  maximumFractionDigits: 2,
-}).format(Number(value || 0));
+const formatMoney = (value) => moneyFormat.format(Number(value || 0));
 
 const waiting = (value) => {
   const date = new Date(value);
@@ -430,12 +401,14 @@ const fileToBase64 = (file) => new Promise((resolve, reject) => {
   reader.readAsDataURL(file);
 });
 
+const initialSegmenter = typeof Intl?.Segmenter === 'function'
+  ? new Intl.Segmenter('es', { granularity: 'grapheme' }) : null;
+
 const contactInitial = (row) => {
   const name = contactName(row).trim();
   if (!name) return '?';
-  if (typeof Intl?.Segmenter === 'function') {
-    const iterator = new Intl.Segmenter('es', { granularity: 'grapheme' })
-      .segment(name)[Symbol.iterator]();
+  if (initialSegmenter) {
+    const iterator = initialSegmenter.segment(name)[Symbol.iterator]();
     return String(iterator.next().value?.segment || '?').toUpperCase();
   }
   return String(Array.from(name)[0] || '?').toUpperCase();
@@ -1544,6 +1517,81 @@ function QuotedMessage({ quoted, onClick }) {
   );
 }
 
+function MessageMenuPopover({ onSelect, onClose, children }) {
+  const menuRef = useRef(null);
+
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    const anchor = menu.parentElement;
+    const stream = menu.closest('.wa-stream');
+    if (!stream) return;
+
+    // El límite del menú es el historial visible, antes de las respuestas rápidas.
+    const positionMenu = () => {
+      const bounds = stream.getBoundingClientRect();
+      const trigger = anchor.getBoundingClientRect();
+      const bottom = bounds.top + stream.clientHeight;
+      if (trigger.bottom <= bounds.top || trigger.top >= bottom) {
+        onClose();
+        return;
+      }
+      const gap = 3;
+      const below = bottom - trigger.bottom - 2 * gap;
+      const above = trigger.top - bounds.top - 2 * gap;
+      const height = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+      const opensUp = below < height && above > below;
+      menu.classList.toggle('opens-up', opensUp);
+      menu.style.maxHeight = `${Math.max(0, opensUp ? above : below)}px`;
+      menu.style.maxWidth = `${Math.max(0, stream.clientWidth - 2 * gap)}px`;
+      const right = Math.min(trigger.right, bounds.left + stream.clientWidth - gap);
+      const left = Math.max(bounds.left + gap, right - menu.offsetWidth);
+      menu.style.left = `${left - trigger.left}px`;
+    };
+    positionMenu();
+    const observer = new ResizeObserver(positionMenu);
+    observer.observe(stream);
+    observer.observe(menu);
+    stream.addEventListener('scroll', positionMenu, { passive: true });
+    return () => {
+      observer.disconnect();
+      stream.removeEventListener('scroll', positionMenu);
+    };
+  }, [onClose]);
+
+  useLayoutEffect(() => {
+    menuRef.current.querySelector('button')?.focus({ preventScroll: true });
+  }, []);
+
+  const handleKeyDown = (event) => {
+    if (!['Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const menu = menuRef.current;
+    if (event.key === 'Escape') {
+      menu.previousElementSibling?.focus({ preventScroll: true });
+      onClose();
+      return;
+    }
+    const items = Array.from(menu.querySelectorAll('button'));
+    const next = items.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1);
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? -1 : next % items.length;
+    items.at(index)?.focus();
+  };
+
+  return (
+    <div
+      ref={menuRef}
+      className="wa-message-menu-popover"
+      role="menu"
+      aria-label="Opciones del mensaje"
+      onClickCapture={onSelect}
+      onKeyDown={handleKeyDown}
+    >
+      {children}
+    </div>
+  );
+}
+
 function Message({
   row,
   groupRows = [],
@@ -1608,12 +1656,14 @@ function Message({
     && inbound
     && Boolean(String(displayRow.content || '').trim());
   const quoted = extractQuotedMessage(displayRow, allMessages);
+  const closeMenu = () => onToggleMenu('');
   const handleMenuSelection = (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
     const action = target?.closest?.('[data-message-action]')?.dataset?.messageAction;
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
+    closeMenu();
     if (action === 'reply') onReply?.(displayRow);
     if (action === 'generate') onGenerateReply(displayRow);
     if (action === 'edit') onEdit(displayRow);
@@ -1664,11 +1714,17 @@ function Message({
           deleted ? 'deleted' : '',
         ].filter(Boolean).join(' ')}
       >
-        <div className="wa-message-menu">
+        <div
+          className="wa-message-menu"
+          onBlur={(event) => {
+            if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) closeMenu();
+          }}
+        >
           <button
             type="button"
             className="wa-message-menu-trigger"
             aria-label="Opciones del mensaje"
+            aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={(event) => {
               event.stopPropagation();
@@ -1678,7 +1734,7 @@ function Message({
             <ChevronDown />
           </button>
           {menuOpen && (
-            <div className="wa-message-menu-popover" role="menu" onClickCapture={handleMenuSelection}>
+            <MessageMenuPopover onSelect={handleMenuSelection} onClose={closeMenu}>
               {canReply && !deleted && (
                 <button type="button" role="menuitem" data-message-action="reply">
                   <Reply />Responder
@@ -1707,7 +1763,7 @@ function Message({
                   <Trash2 />Eliminar mensaje
                 </button>
               )}
-            </div>
+            </MessageMenuPopover>
           )}
         </div>
         {suggested && <small className="wa-message-kind"><Sparkles />Sugerencia</small>}
@@ -2154,7 +2210,7 @@ function WhatsAppTagSelectorModal({
                   checked={isChecked}
                   onChange={() => onToggleTag(tag.id)}
                 />
-                <span className="wa-tag-modal-chip" style={{ color: tag.color, backgroundColor: tag.bg, borderColor: tag.border }}>
+                <span className="wa-tag-modal-chip">
                   {tag.label}
                 </span>
               </label>
@@ -2249,7 +2305,7 @@ const budgetFormValue = (draft) => ({
 function BudgetPanel({
   draft,
   inventory,
-  members,
+  phoneIndex,
   busy,
   onApprove,
   onReject,
@@ -2294,7 +2350,7 @@ function BudgetPanel({
       .slice(0, 8)
       .map((entrada) => entrada.product);
   }, [inventory, productQuery]);
-  const linkedMemberMatches = linkedMembersForPhone(members, value.customer_phone);
+  const linkedMemberMatches = linkedMembersForPhone(phoneIndex, value.customer_phone);
   const linkedMember = linkedMemberMatches.length === 1 ? linkedMemberMatches[0] : null;
 
   const updateItem = (index, patch) => {
@@ -2312,78 +2368,88 @@ function BudgetPanel({
         <span><CircleDollarSign /><strong>Presupuesto por revisar</strong></span>
         <button type="button" onClick={onClose} aria-label="Cerrar presupuesto"><X /></button>
       </header>
-      <div className="wa-budget-customer">
-        <label>Cliente<input value={value.customer_name} onChange={(event) => setValue({ ...value, customer_name: event.target.value })} /></label>
-        <label>Teléfono<input value={value.customer_phone} onChange={(event) => setValue({ ...value, customer_phone: event.target.value })} /></label>
-        <small>{linkedMember ? `Vinculado con ${linkedMember.name || linkedMember.displayName || 'socio de Rebu'}` : 'Se guardará como cliente invitado.'}</small>
-      </div>
-      <div className="wa-budget-items">
-        {value.items.length > 0 && (
-          <div className="wa-budget-head" aria-hidden="true">
-            <span>Producto</span><span>Cant.</span><span>Precio</span><span />
-          </div>
-        )}
-        {value.items.map((item, index) => {
-          const subtotal = item.product_type === 'weight'
-            ? Number(item.unit_price || 0) * Number(item.quantity || 0) / 1000
-            : Number(item.unit_price || 0) * Number(item.quantity || 0);
-          return (
-            <div className="wa-budget-line" key={`${item.product_id || 'custom'}-${index}`}>
-              <input className="title" value={item.title || ''} onChange={(event) => updateItem(index, { title: event.target.value })} aria-label="Producto" placeholder="Nombre del producto" />
-              <input type="number" min="0.001" step="0.001" value={item.quantity} onChange={(event) => updateItem(index, { quantity: Number(event.target.value) })} aria-label="Cantidad" />
-              <input type="number" min="0" step="1" value={item.unit_price} onChange={(event) => updateItem(index, { unit_price: Number(event.target.value) })} onBlur={(event) => updateItem(index, { unit_price: normalizeFinalSalePrice(event.target.value) })} aria-label="Precio unitario" />
-              <button type="button" onClick={() => setValue((current) => ({ ...current, items: current.items.filter((_, itemIndex) => itemIndex !== index) }))} aria-label={`Quitar ${item.title || 'producto'}`} title="Quitar"><Trash2 /></button>
-              <small className="wa-budget-subtotal">
-                {item.product_type === 'weight' ? `${item.quantity} g · ` : `${item.quantity} × `}
-                {formatMoney(item.unit_price)}
-                <strong>{formatMoney(subtotal)}</strong>
-              </small>
+      <div className="wa-budget-fields">
+        <div className="wa-budget-customer">
+          <label>Cliente<input value={value.customer_name} onChange={(event) => setValue({ ...value, customer_name: event.target.value })} /></label>
+          <label>Teléfono<input value={value.customer_phone} onChange={(event) => setValue({ ...value, customer_phone: event.target.value })} /></label>
+          <small>{linkedMember ? `Vinculado con ${linkedMember.name || linkedMember.displayName || 'socio de Rebu'}` : 'Se guardará como cliente invitado.'}</small>
+        </div>
+        <div className="wa-budget-items">
+          {value.items.length > 0 && (
+            <div className="wa-budget-head" aria-hidden="true">
+              <span>Producto</span><span>Cant.</span><span>Precio</span><span />
             </div>
-          );
-        })}
-        {value.items.length === 0 && (
-          <p className="wa-budget-sin-items">Todavía no hay productos. Buscalos abajo y agregalos.</p>
-        )}
+          )}
+          {value.items.map((item, index) => {
+            const subtotal = item.product_type === 'weight'
+              ? Number(item.unit_price || 0) * Number(item.quantity || 0) / 1000
+              : Number(item.unit_price || 0) * Number(item.quantity || 0);
+            return (
+              <div className="wa-budget-line" key={`${item.product_id || 'custom'}-${index}`}>
+                <textarea
+                  className="title"
+                  rows={1}
+                  value={item.title || ''}
+                  title={item.title || ''}
+                  onChange={(event) => updateItem(index, { title: event.target.value.replace(/[\r\n]+/g, ' ') })}
+                  aria-label="Producto"
+                  placeholder="Nombre del producto"
+                />
+                <input type="number" min="0.001" step="0.001" value={item.quantity} onChange={(event) => updateItem(index, { quantity: Number(event.target.value) })} aria-label="Cantidad" />
+                <input type="number" min="0" step="1" value={item.unit_price} onChange={(event) => updateItem(index, { unit_price: Number(event.target.value) })} onBlur={(event) => updateItem(index, { unit_price: normalizeFinalSalePrice(event.target.value) })} aria-label="Precio unitario" />
+                <button type="button" onClick={() => setValue((current) => ({ ...current, items: current.items.filter((_, itemIndex) => itemIndex !== index) }))} aria-label={`Quitar ${item.title || 'producto'}`} title="Quitar"><Trash2 /></button>
+                <small className="wa-budget-subtotal">
+                  {item.product_type === 'weight' ? `${item.quantity} g · ` : `${item.quantity} × `}
+                  {formatMoney(item.unit_price)}
+                  <strong>{formatMoney(subtotal)}</strong>
+                </small>
+              </div>
+            );
+          })}
+          {value.items.length === 0 && (
+            <p className="wa-budget-sin-items">Todavía no hay productos. Buscalos abajo y agregalos.</p>
+          )}
+        </div>
+        <div className="wa-budget-add">
+          <input value={productQuery} onChange={(event) => setProductQuery(event.target.value)} placeholder="Agregar producto del catálogo" />
+          {productQuery.trim().length >= 2 && candidates.length === 0 && (
+            <div className="wa-budget-empty"><small>Ningún producto coincide con “{productQuery.trim()}”.</small></div>
+          )}
+          {candidates.length > 0 && (
+            <div>
+              {candidates.map((product) => (
+                <button
+                  type="button"
+                  key={product.id}
+                  onClick={() => {
+                    setValue((current) => ({
+                      ...current,
+                      items: [...current.items, {
+                        product_id: product.id,
+                        title: product.title,
+                        quantity: product.product_type === 'weight' ? 1000 : 1,
+                        unit_price: Number(product.product_type === 'weight' ? product.price * 1000 : product.price) || 0,
+                        product_type: product.product_type || 'quantity',
+                      }],
+                    }));
+                    setProductQuery('');
+                  }}
+                >
+                  <span>
+                    {product.title}
+                    <small>
+                      {Number.isFinite(Number(product.stock)) ? `Stock ${Number(product.stock)}` : 'Sin stock cargado'}
+                      {product.barcode ? ` · ${product.barcode}` : ''}
+                    </small>
+                  </span>
+                  <strong>{formatMoney(product.product_type === 'weight' ? product.price * 1000 : product.price)}</strong>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <label>Observaciones<textarea value={value.notes} onChange={(event) => setValue({ ...value, notes: event.target.value })} /></label>
       </div>
-      <div className="wa-budget-add">
-        <input value={productQuery} onChange={(event) => setProductQuery(event.target.value)} placeholder="Agregar producto del catálogo" />
-        {productQuery.trim().length >= 2 && candidates.length === 0 && (
-          <div className="wa-budget-empty"><small>Ningún producto coincide con “{productQuery.trim()}”.</small></div>
-        )}
-        {candidates.length > 0 && (
-          <div>
-            {candidates.map((product) => (
-              <button
-                type="button"
-                key={product.id}
-                onClick={() => {
-                  setValue((current) => ({
-                    ...current,
-                    items: [...current.items, {
-                      product_id: product.id,
-                      title: product.title,
-                      quantity: product.product_type === 'weight' ? 1000 : 1,
-                      unit_price: Number(product.product_type === 'weight' ? product.price * 1000 : product.price) || 0,
-                      product_type: product.product_type || 'quantity',
-                    }],
-                  }));
-                  setProductQuery('');
-                }}
-              >
-                <span>
-                  {product.title}
-                  <small>
-                    {Number.isFinite(Number(product.stock)) ? `Stock ${Number(product.stock)}` : 'Sin stock cargado'}
-                    {product.barcode ? ` · ${product.barcode}` : ''}
-                  </small>
-                </span>
-                <strong>{formatMoney(product.product_type === 'weight' ? product.price * 1000 : product.price)}</strong>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-      <label>Observaciones<textarea value={value.notes} onChange={(event) => setValue({ ...value, notes: event.target.value })} /></label>
       <div className="wa-budget-total"><span>Total estimado</span><strong>{formatMoney(total)}</strong></div>
       <footer>
         <button type="button" className="wa-secondary-action" disabled={busy} onClick={() => onReject(draft)}>Rechazar</button>
@@ -2594,7 +2660,6 @@ export default function WhatsAppInboxView({
   const overviewGenerationRef = useRef(0);
   const inboxLoadStartRef = useRef(0);
   const prefetchingRef = useRef(false);
-  const rowsRef = useRef(null);
   const profileRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
   const detailRevisionRef = useRef('');
@@ -2785,6 +2850,8 @@ export default function WhatsAppInboxView({
   // operador tenga que buscar el botón. El botón sigue estando para el caso en
   // que la lista entre sin scroll o la carga automática se haya cortado.
   const handleRowsScroll = (event) => {
+    conversationFeed.handleScroll(event);
+    if (conversationFeed.hasMore) return;
     const node = event.currentTarget;
     if (!node || !overview?.nextCursor || loadingMore || inboxPrefetching) return;
     const restante = node.scrollHeight - node.scrollTop - node.clientHeight;
@@ -3091,9 +3158,10 @@ export default function WhatsAppInboxView({
     }
   }, []);
 
+  const phoneIndex = useMemo(() => buildWhatsAppPhoneIndex(agendaContacts, members), [agendaContacts, members]);
   const getContactName = useCallback(
-    (row) => resolveContactName(row, { aliases: contactAliases, agendaContacts, members }),
-    [contactAliases, agendaContacts, members],
+    (row) => resolveContactName(row, { aliases: contactAliases, phoneIndex }),
+    [contactAliases, phoneIndex],
   );
 
   const handleSaveAlias = useCallback((targetPhone, alias) => {
@@ -3457,8 +3525,8 @@ export default function WhatsAppInboxView({
   const currentResponder = responderFor(current);
   const activeFilter = FILTERS.find((entry) => entry.id === filter) || FILTERS[0];
   const linkedMemberMatches = useMemo(
-    () => linkedMembersForPhone(members, current?.phone),
-    [current?.phone, members],
+    () => linkedMembersForPhone(phoneIndex, current?.phone),
+    [current?.phone, phoneIndex],
   );
 
   const refreshDeviceAccess = useCallback(async ({ quiet = false } = {}) => {
@@ -3710,12 +3778,16 @@ export default function WhatsAppInboxView({
         : compareConversationAttention,
     );
   }, [chatTags, deferredSearch, detail?.messages, filter, getContactName, markedUnreadPhones, overview?.conversations, phone, search, tagFilter]);
+  const conversationFeed = useIncrementalFeed(conversations, {
+    batchSize: 20, threshold: 320, preserveOnAppend: true,
+    resetKey: JSON.stringify([filter, tagFilter, search]),
+  });
   const memberMatchCountsByPhone = useMemo(() => new Map(
-    conversations.map((row) => [
+    conversationFeed.visibleItems.map((row) => [
       String(row.phone || ''),
-      linkedMembersForPhone(members, row.phone).length,
+      linkedMembersForPhone(phoneIndex, row.phone).length,
     ]),
-  ), [conversations, members]);
+  ), [conversationFeed.visibleItems, phoneIndex]);
 
   const action = async (key, callback, { refresh = true, onError = null } = {}) => {
     // El estado de React no cambia de forma sincrónica: esta referencia evita
@@ -4887,7 +4959,7 @@ export default function WhatsAppInboxView({
                 <AlertCircle />
                 <span>
                   <strong>Estás usando el navegador web (Google Chrome / Edge)</strong>
-                  <small>El control de WhatsApp y los dispositivos requiren la <strong>Aplicación de Escritorio de Rebu</strong>. Abrí la ventana de Rebu desde la barra de tareas de Windows para operar normalmente.</small>
+                  <small>El control de WhatsApp y los dispositivos requieren la <strong>Aplicación de Escritorio de Rebu</strong>. Abrí la ventana de Rebu desde la barra de tareas de Windows para operar normalmente.</small>
                 </span>
               </div>
             ) : centralTransportUnavailable ? (
@@ -5036,11 +5108,12 @@ export default function WhatsAppInboxView({
               </div>
             </div>
             <p className="wa-filter-help"><Info />{activeFilter.description}</p>
-            <div className="wa-tag-filter-bar">
+            <div className="wa-tag-filter-bar" role="group" aria-label="Filtrar por etiqueta">
               <div className="wa-tag-filter-chips">
                 <button
                   type="button"
                   className={`wa-tag-pill ${tagFilter === 'all' ? 'active' : ''}`}
+                  aria-pressed={tagFilter === 'all'}
                   onClick={() => setTagFilter('all')}
                 >
                   Todas
@@ -5050,6 +5123,7 @@ export default function WhatsAppInboxView({
                     key={t.id}
                     type="button"
                     className={`wa-tag-pill ${tagFilter === t.id ? 'active' : ''}`}
+                    aria-pressed={tagFilter === t.id}
                     style={{
                       '--tag-color': t.color,
                       '--tag-bg': t.bg,
@@ -5064,12 +5138,12 @@ export default function WhatsAppInboxView({
               </div>
             </div>
           </div>
-          <div className="wa-rows" ref={rowsRef} onScroll={handleRowsScroll}>
+          <div className="wa-rows" ref={conversationFeed.scrollRef} onScroll={handleRowsScroll}>
             {loading && !overview ? (
               <InboxLoadingBar progress={inboxProgress} />
             ) : conversations.length === 0 ? (
               <div className="wa-empty"><MessageCircle /><strong>Sin conversaciones en este filtro</strong><span>{activeFilter.empty}</span></div>
-            ) : conversations.map((row) => {
+            ) : conversationFeed.visibleItems.map((row) => {
               const responder = responderFor(row);
               const isMarkedUnread = markedUnreadPhones.has(String(row.phone));
               const isMuted = mutedPhones.has(String(row.phone));
@@ -5162,7 +5236,7 @@ export default function WhatsAppInboxView({
                             <span
                               key={tag.id}
                               className="wa-tag-chip"
-                              style={{ color: tag.color, backgroundColor: tag.bg, borderColor: tag.border }}
+                              style={{ '--tag-color': tag.color, '--tag-bg': tag.bg, '--tag-border': tag.border }}
                             >
                               {tag.label}
                             </span>
@@ -5181,7 +5255,7 @@ export default function WhatsAppInboxView({
               // el número): nunca queda una pantalla en blanco sin explicación.
               <InboxLoadingBar progress={inboxProgress} compact />
             )}
-            {overview?.nextCursor && !inboxPrefetching && (
+            {!conversationFeed.hasMore && overview?.nextCursor && !inboxPrefetching && (
               <button
                 type="button"
                 className="wa-load-more"
@@ -5199,7 +5273,11 @@ export default function WhatsAppInboxView({
 
         <main className="wa-chat">
           {!current ? (
-            <div className="wa-empty wa-empty-welcome"><MessageCircle /><strong>Seleccioná una conversación</strong><span>Todo está en orden. Elegí un chat de la lista de la izquierda para ver sus mensajes, presupuestos y casos pendientes.</span></div>
+            <div className="wa-empty wa-empty-welcome">
+              <MessageCircle />
+              <strong>Seleccioná una conversación</strong>
+              <span>Elegí un chat de la lista de la izquierda para ver sus mensajes, presupuestos y casos pendientes.</span>
+            </div>
           ) : (
             <>
               <header className="wa-chat-head">
@@ -5231,11 +5309,18 @@ export default function WhatsAppInboxView({
                     url={profiles[current.phone]}
                     memberMatchCount={linkedMemberMatches.length}
                   />
-                  <span><strong>{getContactName(current)}</strong><small>{formatPhone(current.phone)}</small></span>
+                  <span>
+                    <strong title={getContactName(current)}>{getContactName(current)}</strong>
+                    <small>{formatPhone(current.phone)}</small>
+                  </span>
                 </button>
                 <nav>
                   {testModeEnabled && !testModeAllowsCurrent && <em className="test-locked"><FlaskConical />Fuera de la prueba</em>}
-                  {lockedByOther && <em className="typing"><UserRound />{typingLock.actor_name || 'Otra persona'} está escribiendo</em>}
+                  {lockedByOther && <em className="typing">
+                    <UserRound />
+                    <span title={typingLock.actor_name}>{typingLock.actor_name || 'Otra persona'}</span>
+                    está escribiendo
+                  </em>}
                   {automaticContext && (
                     <button
                       type="button"
@@ -5273,7 +5358,7 @@ export default function WhatsAppInboxView({
                     <Tag />
                   </button>
                   <em className={currentResponder.tone} title={`Última respuesta: ${currentResponder.label}`}>
-                    <currentResponder.Icon />{currentResponder.label}
+                    <currentResponder.Icon /><span>{currentResponder.label}</span>
                   </em>
                   <div className="wa-chat-menu-wrap">
                     <button
@@ -5813,7 +5898,7 @@ export default function WhatsAppInboxView({
                         <span
                           key={t.id}
                           className="wa-tag-chip"
-                          style={{ color: t.color, backgroundColor: t.bg, borderColor: t.border }}
+                          style={{ '--tag-color': t.color, '--tag-bg': t.bg, '--tag-border': t.border }}
                         >
                           {t.label}
                         </span>
@@ -5965,7 +6050,7 @@ export default function WhatsAppInboxView({
                 key={budgetDraft.id}
                 draft={budgetDraft}
                 inventory={inventory}
-                members={members}
+                phoneIndex={phoneIndex}
                 busy={busy === 'approve-budget' || busy === 'reject-budget'}
                 onApprove={approveBudget}
                 onReject={rejectBudget}

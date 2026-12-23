@@ -15,6 +15,8 @@ test('Fecha de venta: ida y vuelta con el campo datetime-local', () => {
   assert.equal(parseDateTimeLocalValue('2026-10-14T18:05').getTime(), new Date(2026, 9, 14, 18, 5).getTime());
   assert.equal(parseDateTimeLocalValue('2026-02-31T10:00'), null);
   assert.equal(parseDateTimeLocalValue('ayer'), null);
+  assert.equal(parseDateTimeLocalValue('2026-11-23T10:60'), null);
+  assert.equal(parseDateTimeLocalValue('2026-11-23T24:00'), null);
   assert.equal(toDateTimeLocalValue(null), '');
 });
 

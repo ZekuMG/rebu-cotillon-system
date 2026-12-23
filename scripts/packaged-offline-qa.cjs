@@ -26,7 +26,9 @@ const pythonCase = (port, scenario) => new Promise((resolve, reject) => {
   for (const scenario of ['cold', 'live', 'in-flight', 'wan', 'sale', 'lost-response', 'pos-recovery']) {
     const profile = mkdtempSync(path.join(temporaryRoot, 'packaged-offline-'));
     const port = await freePort();
-    const app = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--disable-renderer-backgrounding', '--disable-background-timer-throttling'] });
+    const app = await electron.launch({ executablePath, args: [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`,
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
+      '--disable-renderer-backgrounding', '--disable-background-timer-throttling'] });
     try {
       await app.firstWindow();
       const actualVersion = await app.evaluate(({ app: electronApp, BrowserWindow }) => {

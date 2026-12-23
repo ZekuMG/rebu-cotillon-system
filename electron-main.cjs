@@ -11,6 +11,7 @@ const {
 } = require('./electron-whatsapp-bridge.cjs');
 const { buildSupplierPriceReportHtml } = require('./electron-supplier-price-report.cjs');
 const { buildExportPdfHtml } = require('./electron-export-pdf.cjs');
+const { buildCartDiscoveryScript, buildCartExtractionScript } = require('./electron-supplier-cart.cjs');
 
 let mainWindow;
 let supplierImageLoginWindow;
@@ -21,6 +22,8 @@ let supplierImageWorkerIdleTimer = null;
 let supplierImageSearchQueue = Promise.resolve();
 const SUPPLIER_IMAGE_WORKER_IDLE_MS = 60000;
 let supplierSessionVerified = false;
+let supplierCartWorkerWindow;
+let supplierCartReadQueue = Promise.resolve();
 
 const updateManager = createUpdateManager({
   autoUpdater,
@@ -2506,6 +2509,28 @@ const enqueueSupplierPriceSearch = (request = {}) => {
   return queuedSearch;
 };
 
+const readSupplierCart = async () => {
+  try {
+    if (!supplierCartWorkerWindow || supplierCartWorkerWindow.isDestroyed()) {
+      supplierCartWorkerWindow = createSupplierBrowserWindow({ show: false, width: 1100, height: 760 });
+    }
+    const worker = supplierCartWorkerWindow;
+    const capturedAt = new Date().toISOString();
+    await loadUrlAndWait(worker, getSupplierRestrictedUrl(), 18000);
+    const state = await inspectSupplierLoginState(worker, { allowCached: false });
+    if (!state.isLikelyLoggedIn) return { status: 'login_required', message: 'Conectá tu sesión de Casa Alberto desde Rebu.' };
+    const target = await worker.webContents.executeJavaScript(buildCartDiscoveryScript(), true);
+    if (!target) return { status: 'unrecognized', message: 'No se encontró el enlace al carrito. La lista anterior se conserva.' };
+    await loadUrlAndWait(worker, target, 18000);
+    const result = await worker.webContents.executeJavaScript(buildCartExtractionScript(), true);
+    return { ...result, captured_at: capturedAt };
+  } catch {
+    if (supplierCartWorkerWindow && !supplierCartWorkerWindow.isDestroyed()) supplierCartWorkerWindow.destroy();
+    supplierCartWorkerWindow = null;
+    return { status: 'error', message: 'No se pudo leer el carrito. La lista anterior se conserva.' };
+  }
+};
+
 app.setName(APP_NAME);
 
 if (isDev) {
@@ -2920,6 +2945,13 @@ app.on('ready', () => {
     } catch (error) {
       return { success: false, error: error?.message || 'No se pudo abrir Casa Alberto.' };
     }
+  });
+
+  ipcMain.handle('supplier-cart-read', async (event) => {
+    if (!isTrustedIpcSender(event)) return { status: 'error', message: 'Origen IPC no autorizado.' };
+    const task = supplierCartReadQueue.then(readSupplierCart, readSupplierCart);
+    supplierCartReadQueue = task.catch(() => undefined);
+    return task;
   });
 
   ipcMain.handle('supplier-image-search', async (event, request) => {

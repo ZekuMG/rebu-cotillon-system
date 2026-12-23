@@ -39,14 +39,6 @@ const parseTransactionDate = (tx = {}) => {
   return Number.isNaN(fallback.getTime()) ? null : fallback;
 };
 
-const parseMemberDate = (member = {}) => {
-  const rawDate = member.createdAt || member.created_at || member.created || null;
-  if (!rawDate) return null;
-
-  const parsed = new Date(rawDate);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-};
-
 const addMonths = (date, months) => {
   const next = new Date(date);
   next.setMonth(next.getMonth() + months);
@@ -124,7 +116,6 @@ export const buildPointExpirationReport = (members = [], transactions = [], opti
     memberNumber: member.memberNumber ?? member.member_number ?? null,
     name: member.name || 'Socio sin nombre',
     currentPoints: Number(member.points || 0),
-    createdAt: parseMemberDate(member),
   }));
   const reportsById = new Map();
   const reportsByNumber = new Map();

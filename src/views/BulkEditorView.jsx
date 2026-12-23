@@ -5,9 +5,10 @@ import {
   FileText, X, User, Edit3, ChevronDown, Plus, Minus, Trash2, PackageX,
   Camera, Image as ImageIcon, LogIn, LogOut, CheckCircle, AlertTriangle, ExternalLink,
   Pause, Play, StopCircle, Crosshair, RefreshCw, Link2,
-  Eye, Undo2, Bell, Check, Wand2, Tags, ArrowUp, ArrowDown
+  Eye, Undo2, Bell, Check, Wand2, Tags
 } from 'lucide-react';
 import AsyncActionButton from '../components/AsyncActionButton';
+import SupplierCartSyncPanel from '../components/SupplierCartSyncPanel.jsx';
 import { FancyPrice } from '../components/FancyPrice';
 import BulkExcelImportView from '../components/BulkExcelImportView';
 import {
@@ -17,8 +18,11 @@ import {
 import { ImageModal } from '../components/modals/SaleModals';
 import { createPortal } from 'react-dom';
 import Swal from 'sweetalert2';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import usePendingAction from '../hooks/usePendingAction';
+import useProductSearch from '../hooks/useProductSearch';
 import { getProductImageUrl, hasProductImage } from '../utils/productImages';
+import { matchesProductCategory } from '../utils/productSearch';
 import {
   buildCasaAlbertoGroupKey,
   buildCasaAlbertoEstimatedCost,
@@ -97,6 +101,15 @@ import {
 } from '../utils/supplierLinkSuggestions';
 
 const BULK_EDITOR_TOOL_MODE_STORAGE_KEY = 'rebu_bulk_editor_tool_mode_v1';
+const hasSearchableProductTitle = (product) => Boolean(String(product?.title || '').trim());
+const cloneInventory = inventory => Array.isArray(inventory) ? inventory.slice() : [];
+const getOriginalVal = (p, field) => {
+  if (field === 'stock') return Number(p[field]) || 0;
+  if (field === 'purchasePrice') {
+    return getVisibleProductPurchaseCost(p[field], p.product_type);
+  }
+  return getVisibleProductSalePrice(p[field], p.product_type);
+};
 const SUPPLIER_GROUPS_VISIBLE_CHUNK = 50;
 const SUPPLIER_LINK_SUGGESTIONS_VISIBLE_CHUNK = 20;
 const SUPPLIER_SAVE_BATCH_SIZE = 10;
@@ -218,7 +231,7 @@ export default function BulkEditorView({
   };
 
   // --- SANDBOX (Inventario Clonado) ---
-  const [sandboxInventory, setSandboxInventory] = useState([]);
+  const [sandboxInventory, setSandboxInventory] = useState(() => cloneInventory(realInventory));
   const [activeToolMode, setActiveToolMode] = useState(getInitialToolMode);
 
   // --- Filtros ---
@@ -227,7 +240,7 @@ export default function BulkEditorView({
   const [showOnlyOutOfStock, setShowOnlyOutOfStock] = useState(false);
   
   // --- Estado de Edición Local ---
-  const [edits, setEdits] = useState({});
+  const [edits, setEdits] = useState(() => buildEditStateFromInventory(sandboxInventory));
   const [selectedIds, setSelectedIds] = useState([]);
   
   // --- Herramienta de Ajuste Masivo ---
@@ -338,26 +351,26 @@ export default function BulkEditorView({
 
   // --- LÍMITES DE CARGA DIFERIDA ---
   const ITEMS_PER_CHUNK = 30;
-  const [mainLimit, setMainLimit] = useState(ITEMS_PER_CHUNK);
   const [previewLimit, setPreviewLimit] = useState(ITEMS_PER_CHUNK);
 
   // Lo que el inventario traia en la ultima bajada. Sirve para distinguir una
   // fila que la persona edito de una que sigue como vino.
-  const inventoryBaselineRef = useRef({});
+  const inventoryBaselineRef = useRef({ source: realInventory, edits });
 
   useEffect(() => {
+    if (inventoryBaselineRef.current.source === realInventory) return;
     // Los productos se reemplazan de forma inmutable en esta vista. Copiar solo
     // el array evita serializar todo el inventario y duplicar sus datos anidados.
-    const clonedData = Array.isArray(realInventory) ? realInventory.slice() : [];
+    const clonedData = cloneInventory(realInventory);
     const fresh = buildEditStateFromInventory(clonedData);
-    const baseline = inventoryBaselineRef.current;
+    const baseline = inventoryBaselineRef.current.edits;
     setSandboxInventory(clonedData);
     setEdits((previous) => mergePendingEdits({
       previous,
       fresh,
       baseline,
     }));
-    inventoryBaselineRef.current = fresh;
+    inventoryBaselineRef.current = { source: realInventory, edits: fresh };
   }, [realInventory]);
 
   useEffect(() => {
@@ -379,59 +392,49 @@ export default function BulkEditorView({
     setIsImageImportModalOpen(true);
   }, [imageImportOpenRequest, imageImportRows.length]);
 
-  useEffect(() => {
-    setMainLimit(ITEMS_PER_CHUNK);
-  }, [searchTerm, selectedCategory, showOnlyOutOfStock]);
+  // La consulta exacta "test" incluye también productos de prueba por categoría.
+  const isSearchingTest = searchTerm.trim().toLowerCase() === 'test';
+  const catalog = useMemo(() => sandboxInventory.filter((product) => {
+    const isTestProduct = (product.title || '').toLowerCase().includes('test') ||
+      (product.category || '').toLowerCase().includes('test');
+    return isTestProduct === isSearchingTest &&
+      matchesProductCategory(product, selectedCategory) &&
+      (!showOnlyOutOfStock || Number(product.stock) <= 0);
+  }), [sandboxInventory, isSearchingTest, selectedCategory, showOnlyOutOfStock]);
+  const filteredProducts = useProductSearch(catalog, isSearchingTest ? '' : searchTerm);
+  const { scrollRef, visibleItems: visibleProducts, hasMore, handleScroll: handleMainScroll } =
+    useIncrementalFeed(filteredProducts, {
+      batchSize: 15,
+      compactBatchSize: 10,
+      threshold: 100,
+      resetKey: JSON.stringify([searchTerm, selectedCategory, showOnlyOutOfStock]),
+    });
 
-  const filteredProducts = sandboxInventory.filter((product) => {
-    const searchString = searchTerm.toLowerCase().trim();
-    const isSearchingTest = searchString === 'test';
-    
-    const titleLower = (product.title || '').toLowerCase();
-    const catLower = (product.category || '').toLowerCase();
-    const isTestProduct = titleLower.includes('test') || catLower.includes('test');
-
-    if (isTestProduct && !isSearchingTest) return false;
-    if (!isTestProduct && isSearchingTest) return false;
-
-    const searchWords = searchString && !isSearchingTest ? searchString.split(/\s+/) : [];
-    const matchesSearch = searchWords.length === 0 || searchWords.every(word =>
-      titleLower.includes(word) ||
-      String(product.id).toLowerCase().includes(word) ||
-      (product.barcode && String(product.barcode).toLowerCase().includes(word))
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const imageImportCandidates = useMemo(() => sandboxInventory.filter((product) =>
+    hasSearchableProductTitle(product) && !hasProductImage(product)
+  ), [sandboxInventory]);
+  const selectedImageCorrectionCandidates = useMemo(() => {
+    if (!selectedIdSet.size) return [];
+    return sandboxInventory.filter((product) =>
+      selectedIdSet.has(product.id) && hasSearchableProductTitle(product) && hasProductImage(product)
     );
-    
-    const matchesCategory = selectedCategory === 'Todas' || 
-      (Array.isArray(product.categories) ? product.categories.includes(selectedCategory) : product.category === selectedCategory);
-    const matchesOutOfStock = showOnlyOutOfStock ? Number(product.stock) <= 0 : true;
-      
-    return matchesSearch && matchesCategory && matchesOutOfStock;
-  });
+  }, [sandboxInventory, selectedIdSet]);
 
-  const hasSearchableProductTitle = (product) => Boolean(String(product?.title || '').trim());
-  const canImportImageForProduct = (product) => hasSearchableProductTitle(product) && !hasProductImage(product);
-  const imageImportCandidates = sandboxInventory.filter(canImportImageForProduct);
-  const selectedImageCorrectionCandidates = sandboxInventory.filter((product) =>
-    selectedIds.includes(product.id) && hasSearchableProductTitle(product) && hasProductImage(product)
-  );
-
-  const filteredProductIds = filteredProducts.map((product) => product.id);
-  const visibleOutOfStockIds = filteredProducts
-    .filter((product) => Number(product.stock) <= 0)
-    .map((product) => product.id);
-  const areAllFilteredSelected =
-    filteredProductIds.length > 0 && filteredProductIds.every((id) => selectedIds.includes(id));
-  const areAllVisibleOutOfStockSelected =
-    visibleOutOfStockIds.length > 0 && visibleOutOfStockIds.every((id) => selectedIds.includes(id));
-
-  const handleMainScroll = (e) => {
-    const { scrollTop, clientHeight, scrollHeight } = e.target;
-    if (scrollHeight - scrollTop <= clientHeight + 100) {
-      if (mainLimit < filteredProducts.length) {
-        setMainLimit(prev => prev + ITEMS_PER_CHUNK);
-      }
+  // La selección abarca todos los resultados, incluidos los lotes aún no montados.
+  const { filteredProductIds, visibleOutOfStockIds } = useMemo(() => {
+    const all = [];
+    const outOfStock = [];
+    for (const product of filteredProducts) {
+      all.push(product.id);
+      if (Number(product.stock) <= 0) outOfStock.push(product.id);
     }
-  };
+    return { filteredProductIds: all, visibleOutOfStockIds: outOfStock };
+  }, [filteredProducts]);
+  const areAllFilteredSelected =
+    filteredProductIds.length > 0 && filteredProductIds.every((id) => selectedIdSet.has(id));
+  const areAllVisibleOutOfStockSelected =
+    visibleOutOfStockIds.length > 0 && visibleOutOfStockIds.every((id) => selectedIdSet.has(id));
 
   const handlePreviewScroll = (e) => {
     const { scrollTop, clientHeight, scrollHeight } = e.target;
@@ -451,7 +454,8 @@ export default function BulkEditorView({
 
   const toggleSelectAll = () => {
     if (areAllFilteredSelected) {
-      setSelectedIds((prev) => prev.filter((id) => !filteredProductIds.includes(id)));
+      const filteredIds = new Set(filteredProductIds);
+      setSelectedIds((prev) => prev.filter((id) => !filteredIds.has(id)));
     } else {
       setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredProductIds])));
     }
@@ -538,7 +542,7 @@ export default function BulkEditorView({
   };
 
   const handleResetAllEdits = async () => {
-    if (!sandboxInventory.some((p) => hasChanges(p)) && selectedIds.length === 0 && bulkAction.percentage === '') return;
+    if (!pendingProducts.length && selectedIds.length === 0 && bulkAction.percentage === '') return;
 
     const result = await Swal.fire({
       title: '¿Deshacer todos los cambios?',
@@ -583,13 +587,13 @@ export default function BulkEditorView({
   };
 
   const handleSaveBulk = async () => {
-    if (selectedIds.length === 0) return;
+    if (!productsToSave.length) return;
     setIsSaving(true);
     try {
       if (!onSaveBulk) return;
-      const bulkData = selectedIds.map(id => ({
-        product: sandboxInventory.find(p => p.id === id),
-        edits: edits[id]
+      const bulkData = productsToSave.map(product => ({
+        product,
+        edits: edits[product.id]
       }));
       const saved = await onSaveBulk(bulkData);
       if (!saved) return;
@@ -747,19 +751,15 @@ export default function BulkEditorView({
     }
   };
 
-  const buildImageImportRows = () => {
-    const selectedEligible = sandboxInventory.filter((product) =>
-      selectedIds.includes(product.id) &&
-      hasSearchableProductTitle(product) &&
-      (replaceExistingProductImages ? hasProductImage(product) : !hasProductImage(product))
-    );
-    const sourceProducts = replaceExistingProductImages
-      ? selectedEligible
-      : selectedEligible.length > 0
-        ? selectedEligible
-        : imageImportCandidates;
+  const photoCandidates = useMemo(() => {
+    if (replaceExistingProductImages) return selectedImageCorrectionCandidates;
+    if (!selectedIdSet.size) return imageImportCandidates;
+    const selected = imageImportCandidates.filter((product) => selectedIdSet.has(product.id));
+    return selected.length ? selected : imageImportCandidates;
+  }, [replaceExistingProductImages, selectedImageCorrectionCandidates, imageImportCandidates, selectedIdSet]);
 
-    return sourceProducts.map((product) => ({
+  const buildImageImportRows = () => {
+    return photoCandidates.map((product) => ({
       rowId: `${product.id}-${product.barcode || 'title-only'}`,
       productId: product.id,
       title: product.title || 'Producto sin nombre',
@@ -1487,39 +1487,39 @@ export default function BulkEditorView({
     }
   };
 
-  const getOriginalVal = (p, field) => {
-    const isWeight = p.product_type === 'weight';
-    if (field === 'stock') return Number(p[field]) || 0;
-    if (field === 'purchasePrice') {
-      return getVisibleProductPurchaseCost(p[field], p.product_type);
-    }
-    return isWeight ? Math.round((Number(p[field]) || 0) * 1000) : (Number(p[field]) || 0);
-  };
-
-  const hasChanges = (p) => {
+  const hasChanges = useCallback((p) => {
     if (!edits[p.id]) return false;
     return Number(edits[p.id].price) !== getOriginalVal(p, 'price') || 
            Number(edits[p.id].purchasePrice) !== getOriginalVal(p, 'purchasePrice') || 
            Number(edits[p.id].stock) !== getOriginalVal(p, 'stock');
-  };
+  }, [edits]);
 
-  const hasPendingBulkChanges = sandboxInventory.some((p) => hasChanges(p));
+  const pendingProducts = useMemo(() => sandboxInventory.filter(hasChanges), [sandboxInventory, hasChanges]);
+  // Una selección explícita puede abarcar varias búsquedas. Sin selección,
+  // guardar solo los cambios de la lista filtrada, incluidos los aún no montados.
+  const productsToSave = useMemo(() => {
+    if (!pendingProducts.length) return [];
+    const scope = selectedIdSet.size ? selectedIdSet : new Set(filteredProductIds);
+    return pendingProducts.filter(product => scope.has(product.id));
+  }, [pendingProducts, selectedIdSet, filteredProductIds]);
+  const excludedChanges = pendingProducts.length - productsToSave.length;
   const bulkPricingPreview = useMemo(() => {
     const selectedId = selectedIds.find((id) => Number(edits[id]?.purchasePrice) > 0);
-    if (!selectedId) return null;
-    return calculateGrossMarginPricing({
+    if (selectedId == null) return null;
+    const pricing = calculateGrossMarginPricing({
       cost: Number(edits[selectedId]?.purchasePrice),
       costIncludesVat: pricingPreferences.bulkCostIncludesVat,
       marginPercent: pricingPreferences.marginPercent,
     });
-  }, [edits, pricingPreferences.bulkCostIncludesVat, pricingPreferences.marginPercent, selectedIds]);
+    return { ...pricing, product: sandboxInventory.find(product => product.id === selectedId) };
+  }, [edits, pricingPreferences.bulkCostIncludesVat, pricingPreferences.marginPercent, selectedIds, sandboxInventory]);
 
   /** Variacion en %, como numero. `null` cuando no hay cambio real. */
   const calculateDiffPercent = (oldVal, newVal) => {
     const desde = Number(oldVal);
     const hasta = Number(newVal);
     if (!Number.isFinite(desde) || !Number.isFinite(hasta)) return null;
-    if (desde === 0) return hasta > 0 ? 100 : null;
+    if (desde === 0) return null;
     const diff = ((hasta - desde) / desde) * 100;
     // Menos de media centesima no es un cambio: es ruido de coma flotante.
     return Math.abs(diff) < 0.005 ? null : diff;
@@ -1533,24 +1533,19 @@ export default function BulkEditorView({
     Math.abs(diff).toLocaleString('es-AR', { minimumFractionDigits: 0, maximumFractionDigits: 2 })
   }%`;
 
-  /** Pastilla de variacion. `favorable` decide el color: subir el precio es bueno, subir el costo no. */
-  const DiffChip = ({ diff, goodWhenUp = true }) => {
-    if (diff === null || diff === undefined) return null;
-    const sube = diff > 0;
-    const favorable = goodWhenUp ? sube : !sube;
-    const Flecha = sube ? ArrowUp : ArrowDown;
+  const renderPriceChange = (previous, next, goodWhenUp = true) => {
+    if (previous === next) return null;
+    const diff = calculateDiffPercent(previous, next);
+    const favorable = goodWhenUp ? next > previous : next < previous;
     return (
-      <span
-        title={`${formatDiffPercent(diff)} respecto del valor anterior`}
-        className={`inline-flex items-center gap-[1px] rounded-full px-1.5 py-[1px] text-[10px] font-bold leading-none tabular-nums ring-1 ring-inset ${
-          favorable
-            ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
-            : 'bg-rose-50 text-rose-700 ring-rose-200'
-        }`}
-      >
-        <Flecha size={9} strokeWidth={3} />
-        {formatDiffPercent(diff)}
-      </span>
+      <div className="flex w-full flex-wrap items-baseline justify-between gap-x-1 text-[10px] font-bold leading-tight tabular-nums">
+        <span className="text-slate-500 line-through"><FancyPrice amount={previous} /></span>
+        {previous === 0 ? (
+          <span className="text-blue-700">Nuevo</span>
+        ) : diff !== null && (
+          <span className={favorable ? 'text-emerald-700' : 'text-rose-700'}>{formatDiffPercent(diff)}</span>
+        )}
+      </div>
     );
   };
 
@@ -1891,14 +1886,12 @@ export default function BulkEditorView({
     };
   };
 
-  const getSupplierGroupComputedStatus = useCallback((group) => {
+  const getSupplierGroupComputedStatus = useCallback((group, priceInfo, estimatedCost) => {
     const localStatus = supplierPriceRows[group.key]?.status;
     if (localStatus === 'error' || localStatus === 'login_required') return localStatus;
     if (localStatus === 'ignored') return 'ignored';
 
-    const priceInfo = getSupplierPriceInfo(group);
     const hasSupplierPrice = priceInfo.hasSupplierPrice;
-    const estimatedCost = getSupplierEstimatedCost(priceInfo.unitSupplierPrice);
     const reviewedStatus = localStatus || group.tracking.reviewStatus;
 
     if (reviewedStatus === 'ignored') return 'ignored';
@@ -1934,7 +1927,7 @@ export default function BulkEditorView({
     if (hasCostDecrease) return 'price_down';
     if (group.tracking.lastCheckedAt || localStatus === 'reviewed') return 'reviewed';
     return 'unchecked';
-  }, [supplierPriceRows, getSupplierEstimatedCost, getSupplierPriceInfo]);
+  }, [supplierPriceRows]);
 
   const casaAlbertoGroups = useMemo(() => {
     const groups = new Map();
@@ -1976,10 +1969,10 @@ export default function BulkEditorView({
 
     const mapped = Array.from(groups.values())
       .map((group) => {
-        const status = getSupplierGroupComputedStatus(group);
         const priceInfo = getSupplierPriceInfo(group);
         const supplierPrice = priceInfo.rawSupplierPrice;
         const estimatedCost = getSupplierEstimatedCost(priceInfo.unitSupplierPrice);
+        const status = getSupplierGroupComputedStatus(group, priceInfo, estimatedCost);
         const enrichedGroup = {
           ...group,
           status,
@@ -2140,6 +2133,7 @@ export default function BulkEditorView({
   };
 
   const casaAlbertoLinkCandidates = useMemo(() => {
+    if (activeToolMode !== 'supplier') return [];
     const candidates = [];
     for (const product of sandboxInventory) {
       if (productHasCasaAlbertoLink(product) || !String(product.title || '').trim()) continue;
@@ -2155,7 +2149,7 @@ export default function BulkEditorView({
       const bHasCode = String(b.barcode || '').trim() ? 0 : 1;
       return aHasCode - bHasCode || String(a.title || '').localeCompare(String(b.title || ''));
     });
-  }, [sandboxInventory, supplierSuggestedProductIds]);
+  }, [activeToolMode, sandboxInventory, supplierSuggestedProductIds]);
 
   const selectedSupplierGroups = useMemo(() => {
     return casaAlbertoGroups.filter((group) => selectedSupplierGroupKeySet.has(String(group.key)));
@@ -3673,12 +3667,9 @@ export default function BulkEditorView({
           : 'focus-within:border-slate-400/70';
       return (
         <div className={`min-w-0 ${className}`}>
-          <div className="mb-1 flex items-center justify-between gap-2 text-[9px] font-black uppercase tracking-[0.12em] text-slate-500">
+          <div className="mb-1 flex min-h-[32px] flex-wrap items-center justify-between gap-1 text-[9px] font-black uppercase tracking-[0.08em] text-slate-400">
             <span>{label}</span>
-            <span className="flex items-center gap-1">
-              {manual ? <span className="text-sky-200">Manual</span> : null}
-              {labelAction}
-            </span>
+            {labelAction}
           </div>
           <span className={`flex h-8 overflow-hidden rounded-md border border-slate-700 bg-[#07111f] transition-colors ${accentClass}`}>
             <button
@@ -3695,6 +3686,7 @@ export default function BulkEditorView({
             <input
               type="text"
               inputMode={inputMode}
+              aria-label={ariaLabel}
               value={value}
               onChange={(event) => onChange?.(event.target.value)}
               onClick={(event) => event.stopPropagation()}
@@ -3718,10 +3710,11 @@ export default function BulkEditorView({
               <Plus size={12} />
             </button>
           </span>
-          {helper ? (
+          {manual || helper ? (
             <span className={`mt-1 block text-[10px] font-bold leading-tight ${
-              helperTone === 'warn' ? 'text-amber-300' : 'text-slate-500'
+              helperTone === 'warn' ? 'text-amber-300' : 'text-slate-400'
             }`}>
+              {manual ? <span className="mr-1 text-sky-200">Manual</span> : null}
               {helper}
             </span>
           ) : null}
@@ -3729,7 +3722,7 @@ export default function BulkEditorView({
       );
     };
 
-    const renderSupplierActions = (group, { compact = false } = {}) => {
+    const renderSupplierActions = (group, { inList = false } = {}) => {
       const { hasSupplierPrice, hasManualOverride, hasWeightTypeMismatch } = getSupplierCardMath(group);
       const hasManualChange = hasManualOverride || hasSupplierFinalSaleOverrides(group);
       const isReviewedWithoutManualChange =
@@ -3739,11 +3732,9 @@ export default function BulkEditorView({
         const previousPurchasePrice = Number(tracking.previousPurchasePrice ?? tracking.previousSupplierPrice ?? 0);
         return previousPurchasePrice > 0 && tracking.approvedAt;
       });
-      const buttonClass = compact
-        ? 'h-8 px-2 text-[10px]'
-        : 'h-9 px-3 text-xs';
+      const buttonClass = 'h-9 px-3 text-xs';
       return (
-        <div className={`flex ${compact ? 'flex-row flex-wrap' : 'flex-col'} gap-2`}>
+        <div className={`flex gap-2 ${inList ? 'flex-wrap min-[1600px]:flex-col' : 'flex-col'}`}>
           <button
             type="button"
             onClick={(event) => {
@@ -3767,7 +3758,7 @@ export default function BulkEditorView({
             className={`flex items-center justify-center gap-2 rounded-md border border-emerald-400/35 bg-emerald-400/14 font-black text-emerald-100 transition-colors hover:bg-emerald-400/20 disabled:cursor-not-allowed disabled:opacity-45 ${buttonClass}`}
           >
             <CheckCircle size={14} />
-            {compact ? 'Aprobar' : 'Aprobar costo y venta'}
+            Aprobar costo y venta
           </button>
           <button
             type="button"
@@ -3873,7 +3864,7 @@ export default function BulkEditorView({
                 className={`grid w-full min-w-0 items-center gap-2 rounded-md border px-2 py-1.5 text-left transition-colors ${
                   compact
                     ? 'grid-cols-[20px_34px_minmax(0,1fr)_82px]'
-                    : 'grid-cols-[22px_38px_minmax(0,1fr)_76px_82px_minmax(132px,0.8fr)]'
+                    : 'grid-cols-[22px_40px_minmax(84px,1fr)_minmax(140px,1.5fr)] min-[1740px]:grid-cols-[22px_40px_minmax(0,1fr)_76px_82px_minmax(144px,0.7fr)]'
                 } ${
                   isSelected
                     ? 'border-emerald-400/45 bg-emerald-400/10'
@@ -3902,20 +3893,20 @@ export default function BulkEditorView({
                     <ImageIcon size={14} className="mx-auto mt-2.5 text-slate-500" />
                   )}
                 </span>
-                <span className="min-w-0">
-                  <span className="block truncate text-xs font-black text-white" title={product.title}>{product.title}</span>
-                  <span className="mt-0.5 block truncate text-[10px] font-bold text-slate-500">
-                    {product.barcode || 'Sin codigo'} - Venta actual {formatSupplierMoney(currentSale)}{math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT && product.product_type === 'weight' ? '/kg' : ''}
+                <span className={compact ? 'min-w-0' : 'col-span-2 min-w-0 min-[1740px]:col-auto'}>
+                  <span className="block text-xs font-black leading-snug text-white [overflow-wrap:anywhere]" title={product.title}>{product.title}</span>
+                  <span className="mt-0.5 block text-[10px] font-bold leading-snug text-slate-400 [overflow-wrap:anywhere]">
+                    {product.barcode || 'Sin código'} · Venta actual {formatSupplierMoney(currentSale)}{math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT && product.product_type === 'weight' ? '/kg' : ''}
                   </span>
                 </span>
-                <span className="text-[11px] font-black text-slate-200">
-                  <span className="block text-[8px] uppercase tracking-[0.12em] text-slate-500">Costo</span>
+                <span className={`text-[11px] font-black text-slate-200 [overflow-wrap:anywhere] ${compact ? '' : 'col-span-2 min-[1740px]:col-auto'}`}>
+                  <span className="block text-[9px] uppercase tracking-[0.08em] text-slate-400">Costo</span>
                   {formatSupplierMoney(currentCost)}{math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT && product.product_type === 'weight' ? '/kg' : ''}
                 </span>
                 {!compact ? (
                   <>
-                    <span className="text-[11px] font-black text-emerald-200">
-                      <span className="block text-[8px] uppercase tracking-[0.12em] text-slate-500">Sugerida</span>
+                    <span className="text-[11px] font-black text-emerald-200 [overflow-wrap:anywhere]">
+                      <span className="block text-[9px] uppercase tracking-[0.08em] text-slate-400">Sugerida</span>
                       {suggestedSale ? formatSupplierMoney(suggestedSale) : '-'}
                     </span>
                     <div className="min-w-0" onClick={(event) => event.stopPropagation()}>
@@ -3940,51 +3931,50 @@ export default function BulkEditorView({
     const renderSupplierPriceSummary = (group) => {
       const math = getSupplierCardMath(group);
       const formatRange = (minValue, maxValue) => {
-        if (!minValue) return '-';
         if (maxValue && Math.abs(Number(maxValue) - Number(minValue)) >= 0.01) {
           return `${formatSupplierMoney(minValue)} - ${formatSupplierMoney(maxValue)}`;
         }
-        return formatSupplierMoney(minValue);
+        return minValue ? formatSupplierMoney(minValue) : '-';
       };
-      const costDelta = math.hasSupplierPrice && math.currentCost
-        ? calculateDiffPercent(math.currentCost, math.estimatedCost)
-        : null;
+      const formatChange = (previous, current) => {
+        if (previous == null || previous === '' || !math.hasSupplierPrice) return '';
+        if (Number(previous) === 0 && current > 0) return 'Nuevo';
+        const diff = calculateDiffPercent(previous, current);
+        return diff == null ? '' : formatDiffPercent(diff);
+      };
       const summaryItems = [
         {
           label: 'Proveedor',
           value: math.hasSupplierPrice ? formatSupplierMoney(math.supplierPrice) : '-',
-          helper: math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT
-            ? `envase de ${math.supplierWeightGrams} g`
-            : math.unitDivisor > 1 ? `pack dividido en ${math.unitDivisor}` : 'precio unitario',
+          helper: formatChange(group.previousSupplierPrice, math.supplierPrice),
         },
         {
-          label: math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT ? 'Costo por kg' : 'Costo por unidad',
+          label: math.calculationMode === SUPPLIER_CALCULATION_MODE_WEIGHT ? 'Costo por kg' : 'Costo unitario',
           value: math.hasSupplierPrice ? formatSupplierMoney(math.unitSupplierPrice) : '-',
-          helper: 'base antes del recargo',
         },
         {
-          label: 'Costo Rebu calculado',
+          label: 'Costo calculado',
           value: math.hasSupplierPrice ? formatSupplierMoney(math.estimatedCost) : '-',
-          helper: costDelta ? `cambia ${costDelta}` : 'sin diferencia visible',
+          helper: !math.hasWeightTypeMismatch && math.currentCost === math.currentCostMax
+            ? formatChange(math.currentCost, math.estimatedCost)
+            : '',
         },
         {
-          label: 'Costo actual Rebu',
+          label: 'Costo actual',
           value: formatRange(math.currentCost, math.currentCostMax),
-          helper: math.hasManualOverride ? 'datos editados manualmente' : 'guardado hoy',
         },
         {
           label: 'Venta sugerida',
           value: math.hasSupplierPrice ? formatSupplierMoney(math.suggestedSale) : '-',
-          helper: 'la venta final se ajusta por producto',
         },
       ];
       return (
-        <div className="grid gap-x-3 gap-y-1.5 border-y border-slate-700/65 py-2 min-[1500px]:grid-cols-5">
+        <div className="grid grid-cols-5 gap-x-1 border-y border-slate-700/65 py-2 leading-tight [overflow-wrap:anywhere]">
           {summaryItems.map((item) => (
-            <div key={item.label} className="min-w-0 border-l border-slate-700/70 pl-2">
-              <p className="truncate text-[9px] font-black uppercase tracking-[0.12em] text-slate-500">{item.label}</p>
-              <p className="mt-0.5 truncate text-[12px] font-black text-slate-100">{item.value}</p>
-              <p className="mt-0.5 truncate text-[10px] font-bold text-slate-500">{item.helper}</p>
+            <div key={item.label} className="row-span-3 grid min-w-0 grid-rows-subgrid border-l border-slate-700/70 pl-1.5">
+              <p className="text-[9px] font-black uppercase tracking-[0.04em] text-slate-400">{item.label}</p>
+              <p className="mt-1 text-[12px] font-black tabular-nums text-slate-100">{item.value}</p>
+              {item.helper ? <p className="mt-1 text-[11px] font-bold tabular-nums text-amber-200">{item.helper}</p> : null}
             </div>
           ))}
         </div>
@@ -4020,9 +4010,7 @@ export default function BulkEditorView({
             <div>
               <p className="text-[9px] font-black uppercase tracking-[0.12em] text-slate-500">Calculo del costo</p>
               <p className="mt-0.5 text-[10px] font-bold leading-snug text-slate-400">
-                {isWeightMode
-                  ? 'Precio proveedor / peso del envase = costo por kg. Al aprobar se suma el recargo de costo.'
-                  : 'Precio proveedor / unidades = costo por unidad. Al aprobar se suma el recargo de costo.'}
+                {isWeightMode ? 'Precio por kilo' : 'Precio por unidad'} más {supplierExtraPercent.toLocaleString('es-AR')}% de IVA al aprobar.
               </p>
             </div>
             {hasManualOverride ? (
@@ -4047,7 +4035,7 @@ export default function BulkEditorView({
               value: supplierPriceOverrides[group.key]?.supplierPrice ?? (math.rawSupplierPrice || ''),
               onChange: (value) => updateSupplierPriceOverride(group.key, { supplierPrice: value }),
               onStep: (direction) => stepSupplierOverride('supplierPrice', math.rawSupplierPrice || 0, direction, 50, 0),
-              helper: isWeightMode || math.unitDivisor > 1 ? 'total del envase' : 'detectado',
+              helper: isWeightMode || math.unitDivisor > 1 ? 'total del envase' : '',
               manual: math.hasManualSupplierPrice,
               tone: 'sky',
             })}
@@ -4071,7 +4059,7 @@ export default function BulkEditorView({
                   : 'gramos totales del envase')
                 : math.divisorAmbiguo
                   ? 'revisar unidades'
-                  : math.detectedDivisor > 1 ? `sugerido ${math.detectedDivisor}` : 'por producto',
+                  : math.detectedDivisor > 1 ? `sugerido ${math.detectedDivisor}` : '',
               helperTone: (isWeightMode && Number(math.supplierWeightGrams) < 10) || math.divisorAmbiguo
                 ? 'warn'
                 : 'muted',
@@ -4114,13 +4102,12 @@ export default function BulkEditorView({
               ),
             })}
             <div className={compact ? 'col-span-2' : ''}>
-              <span className="mb-1 block text-[9px] font-black uppercase tracking-[0.12em] text-sky-200/80">
+              <span className="mb-1 flex min-h-[32px] items-center text-[9px] font-black uppercase tracking-[0.08em] text-sky-200/80">
                 {isWeightMode ? 'Costo por kg' : 'Costo por unidad'}
               </span>
-              <div className="flex h-8 items-center justify-end rounded-md border border-sky-400/25 bg-sky-400/10 px-2 text-xs font-black text-sky-100">
+              <div className="flex min-h-8 items-center justify-end rounded-md border border-sky-400/25 bg-sky-400/10 px-2 text-xs font-black text-sky-100 [overflow-wrap:anywhere]">
                 {math.hasSupplierPrice ? formatSupplierMoney(math.unitSupplierPrice) : '-'}
               </div>
-              <span className="mt-1 block text-[10px] font-bold leading-tight text-slate-500">se usa para calcular el costo Rebu</span>
             </div>
           </div>
         </div>
@@ -4143,6 +4130,7 @@ export default function BulkEditorView({
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 custom-scrollbar">
+            <SupplierCartSyncPanel offline={isOfflineReadOnly} />
             {isOfflineReadOnly ? (
               <section className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[11px] font-bold leading-relaxed text-amber-100">
                 Modo sin conexion: podes revisar datos guardados, pero no chequear ni aprobar costos.
@@ -4178,7 +4166,7 @@ export default function BulkEditorView({
                 <div>
                   <p className="text-[10px] font-black uppercase tracking-[0.12em] text-sky-100">Ajuste de precios</p>
                   <p className="mt-1 text-[10px] font-bold leading-snug text-sky-100/70">
-                    Define como se calcula el costo Rebu y la venta sugerida antes de aprobar.
+                    Podés ajustar la venta final de cada producto antes de aprobar.
                   </p>
                 </div>
                 <button
@@ -4230,8 +4218,8 @@ export default function BulkEditorView({
                   ].hint}
                 </p>
               </div>
-              <p className="mt-2 rounded-md border border-slate-700/60 bg-slate-950/20 px-2 py-1.5 text-[10px] font-bold leading-snug text-slate-400">
-                Proveedor / unidades = costo base. Se incorpora IVA {supplierExtraPercent}% y la venta se calcula dividiendo por (1 - {supplierMarkupPercent}% de margen).
+              <p className="mt-2 text-[10px] font-bold leading-snug text-slate-400">
+                El costo de Rebu incluye {supplierExtraPercent.toLocaleString('es-AR')}% de IVA. La venta sugerida usa un margen bruto del {supplierMarkupPercent.toLocaleString('es-AR')}%.
               </p>
             </section>
 
@@ -4454,28 +4442,26 @@ export default function BulkEditorView({
               </div>
             </section>
 
-            <p className="rounded-lg border border-slate-700/80 bg-[#0f1e33] p-3 text-[11px] font-bold leading-relaxed text-slate-400">
-              Proveedor / unidades = costo base unitario. Costo Rebu incorpora IVA {supplierExtraPercent}%. La venta sugerida usa {supplierMarkupPercent}% de margen bruto real y se puede ajustar por producto.
-            </p>
           </div>
         </aside>
 
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-700/70 bg-[#0f1e33] px-4 py-3">
-            <div className="min-w-[220px]">
+            <div>
               <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-400">Seguimiento de precios</p>
               <p className="mt-1 text-xs font-bold text-slate-300">
-                {visibleCasaAlbertoGroups.length} de {filteredCasaAlbertoGroups.length} grupo(s) en pantalla. Chequeo manual, sin cambios automáticos.
+                {visibleCasaAlbertoGroups.length} de {filteredCasaAlbertoGroups.length} {filteredCasaAlbertoGroups.length === 1 ? 'grupo' : 'grupos'}
               </p>
             </div>
             <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-              <div className="relative h-10 min-w-[230px] max-w-[360px] flex-1">
+              <div className="relative h-10 min-w-[200px] max-w-[360px] flex-1">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
                 <input
                   type="text"
                   value={supplierPriceSearchTerm}
                   onChange={(event) => setSupplierPriceSearchTerm(event.target.value)}
-                  placeholder="Buscar producto, codigo o ID..."
+                  aria-label="Buscar producto, código o ID"
+                  placeholder="Buscar producto"
                   className="h-10 w-full rounded-md border border-slate-700 bg-slate-950/25 py-2 pl-9 pr-9 text-xs font-bold text-slate-100 outline-none transition-colors placeholder:text-slate-500 focus:border-sky-400"
                 />
                 {supplierPriceSearchTerm ? (
@@ -4496,7 +4482,7 @@ export default function BulkEditorView({
                 className="flex h-10 items-center justify-center gap-2 rounded-md border border-slate-700 bg-slate-950/25 px-3 text-[10px] font-black uppercase tracking-[0.08em] text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
               >
                 {areAllVisibleSupplierGroupsSelected ? <CheckSquare size={14} /> : <Square size={14} />}
-                {areAllVisibleSupplierGroupsSelected ? `Quitar visibles (${selectedVisibleSupplierGroupsCount})` : `Seleccionar visibles${visibleCasaAlbertoGroups.length ? ` (${visibleCasaAlbertoGroups.length})` : ''}`}
+                {areAllVisibleSupplierGroupsSelected ? `Quitar visibles (${selectedVisibleSupplierGroupsCount})` : 'Seleccionar visibles'}
               </button>
               <div
                 className="relative"
@@ -4740,12 +4726,6 @@ export default function BulkEditorView({
                   const meta = getSupplierPriceStatusMeta(group.status);
                   const draft = supplierLinkDrafts[group.key] || {};
                   const isEditingLink = supplierLinkEditKey === group.key;
-                  const math = getSupplierCardMath(group);
-                  const supplierPrice = math.supplierPrice;
-                  const hasSupplierPrice = math.hasSupplierPrice;
-                  const priceDeltaLabel = hasSupplierPrice && group.previousSupplierPrice
-                    ? calculateDiffPercent(Number(group.previousSupplierPrice), supplierPrice)
-                    : null;
                   const isGroupSelected = selectedSupplierGroupKeySet.has(String(group.key));
 
                   return (
@@ -4754,7 +4734,7 @@ export default function BulkEditorView({
                       className="supplier-price-virtual-item overflow-hidden rounded-xl border border-slate-700/80 bg-[#0f1e33]"
                     >
                       <div className={`h-1 ${meta.railClassName}`} />
-                      <div className="grid gap-2.5 p-2.5 min-[1500px]:grid-cols-[minmax(280px,0.95fr)_minmax(460px,1.35fr)_220px]">
+                      <div className="grid gap-2.5 p-2.5 min-[1280px]:grid-cols-[minmax(462px,1fr)_minmax(0,1fr)] min-[1600px]:grid-cols-[minmax(482px,1fr)_minmax(0,1.08fr)_216px]">
                         <div className="min-w-0">
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex min-w-0 items-start gap-3">
@@ -4773,16 +4753,16 @@ export default function BulkEditorView({
                               </button>
                               {renderSupplierImage(group, 'h-12 w-12')}
                               <div className="min-w-0">
-                              <p className="truncate text-sm font-black text-white" title={group.supplierTitle}>
-                                {group.supplierTitle}
-                              </p>
-                              <div className="mt-1 flex flex-wrap gap-1.5 text-[10px] font-black uppercase tracking-[0.08em] text-slate-400">
-                                {group.casaAlbertoId && <span>ID Casa Alberto {group.casaAlbertoId}</span>}
-                                {group.supplierCode && <span>Codigo {group.supplierCode}</span>}
-                              </div>
+                                <p className="text-sm font-black leading-snug text-white [overflow-wrap:anywhere]" title={group.supplierTitle}>
+                                  {group.supplierTitle}
+                                </p>
+                                <div className="mt-1 flex flex-wrap gap-1.5 text-[10px] font-black uppercase tracking-[0.08em] text-slate-400 [overflow-wrap:anywhere]">
+                                  {group.casaAlbertoId && <span>ID Casa Alberto {group.casaAlbertoId}</span>}
+                                  {group.supplierCode && <span>Código {group.supplierCode}</span>}
+                                </div>
                               </div>
                             </div>
-                            <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1.5 pt-1 text-[10px] font-black uppercase tracking-[0.08em] text-slate-300">
+                            <span className="inline-flex max-w-[40%] shrink-0 flex-wrap items-center justify-end gap-1.5 pt-1 text-[10px] font-black uppercase tracking-[0.08em] text-slate-300">
                               {group.hasPendingEdit ? (
                                 <span
                                   className="rounded-md border border-sky-400/40 bg-sky-400/12 px-1.5 py-0.5 text-sky-200"
@@ -4796,7 +4776,7 @@ export default function BulkEditorView({
                                   className="rounded-md border border-amber-400/40 bg-amber-400/12 px-1.5 py-0.5 text-amber-200"
                                   title={`El costo cargado en Rebu (${formatSupplierMoney(group.costDrift.currentCost)}) no coincide con el que sale del proveedor (${formatSupplierMoney(group.costDrift.estimatedCost)})`}
                                 >
-                                  Costo Rebu {group.costDrift.direction === 'up' ? 'mas alto' : 'mas bajo'}
+                                  Costo Rebu {group.costDrift.direction === 'up' ? 'más alto' : 'más bajo'}
                                 </span>
                               ) : null}
                               <span className="inline-flex items-center gap-1.5">
@@ -4812,24 +4792,21 @@ export default function BulkEditorView({
                           <div className="mt-2">
                             {renderSupplierPriceControls(group)}
                           </div>
-                          <p className="mt-1.5 text-[10px] font-bold text-slate-500">
-                            Ultimo chequeo: {formatSupplierDate(group.lastCheckedAt)}
+                          <p className="mt-1.5 text-[10px] font-bold text-slate-400">
+                            {group.lastCheckedAt ? 'Último chequeo · ' : ''}{formatSupplierDate(group.lastCheckedAt)}
                           </p>
 
                           {group.message ? (
-                            <p className="mt-2 text-[11px] font-bold text-slate-400">{group.message}</p>
+                            <p className="mt-2 text-[11px] font-bold text-slate-400 [overflow-wrap:anywhere]">{group.message}</p>
                           ) : null}
                         </div>
 
                         <div className="min-w-0 rounded-lg border border-slate-700/75 bg-slate-950/20 p-2">
                           <div className="mb-2 flex items-center justify-between gap-2">
                             <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-400">
-                              Productos Rebu asociados
+                              Productos Rebu asociados ({group.products.length})
                             </p>
                             <div className="flex items-center gap-1.5">
-                              <span className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] font-black text-slate-300">
-                                {group.products.length}
-                              </span>
                               <button
                                 type="button"
                                 onClick={(event) => {
@@ -4916,13 +4893,8 @@ export default function BulkEditorView({
                           {renderSupplierProducts(group)}
                         </div>
 
-                        <div onClick={(event) => event.stopPropagation()}>
-                          {renderSupplierActions(group)}
-                          {priceDeltaLabel ? (
-                            <span className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-1.5 text-center text-[10px] font-black text-amber-100">
-                              Proveedor {formatDiffPercent(priceDeltaLabel)}
-                            </span>
-                          ) : null}
+                        <div className="col-span-full min-[1600px]:col-auto" onClick={(event) => event.stopPropagation()}>
+                          {renderSupplierActions(group, { inList: true })}
                         </div>
                       </div>
 
@@ -5021,25 +4993,25 @@ export default function BulkEditorView({
                         ) : null}
                         {group.costDrift ? (
                           <span className="rounded-md border border-amber-400/40 bg-amber-400/12 px-2 py-1 text-[10px] font-black uppercase tracking-[0.08em] text-amber-200">
-                            Costo Rebu {group.costDrift.direction === 'up' ? 'mas alto' : 'mas bajo'} ({formatSupplierMoney(group.costDrift.currentCost)} vs {formatSupplierMoney(group.costDrift.estimatedCost)})
+                            Costo Rebu {group.costDrift.direction === 'up' ? 'más alto' : 'más bajo'} ({formatSupplierMoney(group.costDrift.currentCost)} vs {formatSupplierMoney(group.costDrift.estimatedCost)})
                           </span>
                         ) : null}
                         {group.casaAlbertoId ? (
-                          <span className="rounded-md border border-slate-700 bg-slate-950/30 px-2 py-1 text-[10px] font-black text-slate-300">
+                          <span className="text-[10px] font-black text-slate-300">
                             ID Casa Alberto {group.casaAlbertoId}
                           </span>
                         ) : null}
                       </div>
-                      <h3 className="mt-2 truncate text-lg font-black text-white" title={group.supplierTitle}>{group.supplierTitle}</h3>
-                      <p className="mt-1 text-xs font-bold text-slate-400">
-                        Codigo proveedor: {group.supplierCode || 'Sin codigo'} - Ultimo chequeo: {formatSupplierDate(group.lastCheckedAt)}
+                      <h3 className="mt-2 text-lg font-black leading-snug text-white [overflow-wrap:anywhere]" title={group.supplierTitle}>{group.supplierTitle}</h3>
+                      <p className="mt-1 text-xs font-bold text-slate-400 [overflow-wrap:anywhere]">
+                        {group.supplierCode ? `Código proveedor ${group.supplierCode}` : 'Sin código'} · {group.lastCheckedAt ? 'Último chequeo ' : ''}{formatSupplierDate(group.lastCheckedAt)}
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => setSupplierDetailGroupKey('')}
-                    className="flex h-9 w-9 items-center justify-center rounded-md border border-slate-700 bg-slate-950/30 text-slate-300 hover:bg-slate-800"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-slate-700 bg-slate-950/30 text-slate-300 hover:bg-slate-800"
                     title="Cerrar"
                   >
                     <X size={16} />
@@ -5055,12 +5027,16 @@ export default function BulkEditorView({
                           <p className="mt-1 text-sm font-black">{math.hasSupplierPrice ? formatSupplierMoney(math.supplierPrice) : '-'}</p>
                         </div>
                         <div className="rounded-lg border border-sky-400/25 bg-sky-400/10 p-2.5">
-                          <p className="text-[9px] font-black uppercase tracking-[0.12em] text-sky-200/80">Costo Rebu calculado</p>
+                          <p className="text-[9px] font-black uppercase tracking-[0.12em] text-sky-200/80">Costo calculado</p>
                           <p className="mt-1 text-sm font-black text-sky-100">{math.hasSupplierPrice ? formatSupplierMoney(math.estimatedCost) : '-'}</p>
                         </div>
                         <div className="rounded-lg border border-slate-700 bg-[#0b1728] p-2.5">
-                          <p className="text-[9px] font-black uppercase tracking-[0.12em] text-slate-500">Anterior proveedor</p>
-                          <p className="mt-1 text-sm font-black">{group.previousSupplierPrice ? formatSupplierMoney(group.previousSupplierPrice) : '-'}</p>
+                          <p className="text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Precio anterior</p>
+                          <p className="mt-1 text-sm font-black">
+                            {group.previousSupplierPrice === 0 && math.hasSupplierPrice
+                              ? 'Nuevo'
+                              : group.previousSupplierPrice ? formatSupplierMoney(group.previousSupplierPrice) : '-'}
+                          </p>
                         </div>
                         <div className="rounded-lg border border-emerald-400/25 bg-emerald-400/10 p-2.5">
                           <p className="text-[9px] font-black uppercase tracking-[0.12em] text-emerald-200/80">Venta sugerida</p>
@@ -5080,15 +5056,14 @@ export default function BulkEditorView({
                     </section>
                     <aside className="space-y-3">
                       <section className="rounded-lg border border-slate-700/80 bg-slate-950/20 p-3">
-                        <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Revision</p>
+                        <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-400">Revisión</p>
                         <div className="mt-3">
                           {renderSupplierActions(group)}
                         </div>
                       </section>
                       <section className="rounded-lg border border-slate-700/80 bg-slate-950/20 p-3">
-                        <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Tracking</p>
+                        <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-400">Seguimiento</p>
                         <div className="mt-2 space-y-1.5 text-xs font-bold text-slate-300">
-                          <p>Estado: <span className="text-white">{getCasaAlbertoPriceTracking(group.products[0] || {}).reviewStatus || group.status}</span></p>
                           <p>Fuente: <span className="text-white">{group.productUrl || group.sourceUrl ? 'Disponible' : 'Sin URL'}</span></p>
                           <p>Seleccionados: <span className="text-white">{getSupplierSelectedCount(group)}/{group.products.length}</span></p>
                         </div>
@@ -5116,247 +5091,236 @@ export default function BulkEditorView({
       <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">
         {/* PANEL DE CONTROL */}
         <aside className="relative z-10 flex w-[300px] shrink-0 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm min-[1600px]:w-[320px]">
-        <div className="h-1 shrink-0 bg-amber-400" />
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 custom-scrollbar">
-        
-        <section className="rounded-lg border border-slate-200 bg-white p-3">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Ajuste masivo</span>
-            {bulkAction.field === 'grossMarginPrice' ? (
-              <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[8px] font-black uppercase tracking-[0.1em] text-emerald-700">Principal</span>
-            ) : null}
-          </div>
-          <label htmlFor="bulk-pricing-mode" className="mb-1 block text-[9px] font-black text-slate-600">¿Cómo querés calcular?</label>
-          <select 
-            id="bulk-pricing-mode"
-            aria-label="Modo de ajuste masivo"
-            className="w-full rounded-md border border-slate-300 bg-slate-50 px-2 py-2 text-xs font-bold text-slate-800 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
-            value={bulkAction.field}
-            onChange={(e) => setBulkAction({...bulkAction, field: e.target.value})}
-          >
-            <option value="grossMarginPrice">Venta por margen real</option>
-            <option value="price">Subir precio por porcentaje</option>
-            <option value="purchasePrice">Subir costo por porcentaje</option>
-          </select>
-          {bulkAction.field === 'grossMarginPrice' ? (
-            <div className="mt-3">
-              <PricingFormulaControls
-                marginPercent={pricingPreferences.marginPercent}
-                onMarginChange={updatePricingMargin}
-                costIncludesVat={pricingPreferences.bulkCostIncludesVat}
-                onCostIncludesVatChange={updateBulkCostIncludesVat}
-                showVatMode
-                compact
-                flat
-                explainMultiplier
+          <div className="h-1 shrink-0 bg-amber-400" />
+          <section aria-label="Filtros" className="grid shrink-0 grid-cols-[1fr_1.2fr] gap-1.5 border-b border-slate-200 px-2.5 py-2">
+            <div className="relative col-span-2">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
+              <input
+                type="search"
+                aria-label="Buscar producto"
+                placeholder="Buscar producto..."
+                className="h-7 w-full rounded-md border border-slate-200 bg-slate-50 pl-8 pr-3 text-xs font-bold outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
               />
-              {bulkPricingPreview?.isValid ? (
-                <PricingFormulaTrace
-                  baseCost={bulkPricingPreview.baseCost}
-                  realCost={bulkPricingPreview.realCost}
-                  salePrice={bulkPricingPreview.salePrice}
-                  marginPercent={bulkPricingPreview.marginPercent}
-                  flat
-                />
+            </div>
+            <select
+              aria-label="Filtrar por categoría"
+              className="col-span-2 h-7 min-w-0 w-full rounded-md border border-slate-200 bg-slate-50 px-2 text-xs font-bold text-slate-800 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value)}
+            >
+              <option value="Todas">Todas las categorías</option>
+              {categories.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <button
+              type="button"
+              onClick={() => setShowOnlyOutOfStock((prev) => !prev)}
+              className={`flex h-7 w-full items-center justify-between gap-1 rounded-md border px-1.5 text-[11px] font-black transition-all ${
+                showOnlyOutOfStock
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-white'
+              }`}
+              aria-pressed={showOnlyOutOfStock}
+              title="Filtrar sólo productos agotados"
+            >
+              <span className="flex items-center gap-1.5">
+                <PackageX size={14} />
+                Agotados
+              </span>
+              <span className="text-[10px] opacity-70">{visibleOutOfStockIds.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSelectOutOfStock}
+              disabled={visibleOutOfStockIds.length === 0 || areAllVisibleOutOfStockSelected}
+              className={`flex h-7 w-full items-center justify-center gap-1 rounded-md border px-1 text-[10px] font-black transition-all ${
+                areAllVisibleOutOfStockSelected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  : 'bg-white border-amber-200 text-amber-700 hover:bg-amber-50'
+              } disabled:cursor-not-allowed disabled:opacity-45`}
+              aria-label="Seleccionar agotados"
+              title="Seleccionar todos los agotados visibles para exportación o reposición"
+            >
+              {areAllVisibleOutOfStockSelected ? 'Ya seleccionados' : 'Seleccionar agotados'}
+            </button>
+          </section>
+          <div className="custom-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2.5 py-2">
+            <section>
+              <label htmlFor="bulk-pricing-mode" className="mb-1 block text-[10px] font-black uppercase leading-snug tracking-[0.12em] text-slate-500">Ajuste masivo</label>
+              <select
+                id="bulk-pricing-mode"
+                aria-label="Modo de ajuste masivo"
+                className="h-8 w-full rounded-md border border-slate-300 bg-slate-50 px-2 text-xs font-bold text-slate-800 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
+                value={bulkAction.field}
+                onChange={(e) => setBulkAction({...bulkAction, field: e.target.value})}
+              >
+                <option value="grossMarginPrice">Venta por margen real</option>
+                <option value="price">Subir precio por porcentaje</option>
+                <option value="purchasePrice">Subir costo por porcentaje</option>
+              </select>
+              {bulkAction.field === 'grossMarginPrice' ? (
+                <div className="mt-2">
+                  <PricingFormulaControls
+                    marginPercent={pricingPreferences.marginPercent}
+                    onMarginChange={updatePricingMargin}
+                    costIncludesVat={pricingPreferences.bulkCostIncludesVat}
+                    onCostIncludesVatChange={updateBulkCostIncludesVat}
+                    showVatMode
+                    compact
+                    flat
+                    explainMultiplier
+                  />
+                  {bulkPricingPreview?.isValid ? (
+                    <>
+                      {selectedIds.length > 1 && (
+                        <p className="mt-1 line-clamp-2 text-[10px] font-bold leading-snug text-slate-600 [overflow-wrap:anywhere]" title={bulkPricingPreview.product?.title}>
+                          Ejemplo · {bulkPricingPreview.product?.title}
+                        </p>
+                      )}
+                      <PricingFormulaTrace
+                        costIncludesVat={pricingPreferences.bulkCostIncludesVat}
+                        baseCost={bulkPricingPreview.baseCost}
+                        realCost={bulkPricingPreview.realCost}
+                        salePrice={bulkPricingPreview.salePrice}
+                        marginPercent={bulkPricingPreview.marginPercent}
+                        flat
+                      />
+                    </>
+                  ) : selectedIds.length > 0 ? (
+                    <p className="mt-2 border-t border-slate-200 pt-2 text-[9px] font-bold leading-snug text-amber-700">
+                      Para calcular la venta se necesita un costo mayor que cero.
+                    </p>
+                  ) : null}
+                </div>
               ) : (
-                <p className="mt-2 border-t border-slate-200 pt-2 text-[9px] font-bold leading-snug text-amber-700">
-                  Seleccioná un producto con costo mayor que cero para ver el cálculo completo.
-                </p>
+                <div className="mt-3">
+                  <label htmlFor="bulk-percentage" className="mb-1 block text-[9px] font-black text-slate-600">Porcentaje de aumento</label>
+                  <div className="relative">
+                    <input
+                      id="bulk-percentage"
+                      type="number"
+                      placeholder="Ej: 15"
+                      className="no-spinners w-full rounded-md border border-slate-200 bg-slate-50 py-2 pl-2 pr-7 text-center text-xs font-black text-slate-900 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
+                      value={bulkAction.percentage}
+                      onChange={(e) => setBulkAction({...bulkAction, percentage: e.target.value})}
+                    />
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400">%</span>
+                  </div>
+                </div>
               )}
-            </div>
-          ) : (
-            <div className="mt-3">
-              <label htmlFor="bulk-percentage" className="mb-1 block text-[9px] font-black text-slate-600">Porcentaje de aumento</label>
-              <div className="relative">
-                <input
-                  id="bulk-percentage"
-                  type="number"
-                  placeholder="Ej: 15"
-                  className="no-spinners w-full rounded-md border border-slate-200 bg-slate-50 py-2 pl-2 pr-7 text-center text-xs font-black text-slate-900 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
-                  value={bulkAction.percentage}
-                  onChange={(e) => setBulkAction({...bulkAction, percentage: e.target.value})}
-                />
-                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400">%</span>
-              </div>
-            </div>
-          )}
-          <button 
-            onClick={applyBulkPercentage}
-            disabled={selectedIds.length === 0 || (bulkAction.field !== 'grossMarginPrice' && !bulkAction.percentage)}
-            className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3 py-2 text-xs font-black text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <ArrowRight size={14} /> {bulkAction.field === 'grossMarginPrice' ? 'Calcular venta de' : 'Aplicar aumento a'} {selectedIds.length}
-          </button>
-        </section>
-
-        <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Filtros</span>
-            <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-black text-slate-600">{filteredProducts.length}</span>
+              <button
+                onClick={applyBulkPercentage}
+                disabled={selectedIds.length === 0 || (bulkAction.field !== 'grossMarginPrice' && !bulkAction.percentage)}
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md bg-slate-900 px-3 py-2 text-xs font-black text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <ArrowRight size={14} /> {bulkAction.field === 'grossMarginPrice' ? 'Calcular venta' : 'Aplicar aumento'}
+                {selectedIds.length > 0 && ` ${bulkAction.field === 'grossMarginPrice' ? 'de' : 'a'} ${selectedIds.length}`}
+              </button>
+            </section>
+            <section aria-label="Fotos de productos" className="grid grid-cols-[auto_minmax(0,1fr)] gap-1 border-t border-slate-200 pt-1.5 [@media(min-height:850px)]:grid-cols-1">
+              <button
+                type="button"
+                aria-pressed={replaceExistingProductImages}
+                aria-label="Corregir fotos seleccionadas"
+                title="Corregir fotos de los productos seleccionados"
+                onClick={() => setReplaceExistingProductImages((current) => !current)}
+                className={`flex h-7 items-center justify-between gap-1.5 rounded-md border px-1 text-left transition-colors ${
+                  replaceExistingProductImages
+                    ? 'border-amber-300 bg-amber-50 text-amber-900'
+                    : 'border-transparent text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <span className="text-[10px] font-bold">Corregir fotos<span className="hidden [@media(min-height:850px)]:inline"> seleccionadas</span></span>
+                <span className={`h-4 w-7 rounded-full p-0.5 transition-colors ${
+                  replaceExistingProductImages ? 'bg-amber-500' : 'bg-slate-300'
+                }`}>
+                  <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${
+                    replaceExistingProductImages ? 'translate-x-3' : ''
+                  }`} />
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={openImageImportModal}
+                disabled={!photoCandidates.length}
+                aria-label={replaceExistingProductImages ? 'Buscar reemplazos' : 'Buscar fotos'}
+                aria-describedby="bulk-photo-scope"
+                className="flex min-h-7 items-center justify-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1 text-[11px] font-black leading-tight text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
+                title={replaceExistingProductImages
+                  ? 'Buscar nuevamente la foto de los productos seleccionados'
+                  : 'Buscar fotos en Cotillon Casa Alberto por codigo o nombre'}
+              >
+                <Camera size={14} />
+                {replaceExistingProductImages ? 'Reemplazos' : 'Buscar fotos'} ({photoCandidates.length})
+              </button>
+              <p id="bulk-photo-scope" className="col-span-full text-[10px] font-bold leading-snug text-slate-500">
+                {replaceExistingProductImages
+                  ? 'Solo se reemplazarán las fotos que apruebes.'
+                  : photoCandidates === imageImportCandidates
+                    ? 'Todos los productos sin foto.'
+                    : 'Solo los productos marcados sin foto.'}
+              </p>
+            </section>
           </div>
-          <div className="relative mb-2">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
-            <input 
-              type="text" 
-              placeholder="Buscar producto..." 
-              className="w-full rounded-md border border-slate-200 bg-slate-50 py-2 pl-8 pr-3 text-xs font-bold outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-            />
-          </div>
-          <select 
-            className="mb-2 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-bold text-slate-800 outline-none transition-all focus:border-amber-400 focus:bg-white focus:ring-2 focus:ring-amber-200"
-            value={selectedCategory}
-            onChange={(e) => setSelectedCategory(e.target.value)}
-          >
-            <option value="Todas">Todos</option>
-            {categories.map(c => <option key={c} value={c}>{c}</option>)}
-          </select>
-          <button
-            type="button"
-            onClick={() => setShowOnlyOutOfStock((prev) => !prev)}
-            className={`mb-2 flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs font-black transition-all ${
-              showOnlyOutOfStock
-                ? 'bg-red-50 border-red-200 text-red-700'
-                : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-white'
-            }`}
-            title="Filtrar sólo productos agotados"
-          >
-            <span className="flex items-center gap-1.5">
-              <PackageX size={14} />
-              Agotados
-            </span>
-            <span className="text-[10px] opacity-70">{visibleOutOfStockIds.length}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleSelectOutOfStock}
-            disabled={visibleOutOfStockIds.length === 0}
-            className={`flex w-full items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-black transition-all ${
-              areAllVisibleOutOfStockSelected
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                : 'bg-white border-amber-200 text-amber-700 hover:bg-amber-50'
-            } disabled:cursor-not-allowed disabled:opacity-45`}
-            title="Seleccionar todos los agotados visibles para exportación o reposición"
-          >
-            <CheckSquare size={14} />
-            {areAllVisibleOutOfStockSelected ? 'Agotados listos' : `Seleccionar agotados${visibleOutOfStockIds.length > 0 ? ` (${visibleOutOfStockIds.length})` : ''}`}
-          </button>
-        </section>
+          <section className="grid shrink-0 grid-cols-[1.25fr_1fr] gap-1 border-t border-slate-200 px-2.5 py-2">
+            <button
+              onClick={openExportPreview}
+              className="flex min-h-7 w-full items-center justify-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1 text-[11px] font-black leading-tight text-slate-700 transition-colors hover:bg-white"
+            >
+              <FileText size={14} />
+              {selectedIds.length > 0 ? `Añadir al PDF (${selectedIds.length})` : `Ver presupuesto ${exportItems.length > 0 ? `(${exportItems.length})` : ''}`}
+            </button>
 
-        <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Fotos de productos</span>
-            <span className={`rounded-md border px-2 py-1 text-[10px] font-black ${
-              replaceExistingProductImages
-                ? 'border-amber-200 bg-amber-50 text-amber-700'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-700'
-            }`}>
-              {replaceExistingProductImages ? selectedImageCorrectionCandidates.length : imageImportCandidates.length}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setReplaceExistingProductImages((current) => !current)}
-            className={`mb-2 flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-left transition-colors ${
-              replaceExistingProductImages
-                ? 'border-amber-300 bg-amber-50 text-amber-900'
-                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-            }`}
-          >
-            <span>
-              <span className="block text-[11px] font-black">Corregir fotos seleccionadas</span>
-              <span className="mt-0.5 block text-[9px] font-bold opacity-70">Permite reemplazar una foto existente</span>
-            </span>
-            <span className={`h-4 w-7 rounded-full p-0.5 transition-colors ${
-              replaceExistingProductImages ? 'bg-amber-500' : 'bg-slate-300'
-            }`}>
-              <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${
-                replaceExistingProductImages ? 'translate-x-3' : ''
-              }`} />
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={openImageImportModal}
-            disabled={replaceExistingProductImages
-              ? selectedImageCorrectionCandidates.length === 0
-              : imageImportCandidates.length === 0}
-            className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-black text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
-            title={replaceExistingProductImages
-              ? 'Buscar nuevamente la foto de los productos seleccionados'
-              : 'Buscar fotos en Cotillon Casa Alberto por codigo o nombre'}
-          >
-            <Camera size={14} />
-            {replaceExistingProductImages ? 'Buscar reemplazos' : 'Buscar fotos'}
-          </button>
-          <p className="mt-2 text-[10px] font-bold leading-snug text-slate-500">
-            Usa productos seleccionados o todos los que no tienen foto. Sin codigo, busca por nombre.
-          </p>
-        </section>
+            <button
+              onClick={handleResetAllEdits}
+              disabled={(!pendingProducts.length && selectedIds.length === 0 && bulkAction.percentage === '') || isSaving}
+              className="flex min-h-7 w-full items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-1 text-[11px] font-black leading-tight text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <RotateCcw size={14} />
+              Deshacer todo
+            </button>
 
-        <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-          <p className="mb-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Salida</p>
-          <button 
-            onClick={openExportPreview}
-            className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-black text-slate-700 transition-colors hover:bg-white"
-          >
-            <FileText size={14} />
-            {selectedIds.length > 0 ? `Añadir al PDF (${selectedIds.length})` : `Ver Presupuesto ${exportItems.length > 0 ? `(${exportItems.length})` : ''}`}
-          </button>
-
-          {showOnlyOutOfStock && (
-            <span className="mb-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[10px] font-bold leading-snug text-amber-800">
-              <PackageX size={12} />
-              Exporta agotados y podés sumar otros para reponer
-            </span>
-          )}
-
-          <button 
-            onClick={handleResetAllEdits}
-            disabled={(!hasPendingBulkChanges && selectedIds.length === 0 && bulkAction.percentage === '') || isSaving}
-            className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <RotateCcw size={14} />
-            Deshacer todo
-          </button>
-
-          <AsyncActionButton 
-            onAction={handleSaveBulk}
-            pending={isSaving}
-            disabled={selectedIds.length === 0 || isSaving}
-            loadingLabel="Guardando..."
-            className="flex w-full items-center justify-center gap-2 rounded-md bg-emerald-600 px-3 py-2 text-xs font-black text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-            Guardar cambios ({selectedIds.length})
-          </AsyncActionButton>
-        </section>
-        </div>
+            {excludedChanges > 0 && (
+              <p className="col-span-2 text-center text-[10px] font-bold leading-snug text-amber-700">
+                {excludedChanges} {excludedChanges === 1 ? 'cambio' : 'cambios'} fuera {selectedIds.length ? 'de la selección' : 'del filtro'}
+              </p>
+            )}
+            <AsyncActionButton
+              onAction={handleSaveBulk}
+              pending={isSaving}
+              disabled={!productsToSave.length || isSaving}
+              loadingLabel="Guardando..."
+              className="col-span-2 flex w-full items-center justify-center gap-2 rounded-md bg-emerald-600 px-3 py-2 text-xs font-black text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+              Guardar cambios{productsToSave.length > 0 && ` (${productsToSave.length})`}
+            </AsyncActionButton>
+          </section>
         </aside>
 
       {/* TABLA PRINCIPAL CON SCROLL LAZY LOAD */}
       <div className="relative z-0 flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-slate-200 bg-white">
-        <div className="overflow-y-auto custom-scrollbar flex-1 relative" onScroll={handleMainScroll}>
+        <div ref={scrollRef} className="overflow-y-auto custom-scrollbar flex-1 relative" onScroll={handleMainScroll}>
           <table className="relative w-full table-fixed border-collapse text-left">
             <thead className="bulk-editor-table-header sticky top-0 z-20 text-white">
               <tr className="h-10">
                 <th className="w-10 px-2 text-center">
-                  <button onClick={toggleSelectAll} className="transition-colors hover:text-emerald-200">
+                  <button aria-label="Seleccionar todos los resultados" aria-pressed={areAllFilteredSelected} onClick={toggleSelectAll} className="transition-colors hover:text-emerald-200">
                     {areAllFilteredSelected ? <CheckSquare size={14} /> : <Square size={14} />}
                   </button>
                 </th>
                 <th className="w-16 px-1 text-left text-[10px] font-black uppercase tracking-wider">Foto</th>
                 <th className="min-w-[220px] px-2 text-[10px] font-black uppercase tracking-wider">Producto</th>
-                <th className="w-28 px-2 text-[10px] font-black uppercase tracking-wider">Costo</th>
-                <th className="w-28 px-2 text-[10px] font-black uppercase tracking-wider">Precio</th>
-                <th className="w-20 px-2 text-center text-[10px] font-black uppercase tracking-wider">Stock</th>
+                <th className="w-[134px] px-2 text-[10px] font-black uppercase tracking-wider min-[1600px]:w-36">Costo</th>
+                <th className="w-[134px] px-2 text-[10px] font-black uppercase tracking-wider min-[1600px]:w-36">Precio</th>
+                <th className="w-24 px-2 text-center text-[10px] font-black uppercase tracking-wider min-[1600px]:w-28">Stock</th>
                 <th className="w-[76px] px-2 text-center text-[10px] font-black uppercase tracking-wider">Acción</th>
               </tr>
             </thead>
             <tbody>
-              {filteredProducts.slice(0, mainLimit).map(p => {
-                const isSelected = selectedIds.includes(p.id);
+              {visibleProducts.map(p => {
+                const isSelected = selectedIdSet.has(p.id);
                 const isWeight = p.product_type === 'weight';
                 const rowChanged = hasChanges(p);
                 const editVals = edits[p.id] || {};
@@ -5365,9 +5329,9 @@ export default function BulkEditorView({
                 const origPrice = getOriginalVal(p, 'price');
                 const newCost = Number(editVals.purchasePrice) || 0;
                 const newPrice = Number(editVals.price) || 0;
-                
-                const costDiff = calculateDiffPercent(origCost, newCost);
-                const priceDiff = calculateDiffPercent(origPrice, newPrice);
+
+                const costChanged = origCost !== newCost;
+                const priceChanged = origPrice !== newPrice;
                 const stockChanged = Number(editVals.stock) !== getOriginalVal(p, 'stock');
 
                 return (
@@ -5379,7 +5343,7 @@ export default function BulkEditorView({
                   >
                     <td className="p-0 text-center align-middle">
                       <div className="flex h-14 items-center justify-center px-2">
-                        <button onClick={() => toggleSelect(p.id)} className={`transition-colors ${isSelected ? 'text-emerald-600' : 'text-slate-300 hover:text-slate-500'}`}>
+                        <button aria-label={`Seleccionar ${p.title}`} aria-pressed={isSelected} onClick={() => toggleSelect(p.id)} className={`transition-colors ${isSelected ? 'text-emerald-600' : 'text-slate-300 hover:text-slate-500'}`}>
                           {isSelected ? <CheckSquare size={14} /> : <Square size={14} />}
                         </button>
                       </div>
@@ -5408,33 +5372,29 @@ export default function BulkEditorView({
                     </td>
                     <td className="min-w-0 p-0 align-middle">
                       <div className="flex h-14 min-w-0 flex-col justify-center gap-1 px-2">
-                        <p className="truncate text-xs font-black leading-none text-slate-800" title={p.title}>{p.title}</p>
+                        <p className="line-clamp-2 text-xs font-black leading-[15px] [overflow-wrap:anywhere] text-slate-800" title={p.title}>{p.title}</p>
                         <div className="flex min-w-0 items-center gap-1.5 text-[8px] font-bold uppercase leading-none text-slate-400">
-                          {p.category && <span className="max-w-[150px] truncate">{p.category}</span>}
+                          {p.category && <span className="min-w-0 truncate" title={p.category}>{p.category}</span>}
                           {p.category && <span className="text-slate-300">/</span>}
-                          <span>{isWeight ? 'Por peso' : 'Por unidad'}</span>
+                          <span className="shrink-0">{isWeight ? 'Por peso' : 'Por unidad'}</span>
                         </div>
                       </div>
                     </td>
-                    
+
                     <td className="p-0 align-middle">
-                      <div className="relative flex h-14 items-center px-2">
-                        {costDiff ? (
-                          <div className="absolute inset-x-2 top-0.5 flex items-center justify-between gap-1 text-[10px] font-medium text-slate-400">
-                            <span className="truncate line-through decoration-slate-300 tabular-nums"><FancyPrice amount={origCost} /></span>
-                            <DiffChip diff={costDiff} goodWhenUp={false} />
-                          </div>
-                        ) : null}
+                      <div className="flex min-h-14 flex-col items-center justify-center gap-0.5 px-2 py-1">
+                        {renderPriceChange(origCost, newCost, false)}
                         <div className={`bulk-editor-number-field flex h-8 w-full overflow-hidden rounded-md border bg-white transition-colors focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-100 ${
-                          costDiff ? 'border-l-2 border-blue-500' : 'border-slate-200'
+                          costChanged ? 'border-l-2 border-blue-500' : 'border-slate-200'
                         }`}>
-                          <span className="flex w-6 shrink-0 items-center justify-center border-r border-slate-200 bg-slate-50 text-[11px] font-black text-slate-500">$</span>
-                          <input 
-                            type="number" 
-                            value={editVals.purchasePrice ?? ''} 
+                          <span className="flex min-w-6 shrink-0 items-center justify-center border-r border-slate-200 bg-slate-50 px-1 text-[11px] font-black text-slate-500">{isWeight ? '$/kg' : '$'}</span>
+                          <input
+                            type="number"
+                            aria-label={`Costo${isWeight ? ' por kilo' : ''} de ${p.title}`}
+                            value={editVals.purchasePrice ?? ''}
                             onChange={(e) => handleEditChange(p.id, 'purchasePrice', e.target.value)}
                             className={`no-spinners min-w-0 flex-1 bg-transparent px-2 text-right text-[13px] font-black tabular-nums outline-none ${
-                              costDiff ? 'text-blue-900' : 'text-slate-800'
+                              costChanged ? 'text-blue-900' : 'text-slate-800'
                             }`}
                           />
                         </div>
@@ -5442,25 +5402,21 @@ export default function BulkEditorView({
                     </td>
 
                     <td className="p-0 align-middle">
-                      <div className="relative flex h-14 items-center px-2">
-                        {priceDiff ? (
-                          <div className="absolute inset-x-2 top-0.5 flex items-center justify-between gap-1 text-[10px] font-medium text-slate-400">
-                            <span className="truncate line-through decoration-slate-300 tabular-nums"><FancyPrice amount={origPrice} /></span>
-                            <DiffChip diff={priceDiff} />
-                          </div>
-                        ) : null}
+                      <div className="flex min-h-14 flex-col items-center justify-center gap-0.5 px-2 py-1">
+                        {renderPriceChange(origPrice, newPrice)}
                         <div className={`bulk-editor-number-field flex h-8 w-full overflow-hidden rounded-md border bg-white transition-colors focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-100 ${
-                          priceDiff ? 'border-l-2 border-blue-500' : 'border-slate-200'
+                          priceChanged ? 'border-l-2 border-blue-500' : 'border-slate-200'
                         }`}>
-                          <span className="flex w-6 shrink-0 items-center justify-center border-r border-slate-200 bg-slate-50 text-[11px] font-black text-slate-500">$</span>
-                          <input 
-                            type="number" 
+                          <span className="flex min-w-6 shrink-0 items-center justify-center border-r border-slate-200 bg-slate-50 px-1 text-[11px] font-black text-slate-500">{isWeight ? '$/kg' : '$'}</span>
+                          <input
+                            type="number"
                             step="1"
-                            value={editVals.price ?? ''} 
+                            aria-label={`Precio${isWeight ? ' por kilo' : ''} de ${p.title}`}
+                            value={editVals.price ?? ''}
                             onChange={(e) => handleEditChange(p.id, 'price', e.target.value)}
                             onBlur={(e) => handleEditChange(p.id, 'price', String(normalizeFinalSalePrice(e.target.value)))}
                             className={`no-spinners min-w-0 flex-1 bg-transparent px-2 text-right text-[13px] font-black tabular-nums outline-none ${
-                              priceDiff ? 'text-blue-900' : 'text-slate-900'
+                              priceChanged ? 'text-blue-900' : 'text-slate-900'
                             }`}
                           />
                         </div>
@@ -5474,13 +5430,14 @@ export default function BulkEditorView({
                         }`}>
                           <input
                             type="number"
+                            aria-label={`Stock${isWeight ? ' en gramos' : ''} de ${p.title}`}
                             value={editVals.stock ?? ''}
                             onChange={(e) => handleEditChange(p.id, 'stock', e.target.value)}
                             className={`no-spinners min-w-0 flex-1 bg-transparent px-1 text-right text-[13px] font-black tabular-nums outline-none ${
                               stockChanged ? 'text-blue-900' : 'text-slate-800'
                             }`}
                           />
-                          <span className="flex min-w-6 shrink-0 items-center justify-center border-l border-slate-200 bg-slate-50 px-1 text-[9px] font-black uppercase text-slate-500">
+                          <span className="flex min-w-6 shrink-0 items-center justify-center border-l border-slate-200 bg-slate-50 px-1 text-[10px] font-black text-slate-500">
                             {isWeight ? 'g' : 'u'}
                           </span>
                         </div>
@@ -5491,7 +5448,7 @@ export default function BulkEditorView({
                       <div className="flex h-14 w-full items-center justify-center gap-1.5 px-2">
                         {rowChanged ? (
                           <>
-                            <AsyncActionButton 
+                            <AsyncActionButton
                               onAction={() => handleSaveSingle(p)}
                               pending={isPending(`bulk-save-single:${p.id}`)}
                               loadingContent={<Loader2 size={12} className="animate-spin" />}
@@ -5501,7 +5458,7 @@ export default function BulkEditorView({
                             >
                               <Save size={14} />
                             </AsyncActionButton>
-                            <button 
+                            <button
                               onClick={() => handleResetRow(p)}
                               disabled={isSaving}
                               title="Deshacer"
@@ -5518,15 +5475,17 @@ export default function BulkEditorView({
                   </tr>
                 )
               })}
-              
-              {mainLimit < filteredProducts.length && (
+
+              {hasMore && (
                 <tr>
-                  <td colSpan="7" className="p-3 text-center text-slate-400 text-[10px] font-bold bg-slate-50 flex items-center justify-center gap-2">
-                    <ChevronDown size={14} className="animate-bounce" /> Sigue bajando para cargar más...
+                  <td colSpan="7" className="p-3 text-center text-slate-400 text-[10px] font-bold bg-slate-50">
+                    <span className="flex items-center justify-center gap-2">
+                      <ChevronDown size={14} className="animate-bounce" /> Seguí bajando para cargar más...
+                    </span>
                   </td>
                 </tr>
               )}
-              
+
               {filteredProducts.length === 0 && (
                 <tr>
                   <td colSpan="7" className="p-8 text-center text-slate-400 font-bold text-xs">No hay productos que coincidan con la búsqueda.</td>
@@ -5539,18 +5498,18 @@ export default function BulkEditorView({
       </div>
 
       {/* ✨ HUD COMPACTO: VISTA PREVIA Y EDICIÓN DE CANTIDADES */}
-      {isExportModalOpen && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4">
+      {isExportModalOpen && createPortal(
+        <div role="dialog" aria-modal="true" aria-labelledby="bulk-pdf-title" className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[90] flex items-center justify-center p-3 sm:p-4">
           <div className="bg-[#0b1728] rounded-xl shadow-2xl w-full max-w-6xl h-full max-h-[95vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200 border border-slate-700">
             
             {/* Modal Header */}
             <div className="bg-[#0f1e33] border-b border-slate-700 px-4 py-2.5 flex justify-between items-center text-white shrink-0">
               <div>
-                <h3 className="font-bold text-base flex items-center gap-2">
-                  <FileText size={18} /> Preview de PDF
+                <h3 id="bulk-pdf-title" className="font-bold text-base flex items-center gap-2">
+                  <FileText size={18} /> Vista previa del PDF
                 </h3>
               </div>
-              <button onClick={() => setIsExportModalOpen(false)} className="text-slate-400 hover:text-white transition-colors bg-slate-900/60 p-1.5 rounded-lg">
+              <button aria-label="Cerrar vista previa del PDF" onClick={() => setIsExportModalOpen(false)} className="text-slate-400 hover:text-white transition-colors bg-slate-900/60 p-1.5 rounded-lg">
                 <X size={18} />
               </button>
             </div>
@@ -5935,7 +5894,7 @@ export default function BulkEditorView({
             {/* Modal Footer */}
             <div className="bg-[#0f1e33] border-t border-slate-700 p-3 flex justify-between items-center shrink-0 z-20">
               <span className="text-[11px] font-bold text-slate-300 bg-[#07111f] px-2.5 py-1.5 rounded-md border border-slate-700">
-                {exportItems.length} ítems listos
+                {exportItems.length === 1 ? '1 ítem listo' : `${exportItems.length} ítems listos`}
               </span>
               <div className="flex gap-2.5">
                 <button 
@@ -5954,7 +5913,8 @@ export default function BulkEditorView({
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* z-90: por encima de la barra superior (.app-topbar usa 80) y debajo de los avisos (100). */}
@@ -5967,9 +5927,6 @@ export default function BulkEditorView({
                   <Camera size={17} className="text-emerald-600" />
                   Fotos de productos
                 </h3>
-                <p className="mt-0.5 text-[11px] font-bold text-slate-500">
-                  1. Confirmar sesion · 2. Probar 10 · 3. Aplicar aprobadas
-                </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <span className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] font-black uppercase tracking-[0.08em] text-slate-500">
@@ -6590,7 +6547,7 @@ export default function BulkEditorView({
             className={modeButtonClass('whatsapp-catalog')}
           >
             <Tags size={14} />
-            Catalogo WhatsApp
+            Catálogo WhatsApp
           </button>
           <button
             type="button"
@@ -6601,17 +6558,12 @@ export default function BulkEditorView({
             Limpieza IA
           </button>
         </div>
-        <p className="hidden lg:block text-[11px] font-bold text-slate-400 truncate">
-          {activeToolMode === 'excel'
-            ? 'Revisa cada campo antes de aplicar cambios al inventario.'
-            : activeToolMode === 'supplier'
-              ? 'Chequea costos de Casa Alberto y aproba cambios manualmente.'
-              : activeToolMode === 'whatsapp-catalog'
-                ? 'Selecciona productos y exporta CSV para catalogo de WhatsApp Business.'
-              : activeToolMode === 'image-cleanup'
-                ? 'Limpia fotos existentes con prompt, revision y restauracion.'
-                : 'Herramientas clasicas de porcentaje, seleccion y PDF.'}
-        </p>
+        {activeToolMode === 'bulk' && (
+          <p className="hidden truncate text-[11px] font-bold text-slate-500 lg:block">
+            {filteredProducts.length} {filteredProducts.length === 1 ? 'producto' : 'productos'}
+            {selectedIds.length > 0 && ` · ${selectedIds.length} ${selectedIds.length === 1 ? 'seleccionado' : 'seleccionados'}`}
+          </p>
+        )}
       </div>
 
       {activeToolMode === 'excel' && (

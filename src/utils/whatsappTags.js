@@ -328,6 +328,45 @@ export const extractPhoneParts = (value) => {
   };
 };
 
+// Un nombre se resuelve por número nacional (o completo si es corto).
+// Para vincular un socio conservamos también las coincidencias menos precisas.
+const nameKey = parts => parts.subscriber ? parts.national : parts.full;
+
+export function buildWhatsAppPhoneIndex(agendaContacts = [], members = []) {
+  const agenda = new Map();
+  const memberNames = new Map();
+  const full = new Map();
+  const national = new Map();
+  const subscriber = new Map();
+  const add = (map, key, member) => {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(member);
+  };
+
+  for (const contact of agendaContacts || []) {
+    const parts = extractPhoneParts(contact.phone || contact.phoneNumber || contact.telephone);
+    const key = nameKey(parts);
+    if (key && !agenda.has(key)) agenda.set(key, contact);
+  }
+  for (const member of members || []) {
+    const parts = extractPhoneParts(member.phone || member.phoneNumber || member.telephone || member.customer_phone);
+    if (!parts.full) continue;
+    const key = nameKey(parts);
+    if (!memberNames.has(key)) memberNames.set(key, member);
+    add(full, parts.full, member);
+    if (parts.national.length >= 10) add(national, parts.national, member);
+    add(subscriber, parts.subscriber, member);
+  }
+  return { agenda, memberNames, full, national, subscriber };
+}
+
+export function linkedMembersForPhone(index, phone) {
+  const parts = extractPhoneParts(phone);
+  return index.full.get(parts.full) || index.national.get(parts.national)
+    || index.subscriber.get(parts.subscriber) || [];
+}
+
 /**
  * Resuelve el nombre del contacto según la jerarquía de prioridad:
  * 1. Apodo personalizado en Rebu
@@ -341,6 +380,7 @@ export const resolveContactName = (row, {
   aliases = {},
   agendaContacts = [],
   members = [],
+  phoneIndex,
 } = {}) => {
   if (!row && typeof row !== 'string') return 'Contacto';
   const targetPhone = typeof row === 'string' ? String(row).trim() : String(row?.phone || '').trim();
@@ -351,21 +391,11 @@ export const resolveContactName = (row, {
   }
 
   // 2. Nombre agendado en Agenda de Rebu
-  if (targetPhone && Array.isArray(agendaContacts) && agendaContacts.length > 0) {
-    const targetParts = extractPhoneParts(targetPhone);
-    if (targetParts.full) {
-      const match = agendaContacts.find((c) => {
-        const cParts = extractPhoneParts(c.phone || c.phoneNumber || c.telephone);
-        return (
-          cParts.full && (
-            cParts.full === targetParts.full
-            || (cParts.subscriber && cParts.subscriber === targetParts.subscriber && cParts.national === targetParts.national)
-          )
-        );
-      });
-      if (match?.name?.trim()) return match.name.trim();
-    }
-  }
+  const index = phoneIndex || (agendaContacts?.length || members?.length
+    ? buildWhatsAppPhoneIndex(agendaContacts, members) : null);
+  const key = index && targetPhone ? nameKey(extractPhoneParts(targetPhone)) : '';
+  const agendaName = index?.agenda.get(key)?.name?.trim();
+  if (agendaName) return agendaName;
 
   // 3. Nombre agendado en el teléfono / reportado por WhatsApp
   if (typeof row === 'object' && row) {
@@ -376,22 +406,9 @@ export const resolveContactName = (row, {
   }
 
   // 4. Socio vinculado en Rebu Socios
-  if (targetPhone && Array.isArray(members) && members.length > 0) {
-    const targetParts = extractPhoneParts(targetPhone);
-    if (targetParts.full) {
-      const match = members.find((m) => {
-        const mParts = extractPhoneParts(m.phone || m.phoneNumber || m.telephone || m.customer_phone);
-        return (
-          mParts.full && (
-            mParts.full === targetParts.full
-            || (mParts.subscriber && mParts.subscriber === targetParts.subscriber && mParts.national === targetParts.national)
-          )
-        );
-      });
-      const memberName = match?.name?.trim() || match?.displayName?.trim();
-      if (memberName) return memberName;
-    }
-  }
+  const member = index?.memberNames.get(key);
+  const memberName = member?.name?.trim() || member?.displayName?.trim();
+  if (memberName) return memberName;
 
   // 5. Nombre original de WhatsApp
   if (typeof row === 'object' && row) {

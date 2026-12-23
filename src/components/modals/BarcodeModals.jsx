@@ -1,7 +1,8 @@
 // src/components/modals/BarcodeModals.jsx
 // ♻️ REFACTOR: Extraído de AppModals.jsx — Modales de código de barras
 
-import React from 'react';
+import React, { useId, useRef } from 'react';
+import useDialogFocus from '../../hooks/useDialogFocus';
 import {
   AlertTriangle,
   ScanBarcode,
@@ -11,13 +12,17 @@ import {
 import { getProductImageUrl } from '../../utils/productImages';
 
 export const BarcodeNotFoundModal = ({ isOpen, scannedCode, onClose, onAddProduct }) => {
+  const dialogRef = useRef(null);
+  const busyRef = useRef(false);
+  const titleId = useId();
+  useDialogFocus(dialogRef, onClose, busyRef, isOpen);
   if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[80] p-4 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="record-dialog bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
         <div className="p-4 bg-gradient-to-r from-slate-700 to-slate-800 text-white">
-          <h3 className="font-bold text-lg flex items-center gap-2">
+          <h3 id={titleId} className="font-bold text-lg flex items-center gap-2">
             <PackageX size={20} /> Producto No Encontrado
           </h3>
         </div>
@@ -33,7 +38,7 @@ export const BarcodeNotFoundModal = ({ isOpen, scannedCode, onClose, onAddProduc
           </p>
           
           <div className="flex gap-3">
-            <button
+            <button type="button" data-dialog-initial-focus
               onClick={onClose}
               className="flex-1 py-3 rounded-lg font-bold border-2 border-slate-200 text-slate-600 hover:bg-slate-50 transition"
             >
@@ -53,13 +58,17 @@ export const BarcodeNotFoundModal = ({ isOpen, scannedCode, onClose, onAddProduc
 };
 
 export const BarcodeDuplicateModal = ({ isOpen, existingProduct, onClose: _onClose, onKeepExisting, onReplaceBarcode }) => {
+  const dialogRef = useRef(null);
+  const busyRef = useRef(false);
+  const titleId = useId();
+  useDialogFocus(dialogRef, onKeepExisting, busyRef, isOpen && Boolean(existingProduct));
   if (!isOpen || !existingProduct) return null;
 
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[90] p-4 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="record-dialog bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
         <div className="p-4 bg-gradient-to-r from-amber-500 to-orange-500 text-white">
-          <h3 className="font-bold text-lg flex items-center gap-2">
+          <h3 id={titleId} className="font-bold text-lg flex items-center gap-2">
             <AlertTriangle size={20} /> Código Duplicado
           </h3>
         </div>
@@ -86,7 +95,7 @@ export const BarcodeDuplicateModal = ({ isOpen, existingProduct, onClose: _onClo
           </div>
           
           <div className="flex gap-3">
-            <button
+            <button type="button" data-dialog-initial-focus
               onClick={onKeepExisting}
               className="flex-1 py-3 rounded-lg font-bold border-2 border-slate-200 text-slate-600 hover:bg-slate-50 transition"
             >

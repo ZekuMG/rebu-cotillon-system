@@ -73,6 +73,12 @@ test('reconectar recupera la sesión del mismo usuario y conserva el carrito y l
     Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
     window.dispatchEvent(new Event('online'));
   });
+  // Background recovery must wait for manual authentication when the offline
+  // session has no Supabase access token, without opening a password prompt.
+  await page.waitForTimeout(16000);
+  await expect(page.getByRole('dialog', { name: 'Volvé a ingresar tu clave' })).toBeHidden();
+  expect(signIns).toBe(0);
+  expect(authenticatedReads).toBe(0);
   await page.getByRole('button', { name: 'Reconectar', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Volvé a ingresar tu clave' });
   await expect(dialog).toBeVisible();

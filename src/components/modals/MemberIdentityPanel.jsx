@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useMemo, useState } from 'react';
+import React, { useEffect, useRef, useMemo, useState, useId } from 'react';
 import {
   X,
   Users,
@@ -17,18 +17,20 @@ import {
   getInstagramConnection,
   normalizeInstagramHandle,
 } from '../../utils/socialConnections';
-import { getClientSearchTerms, memberMatchesSearchTerms } from '../../utils/clientSearch';
+import useMemberSearch from '../../hooks/useMemberSearch';
+import useIncrementalFeed from '../../hooks/useIncrementalFeed';
+import { normalizeMemberBirthDate } from '../../utils/memberBirthDate';
 
 const INITIAL_MEMBER_FORM = {
   name: '',
   dni: '',
   phone: '',
   email: '',
+  birthDate: '',
   extraInfo: '',
   instagramHandle: '',
   instagramConnected: false,
 };
-const MEMBER_RESULT_LIMIT = 6;
 
 const sanitizeOptionalMemberField = (value) => {
   if (value === undefined || value === null) return '';
@@ -41,6 +43,7 @@ const sanitizeMemberPayload = (data = {}) => ({
   dni: sanitizeOptionalMemberField(data.dni),
   phone: sanitizeOptionalMemberField(data.phone),
   email: sanitizeOptionalMemberField(data.email),
+  birthDate: normalizeMemberBirthDate(data.birthDate),
   extraInfo: sanitizeOptionalMemberField(data.extraInfo),
   instagramHandle: normalizeInstagramHandle(data.instagramHandle),
   instagramConnected: Boolean(data.instagramConnected),
@@ -64,6 +67,7 @@ export const MemberIdentityPanel = ({
   onChooseGuest,
 }) => {
   const [mode, setMode] = useState('member');
+  const birthDateId = useId();
   const [panelView, setPanelView] = useState('select');
   const [memberSearch, setMemberSearch] = useState('');
   const [rewardSearch, setRewardSearch] = useState('');
@@ -71,9 +75,7 @@ export const MemberIdentityPanel = ({
   const [activeMember, setActiveMember] = useState(null);
   const [guestChoice, setGuestChoice] = useState('consumer-final');
   const [isCreatingMember, setIsCreatingMember] = useState(false);
-  const [loadedCount, setLoadedCount] = useState(10);
   const createMemberInFlightRef = useRef(false);
-  const scrollContainerRef = useRef(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -86,7 +88,6 @@ export const MemberIdentityPanel = ({
     setMemberSearch('');
     setRewardSearch('');
     setNewMemberData(INITIAL_MEMBER_FORM);
-    setLoadedCount(10);
     setGuestChoice('consumer-final');
 
     if (nextMode === 'guest') {
@@ -103,41 +104,31 @@ export const MemberIdentityPanel = ({
   }, [initialFocus, initialMode, isOpen, selectedClient]);
 
   useEffect(() => {
-    setLoadedCount(10);
-  }, [memberSearch]);
-
-  useEffect(() => {
     if (isOpen) return;
     createMemberInFlightRef.current = false;
     setIsCreatingMember(false);
   }, [isOpen]);
 
-  const filteredMembersAll = useMemo(() => {
-    const safeClients = Array.isArray(clients) ? clients : [];
-    const searchTerms = getClientSearchTerms(memberSearch);
+  const filteredMembers = useMemberSearch(clients, memberSearch);
+  const memberFeed = useIncrementalFeed(filteredMembers, {
+    batchSize: 10,
+    threshold: 100,
+    resetKey: memberSearch,
+  });
 
-    if (searchTerms.length === 0) return safeClients;
-
-    return safeClients.filter((member) => memberMatchesSearchTerms(member, searchTerms));
-  }, [clients, memberSearch]);
-
-  const displayedMembers = useMemo(() => {
-    return filteredMembersAll.slice(0, loadedCount);
-  }, [filteredMembersAll, loadedCount]);
-
-  const totalFilteredMembers = filteredMembersAll.length;
-
+  const rewardIndex = useMemo(() => (
+    (Array.isArray(rewards) ? rewards : []).map((reward) => ({
+      reward,
+      title: String(reward?.title || '').toLowerCase(),
+      description: String(reward?.description || '').toLowerCase(),
+    }))
+  ), [rewards]);
   const filteredRewards = useMemo(() => {
-    const safeRewards = Array.isArray(rewards) ? rewards : [];
     const search = rewardSearch.trim().toLowerCase();
-    if (!search) return safeRewards;
-
-    return safeRewards.filter((reward) => {
-      const title = String(reward?.title || '').toLowerCase();
-      const description = String(reward?.description || '').toLowerCase();
-      return title.includes(search) || description.includes(search);
-    });
-  }, [rewardSearch, rewards]);
+    if (!search) return rewardIndex;
+    return rewardIndex.filter(({ title, description }) => title.includes(search) || description.includes(search));
+  }, [rewardSearch, rewardIndex]);
+  const rewardFeed = useIncrementalFeed(filteredRewards, { batchSize: 20, resetKey: rewardSearch });
 
   if (!isOpen) return null;
 
@@ -151,15 +142,6 @@ export const MemberIdentityPanel = ({
     setActiveMember(resolvedMember);
     setMode('member');
     setPanelView('select');
-  };
-
-  const handleScrollMembers = (event) => {
-    const element = event.currentTarget;
-    const distanceToBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
-
-    if (distanceToBottom < 100 && loadedCount < totalFilteredMembers) {
-      setLoadedCount((prev) => Math.min(prev + 10, totalFilteredMembers));
-    }
   };
 
   const handleCreateMember = async (event) => {
@@ -308,16 +290,16 @@ export const MemberIdentityPanel = ({
       </div>
 
       <div 
-        ref={scrollContainerRef}
+        ref={memberFeed.scrollRef}
         className="mt-4 flex-1 overflow-y-auto space-y-1 pr-1"
-        onScroll={handleScrollMembers}
+        onScroll={memberFeed.handleScroll}
       >
-        {displayedMembers.length === 0 ? (
+        {filteredMembers.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm font-medium text-slate-400">
             No se encontraron socios.
           </div>
         ) : (
-          displayedMembers.map((member) => {
+          memberFeed.visibleItems.map((member) => {
             const isCurrent = activeMember && String(activeMember.id) === String(member.id);
             const instagram = getInstagramConnection(member);
             const instagramLabel = formatInstagramHandle(instagram.handle);
@@ -364,7 +346,7 @@ export const MemberIdentityPanel = ({
             );
           })
         )}
-        {displayedMembers.length > 0 && loadedCount < totalFilteredMembers && (
+        {memberFeed.hasMore && (
           <div className="flex justify-center py-3 text-xs text-slate-500">
             <span className="animate-pulse">Scroll para cargar más...</span>
           </div>
@@ -409,14 +391,14 @@ export const MemberIdentityPanel = ({
           </div>
         </div>
 
-        <div className="mt-4 grid flex-1 grid-cols-1 gap-3 overflow-y-auto pr-1 xl:grid-cols-2">
+        <div ref={rewardFeed.scrollRef} onScroll={rewardFeed.handleScroll} className="mt-4 grid flex-1 grid-cols-1 gap-3 overflow-y-auto pr-1 xl:grid-cols-2">
           {filteredRewards.length === 0 ? (
             <div className="col-span-full flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-sm font-medium text-slate-400">
               <Gift size={42} className="mb-3 opacity-40" />
               No se encontraron premios.
             </div>
           ) : (
-            filteredRewards.map((reward) => {
+            rewardFeed.visibleItems.map(({ reward }) => {
               const pointsCost = Number(reward.pointsCost) || 0;
               const canAfford = Number(activeMember.points || 0) >= pointsCost;
               const hasStock = reward.type === 'product' ? Number(reward.stock || 0) > 0 : true;
@@ -613,7 +595,23 @@ export const MemberIdentityPanel = ({
             />
           </div>
 
-          <div className="md:col-span-2">
+          <div>
+            <label htmlFor={birthDateId} className="mb-1 block text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Fecha de nacimiento (opcional)</label>
+            <input
+              id={birthDateId}
+              name="birthDate"
+              type="date"
+              autoComplete="off"
+              min="0001-01-01"
+              max={normalizeMemberBirthDate(new Date())}
+              disabled={isCreatingMember}
+              value={newMemberData.birthDate || ''}
+              onChange={(event) => setNewMemberData((prev) => ({ ...prev, birthDate: event.target.value }))}
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-3 text-sm font-medium text-slate-700 outline-none transition-all focus:border-fuchsia-400 focus:bg-white focus:ring-2 focus:ring-fuchsia-100 disabled:cursor-wait disabled:opacity-70"
+            />
+          </div>
+
+          <div>
             <label className="mb-1 block text-[11px] font-black uppercase tracking-[0.12em] text-slate-500">Email</label>
             <input
               type="email"

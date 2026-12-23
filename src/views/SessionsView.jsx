@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Monitor, RefreshCw, Search, UserRound, Wifi } from 'lucide-react';
 import UserDisplayBadge from '../components/UserDisplayBadge';
 import { resolveUserPresentation } from '../utils/userPresentation';
 import useDebouncedValue from '../hooks/useDebouncedValue';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import useLogsFeed from '../hooks/useLogsFeed';
 import { SESSION_LOG_ACTIONS, SESSIONS_PAGE_SIZE } from '../utils/cloudSelects';
 
@@ -12,16 +13,19 @@ const parseSessionTime = (value) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+const sessionDateFormatter = new Intl.DateTimeFormat('es-AR');
+const sessionTimeFormatter = new Intl.DateTimeFormat('es-AR', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
 const formatDateTime = (value, fallbackDate = '--/--/--', fallbackTime = '--:--') => {
   if (!value) return `${fallbackDate} ${fallbackTime}`;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return `${fallbackDate} ${fallbackTime}`;
-  const dateLabel = date.toLocaleDateString('es-AR');
-  const timeLabel = date.toLocaleTimeString('es-AR', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  const dateLabel = sessionDateFormatter.format(date);
+  const timeLabel = sessionTimeFormatter.format(date);
   return `${dateLabel} ${timeLabel}`;
 };
 
@@ -131,7 +135,7 @@ function MiniStat({ label, value, tone = 'slate' }) {
   );
 }
 
-export default function SessionsView({
+function SessionsView({
   initialLogs = [],
   currentSessionMeta = null,
   userCatalog = null,
@@ -139,12 +143,14 @@ export default function SessionsView({
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('Todos');
   const [dayFilter, setDayFilter] = useState('');
-  const [page, setPage] = useState(1);
-  const [loadedLogs, setLoadedLogs] = useState([]);
+  const [pagination, setPagination] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   const debouncedSearch = useDebouncedValue(searchTerm, 300);
   const queryKey = `${dayFilter}|${debouncedSearch}`;
+  const current = pagination?.queryKey === queryKey ? pagination : null;
+  if (pagination && !current) setPagination(null);
+  const page = current?.page || 1;
 
   const {
     logs: pageLogs,
@@ -166,23 +172,6 @@ export default function SessionsView({
     },
   });
 
-  useEffect(() => {
-    setPage(1);
-    setLoadedLogs([]);
-  }, [queryKey]);
-
-  useEffect(() => {
-    if (pageLogs.length === 0 && page !== 1) return;
-
-    setLoadedLogs((prev) => {
-      if (page === 1) return pageLogs;
-
-      const seenIds = new Set(prev.map((log) => String(log.id)));
-      const nextRows = pageLogs.filter((log) => !seenIds.has(String(log.id)));
-      return [...prev, ...nextRows];
-    });
-  }, [page, pageLogs, queryKey]);
-
   const fallbackLogs = useMemo(
     () =>
       (Array.isArray(initialLogs) ? initialLogs : []).filter((log) =>
@@ -192,10 +181,14 @@ export default function SessionsView({
   );
 
   const sourceLogs = useMemo(() => {
-    if (loadedLogs.length > 0) return loadedLogs;
-    if (page === 1 && (isLoading || error)) return fallbackLogs;
-    return loadedLogs;
-  }, [error, fallbackLogs, isLoading, loadedLogs, page]);
+    // El feed ya guarda la página actual. Solo conservar las anteriores al
+    // pedir la siguiente y deduplicar antes de reconstruir las sesiones.
+    if (!current) return !pageLogs.length && (isLoading || error) ? fallbackLogs : pageLogs;
+    if (!pageLogs.length || current.lastPage === pageLogs) return current.rows;
+    const seenIds = new Set(current.rows.map(log => String(log.id)));
+    const nextRows = pageLogs.filter(log => !seenIds.has(String(log.id)));
+    return nextRows.length ? [...current.rows, ...nextRows] : current.rows;
+  }, [current, error, fallbackLogs, isLoading, pageLogs]);
 
   const sessions = useMemo(() => {
     const logs = (Array.isArray(sourceLogs) ? sourceLogs : [])
@@ -347,12 +340,23 @@ export default function SessionsView({
     return source.length;
   }, [dayFilter, sessions]);
 
+  const sessionFeed = useIncrementalFeed(filteredSessions, {
+    batchSize: 15,
+    compactBatchSize: 10,
+    threshold: 240,
+    preserveOnAppend: true,
+    resetKey: JSON.stringify([searchTerm, statusFilter, dayFilter, reloadKey]),
+  });
+
   const handleScroll = (event) => {
+    sessionFeed.handleScroll(event);
+    if (sessionFeed.hasMore || !hasNextPage || isLoading || debouncedSearch !== searchTerm) return;
     const element = event.currentTarget;
     const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
-    if (remaining > 240) return;
-    if (!hasNextPage || isLoading) return;
-    setPage((prev) => prev + 1);
+    if (remaining > 240 || element.scrollTop === 0) return;
+    if (current?.lastPage !== pageLogs) {
+      setPagination({ queryKey, page: page + 1, rows: sourceLogs, lastPage: pageLogs });
+    }
   };
 
   if (error && filteredSessions.length === 0) {
@@ -380,6 +384,7 @@ export default function SessionsView({
   return (
     <div
       className="sessions-view h-full overflow-y-auto rounded-[28px] border border-slate-200 bg-[linear-gradient(180deg,rgba(255,255,255,0.95)_0%,rgba(248,250,252,0.98)_100%)] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_18px_36px_rgba(15,23,42,0.06)]"
+      ref={sessionFeed.scrollRef}
       onScroll={handleScroll}
     >
       <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
@@ -454,7 +459,7 @@ export default function SessionsView({
 
         <div className="divide-y divide-slate-100">
           {filteredSessions.length > 0 ? (
-            filteredSessions.map((session) => {
+            sessionFeed.visibleItems.map((session) => {
               const status = session.derivedStatus;
               const statusMeta = getStatusMeta(session, status);
               const userPresentation = resolveUserPresentation(
@@ -576,3 +581,5 @@ export default function SessionsView({
     </div>
   );
 }
+
+export default React.memo(SessionsView);

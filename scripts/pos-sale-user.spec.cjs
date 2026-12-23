@@ -50,7 +50,7 @@ test('POS exige responsable por venta, lo conserva por carrito y lo muestra en e
   await expect(picker.locator('summary')).toContainText(seller);
   await expect(picker).toHaveJSProperty('open', false);
   await expect.poll(() => page.evaluate(() => {
-    const snapshot = JSON.parse(localStorage.getItem('party_pos_snapshot_v1'));
+    const snapshot = JSON.parse(localStorage.getItem('party_pos_demo_snapshot_v1'));
     return snapshot.posCarts.find((cart) => cart.id === snapshot.activePosCartId).selectedUserId;
   })).toBe(sellerId);
   await picker.locator('summary').click();

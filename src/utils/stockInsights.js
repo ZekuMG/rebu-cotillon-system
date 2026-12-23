@@ -19,8 +19,11 @@ export const getRangeDays = (range = {}, firstSaleDate = null) => {
 const isActiveProduct = (product) =>
   product && product.is_active !== false && !product.isTest && !isTestRecord(product);
 
+export const getActiveStockProducts = inventory => inventory.filter(isActiveProduct);
+
 export const buildStockInsights = ({
   inventory = [],
+  activeProducts = getActiveStockProducts(inventory),
   productStats = [],
   rangeDays = 0,
   restockDays = DEFAULT_RESTOCK_DAYS,
@@ -29,7 +32,7 @@ export const buildStockInsights = ({
   const coverage = [];
   const unsold = [];
 
-  inventory.filter(isActiveProduct).forEach((product) => {
+  activeProducts.forEach((product) => {
     const key = String(product.id);
     const sold = soldByKey.get(key);
     const stock = Math.max(0, toNumber(product.stock));

@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AI_IMAGE_PROMPT_LIMIT,
   AI_IMAGE_REFERENCE_LIMIT,
   buildAiImageRequest,
+  getAiImageRequestError,
 } from '../src/utils/aiImageStudio.js';
 import {
   APP_PERMISSION_GROUPS,
@@ -36,6 +38,19 @@ test('la solicitud normaliza generación y dimensiones permitidas', () => {
     height: 768,
     images: [],
   });
+});
+
+test('el formulario y el envío validan la misma instrucción sin espacios en los extremos', () => {
+  for (const prompt of [' ab ', 'x'.repeat(AI_IMAGE_PROMPT_LIMIT + 1)]) {
+    const error = getAiImageRequestError({ prompt });
+    assert.equal(error.field, 'prompt');
+    assert.throws(() => buildAiImageRequest({ prompt }), { message: error.message });
+  }
+  for (const prompt of [' abc ', 'x'.repeat(AI_IMAGE_PROMPT_LIMIT)]) {
+    assert.equal(getAiImageRequestError({ prompt }), null);
+    assert.equal(buildAiImageRequest({ prompt }).prompt, prompt.trim());
+  }
+  assert.equal(getAiImageRequestError({ mode: 'edit', prompt: 'abc' }).field, 'references');
 });
 
 test('una edición exige referencias y respeta el máximo', () => {

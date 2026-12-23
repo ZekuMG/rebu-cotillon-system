@@ -21,7 +21,9 @@ import {
   buildMoneySplit,
   describeChange,
   describeProfitChange,
+  describeSalesScope,
   formatMoneyShort,
+  formatSalesCount,
   getPreviousLabel,
 } from '../../utils/metricsStory';
 
@@ -71,7 +73,7 @@ const getTaskRowInfo = (task, row, canViewProfit) => {
         ? `${formatQuantityForType(item.stock, item.type)} · ${formatMoneyShort(item.capital)} parados`
         : formatQuantityForType(item.stock, item.type);
     case 'expiring':
-      if (item.daysUntil < 0) return `venció hace ${formatNumber(Math.abs(item.daysUntil))} días`;
+      if (item.daysUntil < 0) return `venció hace ${formatNumber(Math.abs(item.daysUntil))} ${item.daysUntil === -1 ? 'día' : 'días'}`;
       if (item.daysUntil === 0) return 'vence hoy';
       return `vence en ${formatNumber(item.daysUntil)} ${item.daysUntil === 1 ? 'día' : 'días'}`;
     default:
@@ -134,6 +136,7 @@ const TaskList = ({ tasks, canViewProfit, sectionLabels, onOpenSection }) => {
 
 export default function MetricsSummaryStory({
   metrics,
+  filters = {},
   inventory,
   canViewProfit,
   isHistoryLoading,
@@ -144,12 +147,15 @@ export default function MetricsSummaryStory({
   businessResultNode,
   isSalesSubset = false,
 }) {
-  const [openCard, setOpenCard] = useState('tasks');
+  const [selectedCard, setOpenCard] = useState('tasks');
   const stats = metrics.current.stats;
   const business = stats.business;
   const revenue = Number(stats.revenue || 0);
+  const isVoidedOrDeleted = filters.status === 'voided' || filters.status === 'deleted';
+  const salesCount = formatSalesCount(stats.salesCount, filters.status);
   const previousLabel = getPreviousLabel(metrics.rangeDays || 1);
-  const salesChange = describeChange(metrics.changes.revenue, previousLabel);
+  const change = describeChange(metrics.changes.revenue, previousLabel);
+  const salesChange = isVoidedOrDeleted && change ? { ...change, tone: 'neutral' } : change;
   const profitChange = describeProfitChange(
     business.businessProfit,
     metrics.previous?.stats?.business?.businessProfit,
@@ -178,26 +184,36 @@ export default function MetricsSummaryStory({
   const subsetMarginPer100 = business.collected > 0 ? Math.round((business.grossMargin / business.collected) * 100) : 0;
   const profitPer100 = split ? Math.round(split.profitPer100) : 0;
   const untypedTask = tasks.find((task) => task.key === 'untypedExpenses');
-  const firstAlert = tasks.find((task) => task.key !== 'untypedExpenses') || null;
+  const urgentCount = tasks.filter((task) => task.tone === 'danger').length;
+  const taskPreview = selectedCard === 'tasks' ? null : tasks[0];
   const visibleHighlights = highlights.filter((item) => sectionLabels[item.section]);
 
+  const salesCard = {
+    id: 'sales',
+    question: filters.status === 'voided' ? '¿Cuánto se anuló?' : filters.status === 'deleted' ? '¿Cuánto se eliminó?' : '¿Cuánto vendí?',
+    icon: ShoppingBag,
+    value: formatMoneyShort(revenue),
+    sub: `${salesCount} · ${formatMoneyShort(stats.averageTicket)} en promedio`,
+    change: salesChange,
+  };
+  const tasksCard = {
+    id: 'tasks',
+    question: '¿Qué hago ahora?',
+    icon: ListChecks,
+    value: tasks.length ? `${formatNumber(tasks.length)} ${tasks.length === 1 ? 'tarea' : 'tareas'}` : 'Nada urgente',
+    sub: taskPreview?.title || (urgentCount ? `${formatNumber(urgentCount)} ${urgentCount === 1 ? 'urgente' : 'urgentes'}` : ''),
+    alertTone: taskPreview?.tone || (urgentCount ? 'danger' : null),
+  };
   const cards = canViewProfit
     ? [
-        {
-          id: 'sales',
-          question: '¿Cuánto vendí?',
-          icon: ShoppingBag,
-          value: formatMoneyShort(revenue),
-          sub: `${formatNumber(stats.salesCount)} ventas · ${formatMoneyShort(stats.averageTicket)} cada una en promedio`,
-          change: salesChange,
-        },
+        salesCard,
         isSalesSubset ? {
           id: 'profit',
-          question: '¿Cuánto dejó?',
+          question: isVoidedOrDeleted ? 'Margen de referencia' : '¿Cuánto dejó?',
           icon: HandCoins,
           value: formatMoneyShort(business.grossMargin),
-          tone: business.grossMargin >= 0 ? 'is-positive' : 'is-negative',
-          sub: `De cada $100 vendidos quedan $${formatNumber(subsetMarginPer100)} antes de gastos`,
+          tone: isVoidedOrDeleted ? '' : business.grossMargin >= 0 ? 'is-positive' : 'is-negative',
+          sub: isVoidedOrDeleted ? 'Importe menos costo de mercadería' : `De cada $100 vendidos quedan $${formatNumber(subsetMarginPer100)} antes de gastos`,
         } : {
           id: 'profit',
           question: '¿Cuánto gané?',
@@ -211,29 +227,16 @@ export default function MetricsSummaryStory({
         },
         {
           id: 'money',
-          question: '¿A dónde fue la plata?',
+          question: isVoidedOrDeleted ? 'Costo y margen' : '¿A dónde fue la plata?',
           icon: PieIcon,
           value: split ? <MoneyBar split={split} compact /> : '—',
           sub: split ? split.parts.map((part) => `${part.short} $${formatNumber(Math.round(part.per100))}`).join(' · ') : 'Sin ventas en el período',
-          subTitle: 'de cada $100 vendidos',
+          subTitle: isVoidedOrDeleted ? 'por cada $100 del total' : 'de cada $100 vendidos',
         },
-        {
-          id: 'tasks',
-          question: '¿Qué hago ahora?',
-          icon: ListChecks,
-          value: tasks.length ? `${formatNumber(tasks.length)} ${tasks.length === 1 ? 'tarea' : 'tareas'}` : 'Nada urgente',
-          sub: tasks[0]?.title || 'Todo en orden por ahora',
-        },
+        tasksCard,
       ]
     : [
-        {
-          id: 'sales',
-          question: '¿Cuánto vendí?',
-          icon: ShoppingBag,
-          value: formatMoneyShort(revenue),
-          sub: `${formatNumber(stats.salesCount)} ventas · ${formatMoneyShort(stats.averageTicket)} cada una en promedio`,
-          change: salesChange,
-        },
+        salesCard,
         {
           id: 'star',
           question: '¿Qué se vende más?',
@@ -249,20 +252,17 @@ export default function MetricsSummaryStory({
           value: hourlyPeak?.salesCount ? hourlyPeak.label : '—',
           sub: highlights.find((item) => item.key === 'bestDay') ? `Mejor día: ${highlights.find((item) => item.key === 'bestDay').value}` : 'Sin ventas',
         },
-        {
-          id: 'tasks',
-          question: '¿Qué hago ahora?',
-          icon: ListChecks,
-          value: tasks.length ? `${formatNumber(tasks.length)} ${tasks.length === 1 ? 'tarea' : 'tareas'}` : 'Nada urgente',
-          sub: tasks[0]?.title || 'Todo en orden por ahora',
-        },
+        tasksCard,
       ];
+
+  const openCard = cards.some((card) => card.id === selectedCard) ? selectedCard : 'tasks';
+  if (openCard !== selectedCard) setOpenCard(openCard);
 
   const renderExplanation = () => {
     if (openCard === 'tasks') {
       return (
         <>
-          <h3>Para hacer, de lo más urgente a lo menos <small>Tocá cada una para ver la lista y por qué</small></h3>
+          <h3>Tareas por prioridad</h3>
           {isHistoryLoading
             ? <p className="metrics-story-muted">Las tareas aparecen cuando terminen de cargar todas las ventas.</p>
             : <TaskList tasks={tasks} canViewProfit={canViewProfit} sectionLabels={sectionLabels} onOpenSection={onOpenSection} />}
@@ -273,17 +273,17 @@ export default function MetricsSummaryStory({
       const previousRevenue = Number(metrics.previous?.stats?.revenue || 0);
       return (
         <>
-          <h3>Cómo se calcula lo vendido</h3>
-          <p>Es la suma de todas las ventas entre <strong>{periodLabel}</strong>, sin las anuladas ni las de prueba.</p>
+          <h3>Cómo se calcula el total</h3>
+          <p>Para el período <strong>{periodLabel}</strong> se suman {describeSalesScope(filters)}.</p>
           <div className="metrics-story-math">
-            <span><small>Vendido</small><strong>{formatCurrency(revenue)}</strong></span>
+            <span><small>Total</small><strong>{formatCurrency(revenue)}</strong></span>
             <b>÷</b>
             <span><small>Ventas</small><strong>{formatNumber(stats.salesCount)}</strong></span>
             <b>=</b>
             <span className="is-key"><small>Promedio por venta</small><strong>{formatCurrency(stats.averageTicket)}</strong></span>
           </div>
           {metrics.canComparePreviousRange && (
-            <p>En {previousLabel} se vendieron <strong>{formatCurrency(previousRevenue)}</strong>{salesChange ? <>: ahora es <strong>{salesChange.text}</strong>.</> : '.'}</p>
+            <p>En {previousLabel} el total fue de <strong>{formatCurrency(previousRevenue)}</strong>{salesChange ? <>, ahora es <strong>{salesChange.text}</strong>.</> : '.'}</p>
           )}
           {sectionLabels.sales && (
             <button type="button" className="metrics-story-link" onClick={() => onOpenSection('sales')}>
@@ -294,6 +294,14 @@ export default function MetricsSummaryStory({
       );
     }
     if (openCard === 'profit') {
+      if (isVoidedOrDeleted) {
+        return (
+          <>
+            <h3>Margen de referencia</h3>
+            <p>Al importe de estas operaciones se le resta el costo de la mercadería. El resultado queda fuera de la ganancia del negocio.</p>
+          </>
+        );
+      }
       return (
         <>
           <h3>Cómo se calcula la ganancia</h3>
@@ -313,7 +321,7 @@ export default function MetricsSummaryStory({
     if (openCard === 'money' && split) {
       return (
         <>
-          <h3>De cada $100 que vendiste, a dónde fueron</h3>
+          <h3>{isVoidedOrDeleted ? 'Costo y margen por cada $100 del total' : 'De cada $100 que vendiste, a dónde fueron'}</h3>
           <ul className="metrics-story-split">
             {split.parts.map((part) => (
               <li key={part.key}>
@@ -325,7 +333,7 @@ export default function MetricsSummaryStory({
               </li>
             ))}
           </ul>
-          {isSalesSubset && <p className="metrics-story-muted">Con el filtro activo solo se separa lo que costó la mercadería y lo que dejó: los gastos son de todo el negocio.</p>}
+          {isSalesSubset && !isVoidedOrDeleted && <p className="metrics-story-muted">El cálculo usa solo el costo y el margen de la selección. Los gastos corresponden a todo el negocio.</p>}
           {split.shortfallPer100 > 0 && (
             <p className="metrics-story-caution">Los gastos superaron lo que dejó la venta: faltaron <strong>${formatNumber(Math.round(split.shortfallPer100))}</strong> por cada $100 ({formatMoneyShort(business.businessProfit)} en total).</p>
           )}
@@ -381,12 +389,15 @@ export default function MetricsSummaryStory({
         ) : (
           <>
             <h2>
-              Vendiste <mark>{formatMoneyShort(revenue)}</mark> en {formatNumber(stats.salesCount)} ventas
+              {isVoidedOrDeleted
+                ? <>{salesCount} por <mark>{formatMoneyShort(revenue)}</mark></>
+                : <>Vendiste <mark>{formatMoneyShort(revenue)}</mark> en {salesCount}</>}
               {salesChange && <>, <span className={`is-${salesChange.tone}`}>{salesChange.text}</span></>}.
             </h2>
-            {canViewProfit && isSalesSubset && (
+            {isVoidedOrDeleted && <p>Estas operaciones están excluidas del total de ventas habitual.</p>}
+            {canViewProfit && isSalesSubset && !isVoidedOrDeleted && (
               <p>
-                Con este filtro, lo vendido dejó un margen de <mark className="is-positive">{formatMoneyShort(business.grossMargin)}</mark> antes de gastos. Los gastos son de todo el negocio: para ver la ganancia, quitá el filtro.
+                El margen antes de gastos es de <mark className="is-positive">{formatMoneyShort(business.grossMargin)}</mark>. Quitá los filtros de ventas para ver la ganancia del negocio.
               </p>
             )}
             {canViewProfit && !isSalesSubset && (
@@ -396,11 +407,6 @@ export default function MetricsSummaryStory({
                   : <>Te quedó una ganancia de <mark className="is-positive">{formatMoneyShort(business.businessProfit)}</mark> después de mercadería, sueldos y gastos.</>}
                 {business.withdrawals > 0 && <> Aparte salieron {formatMoneyShort(business.withdrawals)} en retiros y préstamos.</>}
                 {untypedTask && <span className="metrics-story-caution-inline"> Ojo: hay {formatMoneyShort(business.byType.other)} en gastos sin tipo y la cuenta puede no ser exacta.</span>}
-              </p>
-            )}
-            {firstAlert && (
-              <p className={`metrics-story-alert is-${firstAlert.tone}`}>
-                <button type="button" onClick={() => setOpenCard('tasks')}>{firstAlert.title} <ArrowRight size={13} aria-hidden="true" /></button>
               </p>
             )}
           </>
@@ -416,22 +422,26 @@ export default function MetricsSummaryStory({
               key={card.id}
               type="button"
               role="tab"
+              id={`metrics-story-tab-${card.id}`}
+              aria-controls="metrics-story-detail"
               aria-selected={isOpen}
               className={`metrics-story-card ${isOpen ? 'is-open' : ''}`}
               onClick={() => setOpenCard(card.id)}
             >
-              <span className="metrics-story-card-q"><Icon size={15} aria-hidden="true" />{card.question}</span>
+              <span className="metrics-story-card-q w-full">
+                <Icon size={15} aria-hidden="true" />{card.question}
+                <ChevronDown className="ml-auto shrink-0" size={15} aria-hidden="true" />
+              </span>
               <strong className={`${card.tone || ''} ${card.isText ? 'is-text' : ''}`} title={typeof card.value === 'string' ? card.value : undefined}>{card.value}</strong>
               {card.subTitle && <small className="metrics-story-card-subtitle">{card.subTitle}</small>}
-              <small>{card.sub}</small>
+              {card.sub && <small className={card.alertTone ? `metrics-story-alert is-${card.alertTone}` : undefined}>{card.sub}</small>}
               <ChangeChip change={card.change} />
-              <em>{isOpen ? 'Abierto abajo' : 'Tocá para ver cómo'} <ChevronDown size={12} aria-hidden="true" /></em>
             </button>
           );
         })}
       </div>
 
-      <section className="metrics-story-explain" role="tabpanel">
+      <section className="metrics-story-explain" role="tabpanel" id="metrics-story-detail" aria-labelledby={`metrics-story-tab-${openCard}`}>
         {renderExplanation()}
       </section>
 

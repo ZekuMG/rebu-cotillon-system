@@ -52,7 +52,16 @@ import {
   LOW_STOCK_GRAMS,
   LOW_STOCK_UNITS,
 } from '../utils/metricQuantities';
-import { UNCATEGORIZED_LABEL } from '../utils/salesMetricsCore';
+import { getTransactionDate, normalizeText as normalizeMetricText } from '../utils/salesMetricsCore';
+import useCatalogQuery, { createCatalogQuery } from '../hooks/useCatalogQuery';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
+import { getSearchTerms } from '../utils/searchText';
+import {
+  createMetricCatalog,
+  createMetricProductLookup,
+  getProductTypeLabel,
+  prepareMetricProductLookup,
+} from '../utils/metricProductLookup';
 import { EXPENSE_TYPE_META } from '../utils/expenseTypes';
 
 const COLORS = ['#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#f97316', '#64748b'];
@@ -119,29 +128,6 @@ const formatPieCenterValue = (value, valueType) => {
   return `$${formatNumber(Math.round(amount))}`;
 };
 
-const normalizeMetricText = (value) => String(value || '')
-  .normalize('NFD')
-  .replace(/[\u0300-\u036f]/g, '')
-  .trim()
-  .toLowerCase();
-
-const parseMetricDate = (record = {}) => {
-  const rawDate = record.createdAt || record.created_at || record.sortDate || record.date || '';
-  const rawTime = record.time || record.timestamp || '';
-  const directDate = rawDate ? new Date(rawDate) : null;
-  if (directDate && !Number.isNaN(directDate.getTime())) return directDate;
-
-  const match = String(rawDate || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
-  if (match) {
-    const [, day, month, year] = match;
-    const fullYear = year.length === 2 ? `20${year}` : year;
-    const parsed = new Date(`${fullYear}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T${rawTime || '00:00'}`);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
-  }
-
-  return null;
-};
-
 const getMetricUserLabel = (record = {}) =>
   record.user || record.user_name || record.userName || record.userId || record.user_id || 'Sistema';
 
@@ -202,9 +188,10 @@ const calculatePercentageChange = (current, previous) => {
   return ((currentValue - previousValue) / Math.abs(previousValue)) * 100;
 };
 
+const comparisonDateFormat = new Intl.DateTimeFormat('es-AR', { day: '2-digit', month: '2-digit', year: '2-digit' });
 const formatComparisonDate = (date) =>
   date instanceof Date && !Number.isNaN(date.getTime())
-    ? date.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: '2-digit' })
+    ? comparisonDateFormat.format(date)
     : '';
 
 const formatComparisonRange = (range) => {
@@ -260,11 +247,12 @@ const SECTION_GROUPS = [
   { id: 'team', label: 'Equipo' },
 ];
 
-const SelectField = ({ label, value, onChange, children, className = '' }) => (
-  <label className={`flex min-w-0 flex-col gap-0.5 ${className}`}>
+const SelectField = ({ label, value, onChange, children, title }) => (
+  <label className="flex min-w-0 flex-1 flex-col gap-0.5">
     <span className="text-[9px] font-black uppercase tracking-[0.1em] text-slate-400">{label}</span>
     <select
       name={`metrics-${normalizeMetricText(label).replace(/\s+/g, '-')}`}
+      title={title}
       autoComplete="off"
       value={value}
       onChange={(event) => onChange(event.target.value)}
@@ -314,7 +302,6 @@ const ModernChangeBadge = ({ change, invert = false }) => {
 const COST_BASIS_META = {
   real: {
     label: 'Real',
-    className: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   },
   estimated: {
     label: 'Estimado',
@@ -328,8 +315,9 @@ const COST_BASIS_META = {
 
 const CostBasisBadge = ({ status }) => {
   const meta = COST_BASIS_META[status] || COST_BASIS_META.missing;
+  if (status === 'real') return <span className="text-[11px] font-semibold text-slate-500">{meta.label}</span>;
   return (
-    <span className={`inline-flex h-5 items-center rounded-full border px-2 text-[9px] font-black uppercase leading-none ${meta.className}`}>
+    <span className={`inline-flex h-5 items-center whitespace-nowrap rounded-full border px-2 text-[9px] font-black uppercase leading-none ${meta.className}`}>
       {meta.label}
     </span>
   );
@@ -339,11 +327,6 @@ const SOLD_COST_COLUMNS = [
   { key: 'cost', label: 'Costo vendido', align: 'right', render: (row) => <FancyPrice amount={row.cost} /> },
   { key: 'costStatus', label: 'Base', align: 'right', render: (row) => <CostBasisBadge status={row.costStatus} /> },
 ];
-
-const PRODUCT_LOOKUP_LIMIT = 60;
-const PRODUCT_LOOKUP_SALE_PRICE_FIELDS = ['price', 'newPrice', 'new_price', 'unitPrice', 'unit_price'];
-const PRODUCT_LOOKUP_COST_FIELDS = ['purchasePrice', 'purchase_price', 'cost', 'unitCost', 'unit_cost', 'costPrice', 'cost_price'];
-const PRODUCT_LOOKUP_STOCK_FIELDS = ['stock', 'quantity', 'qty'];
 
 const PRODUCT_LOOKUP_COST_COLUMNS = [
   {
@@ -363,7 +346,7 @@ const PRODUCT_LOOKUP_COST_COLUMNS = [
     render: (row) => (
       row.lookupOnly
         ? (
-          <span className="inline-flex h-5 items-center rounded-full border border-slate-200 bg-slate-50 px-2 text-[9px] font-black uppercase leading-none text-slate-500">
+          <span className="text-[11px] font-semibold text-slate-500">
             Inventario
           </span>
         )
@@ -371,114 +354,6 @@ const PRODUCT_LOOKUP_COST_COLUMNS = [
     ),
   },
 ];
-
-const splitProductLookupTerms = (value) => normalizeMetricText(value).split(/\s+/).filter(Boolean);
-
-const getFirstFiniteProductNumber = (source = {}, fields = []) => {
-  for (const field of fields) {
-    const rawValue = source?.[field];
-    if (rawValue === undefined || rawValue === null || rawValue === '') continue;
-    const value = Number(rawValue);
-    if (Number.isFinite(value)) return value;
-  }
-  return null;
-};
-
-const getInventoryProductName = (product = {}) =>
-  String(product.title || product.name || product.product_title || 'Producto sin nombre').trim();
-
-const getInventoryProductKey = (product = {}) => {
-  if (product.id !== undefined && product.id !== null) return String(product.id);
-  return normalizeMetricText(getInventoryProductName(product));
-};
-
-const getInventoryProductCategories = (product = {}) => {
-  const categorySource = Array.isArray(product.categories) && product.categories.length
-    ? product.categories
-    : Array.isArray(product.category)
-      ? product.category
-      : String(product.category || '').split(',');
-  const categories = categorySource.map((category) => String(category || '').trim()).filter(Boolean);
-  return categories.length ? categories : [UNCATEGORIZED_LABEL];
-};
-
-const getInventoryProductType = (product = {}) => (
-  String(product.product_type || product.productType || '').toLowerCase() === 'weight'
-    ? 'weight'
-    : 'quantity'
-);
-
-const getProductTypeLabel = (type) => (type === 'weight' ? 'Por peso' : 'Por unidad');
-
-const getInventoryProductSnapshot = (product = {}) => {
-  const categories = getInventoryProductCategories(product);
-  const type = getInventoryProductType(product);
-  return {
-    productKey: getInventoryProductKey(product),
-    name: getInventoryProductName(product),
-    category: categories.join(', '),
-    categories,
-    type,
-    typeLabel: getProductTypeLabel(type),
-    salePrice: getFirstFiniteProductNumber(product, PRODUCT_LOOKUP_SALE_PRICE_FIELDS),
-    purchasePrice: getFirstFiniteProductNumber(product, PRODUCT_LOOKUP_COST_FIELDS),
-    stock: getFirstFiniteProductNumber(product, PRODUCT_LOOKUP_STOCK_FIELDS),
-    inventoryProduct: product,
-  };
-};
-
-const getMetricProductLookupKey = (row = {}) => String(row.productKey || row.key || normalizeMetricText(row.name));
-
-const getProductLookupSearchText = (source = {}) => {
-  const product = source.inventoryProduct || source;
-  const categories = source.categories || getInventoryProductCategories(product);
-  return normalizeMetricText([
-    source.name,
-    product.title,
-    product.name,
-    product.product_title,
-    product.barcode,
-    product.barCode,
-    product.code,
-    product.sku,
-    product.internalCode,
-    product.internal_code,
-    product.category,
-    ...(Array.isArray(categories) ? categories : []),
-  ].join(' '));
-};
-
-const matchesProductLookupTerms = (source, terms = []) => {
-  if (!terms.length) return true;
-  const searchText = getProductLookupSearchText(source);
-  return terms.every((term) => searchText.includes(term));
-};
-
-const buildInventoryLookupRow = (product) => {
-  const snapshot = getInventoryProductSnapshot(product);
-  return {
-    ...snapshot,
-    key: `inventory:${snapshot.productKey}`,
-    qty: 0,
-    revenue: 0,
-    cost: 0,
-    profit: 0,
-    costStatus: 'missing',
-    lookupOnly: true,
-    hasSales: false,
-  };
-};
-
-const productMatchesInventoryFilters = (product, filters = {}) => {
-  const productKey = getInventoryProductKey(product);
-  const categories = getInventoryProductCategories(product);
-  const type = getInventoryProductType(product);
-  return (
-    (!filters.product || productKey === filters.product) &&
-    (!filters.category || categories.includes(filters.category)) &&
-    (filters.productType === 'all' || type === filters.productType)
-  );
-};
 
 const ModernHealthCard = ({ label, value, detail, change, tone = 'slate', hidden = false, invertChange = false }) => (
   <article className={`metrics-modern-kpi metrics-modern-kpi-${tone}`}>
@@ -592,10 +467,8 @@ const MetricCard = ({ label, value, sublabel, change, tone = 'slate', hidden = f
   );
 };
 
-// Nombre largo cortado con … y completo al pasar el mouse: si no, empuja la columna de
-// cantidad fuera de la tabla (pasaba en Sin stock / Bajo stock).
-const ProductNameCell = ({ name }) => (
-  <span className="block max-w-[240px] truncate" title={name}>{name}</span>
+const TableText = ({ children, className = '' }) => (
+  <span className={`line-clamp-2 leading-[16px] [overflow-wrap:anywhere] ${className}`}>{children}</span>
 );
 
 const signedTone = (value) => (Number(value || 0) >= 0 ? 'is-positive' : 'is-negative');
@@ -655,7 +528,7 @@ const EmptyState = ({ text = 'Sin datos para estos filtros.' }) => (
   </div>
 );
 
-const useMeasuredWidth = () => {
+const useMeasuredWidth = (retainWidth = false) => {
   const frameRef = useRef(null);
   const [width, setWidth] = useState(0);
 
@@ -663,8 +536,11 @@ const useMeasuredWidth = () => {
     const node = frameRef.current;
     if (!node) return undefined;
 
-    const updateWidth = () => {
-      const nextWidth = Math.floor(node.getBoundingClientRect().width || 0);
+    const updateWidth = (entries) => {
+      const nextWidth = Math.floor(entries?.[0]?.contentRect.width ?? node.getBoundingClientRect().width);
+      // Solo el resumen sin animaciones puede conservar su tamaño al ocultarse.
+      // Al volver, ResizeObserver ajusta el ancho si la ventana cambió.
+      if (retainWidth && !nextWidth) return;
       setWidth((current) => (Math.abs(current - nextWidth) > 1 ? nextWidth : current));
     };
 
@@ -678,17 +554,17 @@ const useMeasuredWidth = () => {
     const observer = new ResizeObserver(updateWidth);
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [retainWidth]);
 
   return [frameRef, width];
 };
 
-const ChartFrame = ({ height = 300, children }) => {
-  const [frameRef, width] = useMeasuredWidth();
+const ChartFrame = ({ height = 300, children, retainWidth = false }) => {
+  const [frameRef, width] = useMeasuredWidth(retainWidth);
 
   return (
     <div ref={frameRef} className="min-w-0 overflow-hidden" style={{ width: '100%', minWidth: 1, height, minHeight: height }}>
-      {width > 8 ? children : (
+      {width > 8 ? (retainWidth ? React.cloneElement(children, { width, height }) : children) : (
         <div className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-400">
           Preparando gráfico…
         </div>
@@ -757,10 +633,10 @@ const HourlyChartTooltip = ({ active, payload, label }) => {
   );
 };
 
-const Table = ({ columns, rows, emptyText, onRowClick, isRowSelected }) => (
+const Table = ({ columns, rows, emptyText, onRowClick, isRowSelected, scrollRef, onScroll }) => (
   <div className="overflow-hidden rounded-lg border border-slate-200">
-    <div className="custom-scrollbar max-h-[340px] overflow-auto">
-      <table className="w-full min-w-[560px] text-left text-xs">
+    <div ref={scrollRef} onScroll={onScroll} className="custom-scrollbar max-h-[340px] overflow-auto">
+      <table className={`w-full text-left text-xs ${columns.length > 2 ? 'min-w-[560px]' : ''}`}>
         <thead className="sticky top-0 z-10 bg-slate-50 text-[10px] uppercase tracking-[0.12em] text-slate-400">
           <tr>
             {columns.map((column) => (
@@ -799,7 +675,7 @@ const Table = ({ columns, rows, emptyText, onRowClick, isRowSelected }) => (
                   >
                     {column.render ? column.render(row, index) : (
                       typeof row[column.key] === 'string'
-                        ? <span className="block max-w-[220px] truncate">{row[column.key]}</span>
+                        ? <TableText>{row[column.key]}</TableText>
                         : row[column.key]
                     )}
                   </td>
@@ -825,7 +701,7 @@ const StatStrip = ({ items = [] }) => (
               className={`metrics-stat-cell border-slate-200 px-3 py-2 ${item.tone || 'text-slate-700'}`}
             >
         <p className="text-[9px] font-black uppercase tracking-[0.12em] opacity-70">{item.label}</p>
-        <div className="mt-1 truncate text-base font-black">{item.value}</div>
+        <div className="mt-1 line-clamp-2 text-base font-black leading-tight [overflow-wrap:anywhere]">{item.value}</div>
         {item.sub && <p className="mt-0.5 truncate text-[10px] font-semibold opacity-70">{item.sub}</p>}
       </div>
     ))}
@@ -836,7 +712,7 @@ const AreaMetricPanel = ({ data = [], areas = [], height = 280, yFormatter = (va
   data.length ? (
     <ChartFrame height={height}>
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data}>
+        <AreaChart data={data} margin={{ top: 5, right: 20, bottom: 5, left: 5 }}>
           <defs>
             {areas.map((area) => (
               <linearGradient key={area.key} id={`area-${area.key}`} x1="0" y1="0" x2="0" y2="1">
@@ -969,7 +845,7 @@ const PieMetricPanel = ({
             <div className="metrics-pie-center" aria-live="polite">
               <span title={focusEntry?.[nameKey]}>{focusEntry?.[nameKey] || totalLabel}</span>
               <strong title={formatPieValue(centerValue, valueType)}>{formatPieCenterValue(centerValue, valueType)}</strong>
-              <small>{focusEntry ? `${formatNumber(centerPercent, 1)}% del total` : `${formatNumber(normalizedData.length)} grupos`}</small>
+              <small>{focusEntry ? `${formatNumber(centerPercent, 1)}% del total` : normalizedData.length === 1 ? '1 grupo' : `${formatNumber(normalizedData.length)} grupos`}</small>
             </div>
           </>
         ) : (
@@ -1000,7 +876,7 @@ const PieMetricPanel = ({
               <span className="metrics-pie-legend-dot" style={{ backgroundColor: entry.__pieColor }} />
               <span className="metrics-pie-legend-copy">
                 <strong title={entryName}>{entryName}</strong>
-                <small>{getSecondaryText?.(entry) || `${formatNumber(percent, 1)}% del total`}</small>
+                {getSecondaryText && <small>{getSecondaryText(entry)}</small>}
               </span>
               <span className="metrics-pie-legend-value">
                 <strong>{formatPieValue(entry.__pieValue, valueType)}</strong>
@@ -1090,30 +966,221 @@ const buildCsvRows = ({ metrics, canViewProfit, canViewUsers, canViewClients }) 
   return rows;
 };
 
-export default function MetricsView({
-  transactions = [],
-  expenses = [],
-  pastClosures = [],
-  inventory = [],
-  members = [],
-  budgets = [],
-  orders = [],
-  dailyLogs = [],
+const EMPTY_ROWS = [];
+
+// Mantener el texto al cambiar de sección sin actualizar los gráficos al escribir.
+const MetricProductPanel = React.memo(function MetricProductPanel({ queryStore, catalog, lookup, ranking, filters, canViewProfit }) {
+  const [productLookupQuery, setProductLookupQuery] = useCatalogQuery(queryStore);
+  const terms = useMemo(() => getSearchTerms(productLookupQuery), [productLookupQuery]);
+  const hasProductLookup = terms.length > 0;
+  const productLookupRows = useMemo(
+    () => terms.length ? lookup.search(terms, filters) : ranking.map(catalog.soldRow),
+    [terms, lookup, filters, ranking, catalog],
+  );
+  const selectedProductLookup = productLookupRows[0];
+  const resetKey = useMemo(() => [productLookupQuery, filters], [productLookupQuery, filters]);
+  const { visibleItems, scrollRef, handleScroll } = useIncrementalFeed(productLookupRows, {
+    // Cada resultado incluye dos líneas. Completar el resto al desplazarse
+    // o si la tabla de 340 px todavía no permite hacer scroll.
+    batchSize: 7, threshold: 200, resetKey,
+  });
+  const productLookupResultLabel = productLookupRows.length === 1
+    ? '1 resultado'
+    : `${formatNumber(productLookupRows.length)} resultados`;
+
+  return (
+    <Panel
+      title={hasProductLookup ? 'Consulta de productos' : 'Ranking de productos'}
+      icon={ShoppingBag}
+      action={(
+        <label className="relative block w-[180px] sm:w-[260px]">
+          <Search size={14} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+          <input
+            name="metrics-product-search"
+            autoComplete="off"
+            type="search"
+            value={productLookupQuery}
+            onChange={(event) => setProductLookupQuery(event.target.value)}
+            placeholder="Buscar producto…"
+            aria-label="Buscar producto por nombre"
+            className="h-8 w-full rounded-md border border-slate-200 bg-slate-50 pl-7 pr-2 text-[11px] font-bold text-slate-700 outline-none transition placeholder:text-slate-400 focus-visible:border-fuchsia-300 focus-visible:bg-white focus-visible:ring-2 focus-visible:ring-fuchsia-100"
+          />
+        </label>
+      )}
+    >
+      {hasProductLookup && (
+        <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="min-w-0 truncate text-[11px] font-black text-slate-700">
+              {selectedProductLookup ? selectedProductLookup.name : 'Sin coincidencias'}
+            </p>
+            <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-black text-slate-500">
+              {productLookupResultLabel}
+            </span>
+          </div>
+          {selectedProductLookup ? (
+            <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Estado</span>
+                <strong className={`mt-1 block truncate text-[11px] ${selectedProductLookup.lookupOnly ? 'text-slate-500' : 'text-emerald-700'}`}>
+                  {selectedProductLookup.lookupOnly ? 'Sin ventas' : 'Con ventas'}
+                </strong>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Categoría</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700" title={selectedProductLookup.category}>
+                  {selectedProductLookup.category || '-'}
+                </strong>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Stock</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                  {Number.isFinite(selectedProductLookup.stock) ? formatQuantityForType(selectedProductLookup.stock, selectedProductLookup.type) : '-'}
+                </strong>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Tipo</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                  {selectedProductLookup.typeLabel || getProductTypeLabel(selectedProductLookup.type)}
+                </strong>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Precio</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                  {Number.isFinite(selectedProductLookup.salePrice) ? <FancyPrice amount={selectedProductLookup.salePrice} /> : '-'}
+                </strong>
+              </div>
+              {canViewProfit && (
+                <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                  <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Costo inv.</span>
+                  <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                    {Number.isFinite(selectedProductLookup.purchasePrice) ? <FancyPrice amount={selectedProductLookup.purchasePrice} /> : '-'}
+                  </strong>
+                </div>
+              )}
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Vendido</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                  {formatQuantityForType(selectedProductLookup.qty, selectedProductLookup.type)}
+                </strong>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
+                <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Ingreso</span>
+                <strong className="mt-1 block truncate text-[11px] text-slate-700">
+                  <FancyPrice amount={selectedProductLookup.revenue} />
+                </strong>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-2 text-[11px] font-semibold text-slate-500">
+              No encontre productos con ese nombre en ventas ni inventario.
+            </p>
+          )}
+        </div>
+      )}
+      <Table
+        emptyText={hasProductLookup ? 'Sin productos encontrados.' : 'Sin productos vendidos.'}
+        columns={[
+          {
+            key: 'name',
+            label: 'Producto',
+            render: (row) => (
+              <div className="min-w-0">
+                <TableText className="font-black text-slate-800">{row.name}</TableText>
+                {row.lookupOnly ? (
+                  <span className="mt-0.5 block text-[10px] font-bold text-slate-400">Sin ventas en el período</span>
+                ) : row.category ? (
+                  <span className="mt-0.5 block text-[10px] font-bold text-slate-400 [overflow-wrap:anywhere]">{row.category}</span>
+                ) : null}
+              </div>
+            ),
+          },
+          { key: 'qty', label: 'Cantidad', align: 'right', render: (row) => formatQuantityForType(row.qty, row.type) },
+          { key: 'revenue', label: 'Ingreso', align: 'right', render: (row) => <FancyPrice amount={row.revenue} /> },
+          ...(canViewProfit ? PRODUCT_LOOKUP_COST_COLUMNS : []),
+        ]}
+        rows={visibleItems}
+        scrollRef={scrollRef}
+        onScroll={handleScroll}
+      />
+    </Panel>
+  );
+});
+
+// Al cambiar de pestaña solo cambian la actividad y el manejador de recarga.
+// Los filtros, las tablas y los gráficos dependen de los datos y permisos.
+const MetricsWorkspaceContext = React.createContext(null);
+
+function ProductLookupPreparation({ productLookup, metrics }) {
+  const { isActive } = React.useContext(MetricsWorkspaceContext);
+  useEffect(() => {
+    if (!isActive) return;
+    // La primera búsqueda tiene prioridad. Los filtros usan el tiempo libre
+    // restante en tandas cortas que se pueden interrumpir al salir.
+    return prepareMetricProductLookup({
+      prepareBatch: () => productLookup.prepareBatch() || metrics.prepareFilterBatch(),
+    });
+  }, [isActive, productLookup, metrics]);
+  return null;
+}
+
+function MetricsRefreshButton() {
+  const { onRefresh } = React.useContext(MetricsWorkspaceContext);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const handleRefresh = async () => {
+    if (!onRefresh) return;
+    setIsRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleRefresh}
+      disabled={!onRefresh || isRefreshing}
+      className="metrics-header-action inline-flex h-8 items-center gap-1.5 px-2.5 text-[11px] font-black text-slate-600 transition disabled:cursor-wait disabled:opacity-60"
+      title="Actualizar los datos"
+    >
+      <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} aria-hidden="true" />
+      Actualizar
+    </button>
+  );
+}
+
+export default function MetricsView({ isActive = true, onRefresh, ...props }) {
+  const workspace = useMemo(() => ({ isActive, onRefresh }), [isActive, onRefresh]);
+  return (
+    <MetricsWorkspaceContext.Provider value={workspace}>
+      <MetricsContent {...props} />
+    </MetricsWorkspaceContext.Provider>
+  );
+}
+
+const MetricsContent = React.memo(function MetricsContent({
+  transactions = EMPTY_ROWS,
+  expenses = EMPTY_ROWS,
+  pastClosures = EMPTY_ROWS,
+  inventory = EMPTY_ROWS,
+  members = EMPTY_ROWS,
+  budgets = EMPTY_ROWS,
+  orders = EMPTY_ROWS,
+  dailyLogs = EMPTY_ROWS,
   currentUser,
   isLoading: _isLoading = false,
   isHistoryLoading = false,
   isProfitSyncing: _isProfitSyncing = false,
   emptyStateMessage: _emptyStateMessage = '',
-  onRefresh,
-  isActive: _isActive = true,
 }) {
-  const [filters, setFilters] = useState(DEFAULT_FILTERS);
-  const [activeSection, setActiveSection] = useState('summary');
-  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedFilters, setFilters] = useState(DEFAULT_FILTERS);
+  const [selectedSection, setActiveSection] = useState('summary');
   const [showFilters, setShowFilters] = useState(false);
   const [summaryEvolutionMetrics, setSummaryEvolutionMetrics] = useState(['revenue']);
   const [pieSelections, setPieSelections] = useState({});
-  const [productLookupQuery, setProductLookupQuery] = useState('');
+  const [productQueryStore] = useState(createCatalogQuery);
   const contentScrollRef = useRef(null);
 
   const canViewProfit = hasPermission(currentUser, 'metrics.viewProfit');
@@ -1121,9 +1188,32 @@ export default function MetricsView({
   const canViewClients = hasPermission(currentUser, 'metrics.viewClients');
   const canExport = hasPermission(currentUser, 'metrics.export');
 
+  // Depurar antes de calcular o exportar. Mantener la referencia cuando los
+  // filtros siguen vigentes evita recalcular las ventas y el índice de búsqueda.
+  const filters = useMemo(() => {
+    if ((canViewUsers || !selectedFilters.user) && (canViewClients || !selectedFilters.client)) {
+      return selectedFilters;
+    }
+    return {
+      ...selectedFilters,
+      user: canViewUsers ? selectedFilters.user : '',
+      client: canViewClients ? selectedFilters.client : '',
+    };
+  }, [selectedFilters, canViewUsers, canViewClients]);
+  if (filters !== selectedFilters) setFilters(filters);
+
+  if ((!canViewUsers && pieSelections.users) || (!canViewClients && pieSelections.clientTypes)) {
+    setPieSelections({
+      ...pieSelections,
+      users: canViewUsers ? pieSelections.users : null,
+      clientTypes: canViewClients ? pieSelections.clientTypes : null,
+    });
+  }
+
   useEffect(() => {
     setSummaryEvolutionMetrics((current) => {
-      const next = current.filter((metric) => canViewProfit || metric !== 'profit');
+      if (canViewProfit || !current.includes('profit')) return current;
+      const next = current.filter((metric) => metric !== 'profit');
       return next.length ? next : ['revenue'];
     });
   }, [canViewProfit]);
@@ -1139,77 +1229,25 @@ export default function MetricsView({
     dailyLogs,
     filters,
   });
+  const filterProducts = showFilters || filters.product ? metrics.filterOptions.products : EMPTY_ROWS;
   const visibleProductOptions = useMemo(() => (
-    metrics.filterOptions.products.filter((option) => {
+    filterProducts.filter((option) => {
       const categories = Array.isArray(option.categories) ? option.categories : [];
       const types = Array.isArray(option.types) ? option.types : [];
       const matchesCategory = !filters.category || categories.includes(filters.category);
       const matchesType = filters.productType === 'all' || types.includes(filters.productType);
       return matchesCategory && matchesType;
     })
-  ), [metrics.filterOptions.products, filters.category, filters.productType]);
-  const currentProductStats = metrics.current.productStats;
-  const currentAllProductStats = metrics.current.allProductStats || currentProductStats;
-  const productLookupTerms = useMemo(() => splitProductLookupTerms(productLookupQuery), [productLookupQuery]);
-  const productLookupRows = useMemo(() => {
-    const hasLookup = productLookupTerms.length > 0;
-    const metricRows = hasLookup
-      ? currentAllProductStats
-      : currentProductStats;
-    const inventoryByKey = new Map();
-    const inventoryByName = new Map();
-
-    (inventory || []).forEach((product) => {
-      const productKey = getInventoryProductKey(product);
-      const productName = normalizeMetricText(getInventoryProductName(product));
-      if (productKey) inventoryByKey.set(productKey, product);
-      if (productName) inventoryByName.set(productName, product);
-    });
-
-    const soldRows = (metricRows || [])
-      .map((row) => {
-        const productKey = getMetricProductLookupKey(row);
-        const inventoryProduct = inventoryByKey.get(productKey) || inventoryByName.get(normalizeMetricText(row.name));
-        const snapshot = inventoryProduct ? getInventoryProductSnapshot(inventoryProduct) : {};
-        return {
-          ...row,
-          ...snapshot,
-          key: row.key,
-          productKey,
-          name: row.name || snapshot.name || 'Producto',
-          type: row.type || snapshot.type || 'quantity',
-          typeLabel: snapshot.typeLabel || getProductTypeLabel(row.type),
-          lookupOnly: false,
-          hasSales: true,
-        };
-      })
-      .filter((row) => matchesProductLookupTerms(row, productLookupTerms));
-
-    if (!hasLookup) return soldRows;
-
-    const seenKeys = new Set(soldRows.map((row) => row.productKey).filter(Boolean));
-    const seenNames = new Set(soldRows.map((row) => normalizeMetricText(row.name)).filter(Boolean));
-    const inventoryRows = (inventory || [])
-      .filter((product) => productMatchesInventoryFilters(product, filters))
-      .filter((product) => matchesProductLookupTerms(product, productLookupTerms))
-      .filter((product) => {
-        const productKey = getInventoryProductKey(product);
-        const productName = normalizeMetricText(getInventoryProductName(product));
-        return !seenKeys.has(productKey) && !seenNames.has(productName);
-      })
-      .map(buildInventoryLookupRow);
-
-    return [...soldRows, ...inventoryRows]
-      .sort((a, b) => (Number(b.revenue || 0) - Number(a.revenue || 0)) || String(a.name).localeCompare(String(b.name)))
-      .slice(0, PRODUCT_LOOKUP_LIMIT);
-  }, [
-    filters,
-    inventory,
-    currentAllProductStats,
-    currentProductStats,
-    productLookupTerms,
-  ]);
-  const selectedProductLookup = productLookupTerms.length ? productLookupRows[0] || null : null;
+  ), [filterProducts, filters.category, filters.productType]);
+  const currentAllProductStats = metrics.current.allProductStats || metrics.current.productStats;
+  const catalog = useMemo(
+    () => createMetricCatalog(inventory, metrics.inventoryLookups),
+    [inventory, metrics.inventoryLookups],
+  );
+  const productLookup = useMemo(
+    () => createMetricProductLookup(catalog, currentAllProductStats),
+    [catalog, currentAllProductStats],
+  );
   const allSoldProductCount = currentAllProductStats.length;
 
   useEffect(() => {
@@ -1229,46 +1267,38 @@ export default function MetricsView({
     ...group,
     sections: sections.filter((section) => section.group === group.id),
   })).filter((group) => group.sections.length), [sections]);
-  const activeSectionMeta = sections.find((section) => section.id === activeSection) || sections[0] || BASE_SECTIONS[0];
+  const activeSectionMeta = sections.find((section) => section.id === selectedSection) || sections[0] || BASE_SECTIONS[0];
+  const activeSection = activeSectionMeta.id;
   const activeSectionGroup = SECTION_GROUPS.find((group) => group.id === activeSectionMeta.group) || SECTION_GROUPS[0];
-
-  useEffect(() => {
-    if (sections.some((section) => section.id === activeSection)) return;
-    setActiveSection('summary');
-  }, [activeSection, sections]);
+  if (selectedSection !== activeSection) setActiveSection(activeSection);
 
   useEffect(() => {
     contentScrollRef.current?.scrollTo({ top: 0 });
   }, [activeSection]);
 
-  const updateFilter = (key, value) => setFilters((prev) => ({ ...prev, [key]: value }));
+  const updateFilter = (key, value) => setFilters((prev) => (
+    key === 'status'
+      ? { ...prev, status: value, includeVoided: false }
+      : { ...prev, [key]: value }
+  ));
   const resetFilters = () => setFilters(DEFAULT_FILTERS);
   const updatePieSelection = (chartKey, value) => {
     setPieSelections((current) => ({ ...current, [chartKey]: value || null }));
   };
   // Los filtros viven plegados en "Filtrar": los activos se ven como etiquetas con su ✕.
   const findOptionLabel = (options, value) => options.find((option) => option.value === value)?.label || value;
+  const selectedProductLabel = findOptionLabel(visibleProductOptions, filters.product);
   const activeFilterChips = [
     filters.status !== 'all' && { key: 'status', label: `Estado: ${STATUS_FILTER_LABELS[filters.status] || filters.status}`, reset: { status: 'all' } },
     filters.payment && { key: 'payment', label: `Pago: ${findOptionLabel(metrics.filterOptions.payments, filters.payment)}`, reset: { payment: '' } },
     filters.category && { key: 'category', label: `Categoría: ${findOptionLabel(metrics.filterOptions.categories, filters.category)}`, reset: { category: '' } },
-    filters.product && { key: 'product', label: `Producto: ${findOptionLabel(visibleProductOptions, filters.product)}`, reset: { product: '' } },
+    filters.product && { key: 'product', label: `Producto: ${selectedProductLabel}`, reset: { product: '' } },
     filters.productType !== 'all' && { key: 'productType', label: filters.productType === 'weight' ? 'Solo por peso' : 'Solo por unidad', reset: { productType: 'all' } },
     filters.user && { key: 'user', label: `Usuario: ${findOptionLabel(metrics.filterOptions.users, filters.user)}`, reset: { user: '' } },
     filters.client && { key: 'client', label: `Cliente: ${findOptionLabel(metrics.filterOptions.clients, filters.client)}`, reset: { client: '' } },
-    filters.includeVoided && { key: 'includeVoided', label: 'Con anuladas', reset: { includeVoided: false } },
+    filters.includeVoided && { key: 'includeVoided', label: 'Con anuladas y eliminadas', reset: { includeVoided: false } },
     filters.includeTest && { key: 'includeTest', label: 'Con pruebas', reset: { includeTest: false } },
   ].filter(Boolean);
-
-  const handleRefresh = async () => {
-    if (!onRefresh) return;
-    setIsRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setIsRefreshing(false);
-    }
-  };
 
   const handleCsvExport = () => {
     exportCsv('metricas-rebu.csv', buildCsvRows({ metrics, canViewProfit, canViewUsers, canViewClients }));
@@ -1279,19 +1309,6 @@ export default function MetricsView({
   };
 
   const isHourlyMode = metrics.current.periodMode === 'hour';
-  const summaryEvolutionOptions = [
-    { id: 'revenue', label: 'Ingreso', color: '#0ea5e9', tone: 'border-sky-200 bg-sky-50 text-sky-700' },
-    ...(canViewProfit ? [{ id: 'profit', label: 'Resultado', color: '#10b981', tone: 'border-emerald-200 bg-emerald-50 text-emerald-700' }] : []),
-    { id: 'expenses', label: 'Gastos', color: '#ef4444', tone: 'border-rose-200 bg-rose-50 text-rose-700' },
-  ];
-  const activeEvolutionOptions = summaryEvolutionOptions.filter((option) => summaryEvolutionMetrics.includes(option.id));
-  const toggleSummaryEvolutionMetric = (metricId) => {
-    setSummaryEvolutionMetrics((current) => {
-      const exists = current.includes(metricId);
-      if (exists && current.length === 1) return current;
-      return exists ? current.filter((item) => item !== metricId) : [...current, metricId];
-    });
-  };
   const periodUnit = metrics.current.periodLabel || 'día';
   const _periodUnitPlural = metrics.current.periodLabelPlural || 'días';
   const hourlyPulseSeries = useMemo(() => {
@@ -1341,22 +1358,40 @@ export default function MetricsView({
     });
   }, [metrics]);
 
-  const isSalesSubset = Boolean(filters.category || filters.product || filters.payment || filters.user || filters.client || filters.productType !== 'all');
+  const isSalesSubset = Boolean(
+    filters.category || filters.product || filters.payment || filters.user || filters.client ||
+    filters.productType !== 'all' || ['voided', 'deleted', 'restored'].includes(filters.status)
+  );
   const sectionInsight = useMemo(() => buildSectionInsight(activeSection, {
     metrics,
+    filters,
     canViewProfit,
     isHourlyMode,
     weeklyRhythm: weeklyRhythmSeries,
     isSalesSubset,
-  }), [activeSection, metrics, canViewProfit, isHourlyMode, weeklyRhythmSeries, isSalesSubset]);
+  }), [activeSection, metrics, filters, canViewProfit, isHourlyMode, weeklyRhythmSeries, isSalesSubset]);
 
-  const renderSummary = () => {
+  const summary = useMemo(() => {
+    const summaryEvolutionOptions = [
+      { id: 'revenue', label: 'Ingreso', color: '#0ea5e9', tone: 'border-sky-200 bg-sky-50 text-sky-700' },
+      ...(canViewProfit ? [{ id: 'profit', label: 'Resultado', color: '#10b981', tone: 'border-emerald-200 bg-emerald-50 text-emerald-700' }] : []),
+      { id: 'expenses', label: 'Gastos', color: '#ef4444', tone: 'border-rose-200 bg-rose-50 text-rose-700' },
+    ];
+    const activeEvolutionOptions = summaryEvolutionOptions.filter((option) => summaryEvolutionMetrics.includes(option.id));
+    const toggleSummaryEvolutionMetric = (metricId) => {
+      setSummaryEvolutionMetrics((current) => {
+        const exists = current.includes(metricId);
+        if (exists && current.length === 1) return current;
+        return exists ? current.filter((item) => item !== metricId) : [...current, metricId];
+      });
+    };
     const sectionLabels = Object.fromEntries(sections.map((section) => [section.id, section.label]));
 
     return (
       <div className="metrics-summary space-y-4">
         <MetricsSummaryStory
           metrics={metrics}
+          filters={filters}
           inventory={inventory}
           canViewProfit={canViewProfit}
           isHistoryLoading={isHistoryLoading}
@@ -1394,36 +1429,35 @@ export default function MetricsView({
               </div>
             </header>
             {metrics.current.dailySeries.length ? (
-              <ChartFrame height={300}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={metrics.current.dailySeries} margin={{ top: 8, right: 10, left: 2, bottom: 0 }}>
-                    <defs>
-                      {summaryEvolutionOptions.map((option) => (
-                        <linearGradient key={option.id} id={`metrics-${option.id}`} x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="4%" stopColor={option.color} stopOpacity={0.2} />
-                          <stop offset="96%" stopColor={option.color} stopOpacity={0} />
-                        </linearGradient>
-                      ))}
-                    </defs>
-                    <CartesianGrid vertical={false} stroke="#dbe5ef" strokeOpacity={0.72} />
-                    <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" minTickGap={18} />
-                    <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" tickFormatter={(value) => `$${formatNumber(value)}`} width={66} />
-                    <Tooltip content={<EvolutionChartTooltip />} cursor={{ stroke: '#94a3b8', strokeOpacity: 0.35 }} />
-                    {activeEvolutionOptions.map((option) => (
-                      <Area
-                        key={option.id}
-                        type="monotone"
-                        dataKey={option.id}
-                        name={option.label}
-                        stroke={option.color}
-                        fill={`url(#metrics-${option.id})`}
-                        strokeWidth={2.2}
-                        dot={false}
-                        activeDot={{ r: 3.5 }}
-                      />
+              <ChartFrame retainWidth height={300}>
+                <AreaChart data={metrics.current.dailySeries} margin={{ top: 8, right: 20, left: 2, bottom: 0 }}>
+                  <defs>
+                    {summaryEvolutionOptions.map((option) => (
+                      <linearGradient key={option.id} id={`metrics-${option.id}`} x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="4%" stopColor={option.color} stopOpacity={0.2} />
+                        <stop offset="96%" stopColor={option.color} stopOpacity={0} />
+                      </linearGradient>
                     ))}
-                  </AreaChart>
-                </ResponsiveContainer>
+                  </defs>
+                  <CartesianGrid vertical={false} stroke="#dbe5ef" strokeOpacity={0.72} />
+                  <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" minTickGap={18} />
+                  <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" tickFormatter={(value) => `$${formatNumber(value)}`} width={66} />
+                  <Tooltip content={<EvolutionChartTooltip />} cursor={{ stroke: '#94a3b8', strokeOpacity: 0.35 }} />
+                  {activeEvolutionOptions.map((option) => (
+                    <Area
+                      isAnimationActive={false}
+                      key={option.id}
+                      type="monotone"
+                      dataKey={option.id}
+                      name={option.label}
+                      stroke={option.color}
+                      fill={`url(#metrics-${option.id})`}
+                      strokeWidth={2.2}
+                      dot={false}
+                      activeDot={{ r: 3.5 }}
+                    />
+                  ))}
+                </AreaChart>
               </ChartFrame>
             ) : <EmptyState />}
           </section>
@@ -1442,18 +1476,16 @@ export default function MetricsView({
                   <div><span>Compras</span><strong>{formatNumber(hourlyPeak?.salesCount || 0)}</strong></div>
                   <div><span>Peso del pico</span><strong>{formatNumber(hourlyPeakShare, 1)}%</strong></div>
                 </div>
-                <ChartFrame height={238}>
-                  <ResponsiveContainer width="100%" height="100%">
-                    <ComposedChart data={hourlyPulseSeries} margin={{ top: 12, right: 4, left: -16, bottom: 0 }}>
-                      <CartesianGrid vertical={false} stroke="#dbe5ef" strokeOpacity={0.72} />
-                      <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" interval="preserveStartEnd" minTickGap={8} />
-                      <YAxis yAxisId="sales" axisLine={false} tickLine={false} allowDecimals={false} tick={{ fontSize: 10 }} stroke="#7c8da3" />
-                      <YAxis yAxisId="revenue" orientation="right" hide />
-                      <Tooltip content={<HourlyChartTooltip />} cursor={{ fill: 'rgba(139, 92, 246, 0.06)' }} />
-                      <Bar yAxisId="sales" dataKey="salesCount" name="Compras" fill="#8b5cf6" fillOpacity={0.72} radius={[3, 3, 0, 0]} maxBarSize={24} />
-                      <Line yAxisId="revenue" type="monotone" dataKey="revenue" name="Ingreso" stroke="#0ea5e9" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
-                    </ComposedChart>
-                  </ResponsiveContainer>
+                <ChartFrame retainWidth height={238}>
+                  <ComposedChart data={hourlyPulseSeries} margin={{ top: 12, right: 4, left: -16, bottom: 0 }}>
+                    <CartesianGrid vertical={false} stroke="#dbe5ef" strokeOpacity={0.72} />
+                    <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} stroke="#7c8da3" interval="preserveStartEnd" minTickGap={8} />
+                    <YAxis yAxisId="sales" axisLine={false} tickLine={false} allowDecimals={false} tick={{ fontSize: 10 }} stroke="#7c8da3" />
+                    <YAxis yAxisId="revenue" orientation="right" hide />
+                    <Tooltip content={<HourlyChartTooltip />} cursor={{ fill: 'rgba(139, 92, 246, 0.06)' }} />
+                    <Bar isAnimationActive={false} yAxisId="sales" dataKey="salesCount" name="Compras" fill="#8b5cf6" fillOpacity={0.72} radius={[3, 3, 0, 0]} maxBarSize={24} />
+                    <Line isAnimationActive={false} yAxisId="revenue" type="monotone" dataKey="revenue" name="Ingreso" stroke="#0ea5e9" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
+                  </ComposedChart>
                 </ChartFrame>
                 <p className="metrics-chart-footnote">Barras: cantidad de compras · línea: ingreso</p>
               </>
@@ -1463,7 +1495,11 @@ export default function MetricsView({
 
       </div>
     );
-  };
+  }, [
+    canViewProfit, filters, hourlyPeak, hourlyPeakShare, hourlyPulseSeries, inventory,
+    isHistoryLoading, isHourlyMode, isSalesSubset, metrics, periodUnit, sections,
+    showHourlyPulse, summaryEvolutionMetrics,
+  ]);
 
   const renderSales = () => (
     <div className="space-y-4">
@@ -1638,11 +1674,6 @@ export default function MetricsView({
   };
 
   const renderProducts = () => {
-    const hasProductLookup = productLookupTerms.length > 0;
-    const productLookupResultLabel = productLookupRows.length === 1
-      ? '1 resultado'
-      : `${formatNumber(productLookupRows.length)} resultados`;
-
     return (
       <div className="space-y-4">
         <StatStrip
@@ -1655,121 +1686,14 @@ export default function MetricsView({
           ]}
         />
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_0.9fr]">
-          <Panel
-            title={hasProductLookup ? 'Consulta de productos' : 'Ranking de productos'}
-            icon={ShoppingBag}
-            action={(
-              <label className="relative block w-[180px] sm:w-[260px]">
-                <Search size={14} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-                <input
-                  name="metrics-product-search"
-                  autoComplete="off"
-                  type="search"
-                  value={productLookupQuery}
-                  onChange={(event) => setProductLookupQuery(event.target.value)}
-                  placeholder="Buscar producto…"
-                  aria-label="Buscar producto por nombre"
-                  className="h-8 w-full rounded-md border border-slate-200 bg-slate-50 pl-7 pr-2 text-[11px] font-bold text-slate-700 outline-none transition placeholder:text-slate-400 focus-visible:border-fuchsia-300 focus-visible:bg-white focus-visible:ring-2 focus-visible:ring-fuchsia-100"
-                />
-              </label>
-            )}
-          >
-            {hasProductLookup && (
-              <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="min-w-0 truncate text-[11px] font-black text-slate-700">
-                    {selectedProductLookup ? selectedProductLookup.name : 'Sin coincidencias'}
-                  </p>
-                  <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-black text-slate-500">
-                    {productLookupResultLabel}
-                  </span>
-                </div>
-                {selectedProductLookup ? (
-                  <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Estado</span>
-                      <strong className={`mt-1 block truncate text-[11px] ${selectedProductLookup.lookupOnly ? 'text-slate-500' : 'text-emerald-700'}`}>
-                        {selectedProductLookup.lookupOnly ? 'Sin ventas' : 'Con ventas'}
-                      </strong>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Categoría</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700" title={selectedProductLookup.category}>
-                        {selectedProductLookup.category || '-'}
-                      </strong>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Stock</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                        {Number.isFinite(selectedProductLookup.stock) ? formatQuantityForType(selectedProductLookup.stock, selectedProductLookup.type) : '-'}
-                      </strong>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Tipo</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                        {selectedProductLookup.typeLabel || getProductTypeLabel(selectedProductLookup.type)}
-                      </strong>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Precio</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                        {Number.isFinite(selectedProductLookup.salePrice) ? <FancyPrice amount={selectedProductLookup.salePrice} /> : '-'}
-                      </strong>
-                    </div>
-                    {canViewProfit && (
-                      <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                        <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Costo inv.</span>
-                        <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                          {Number.isFinite(selectedProductLookup.purchasePrice) ? <FancyPrice amount={selectedProductLookup.purchasePrice} /> : '-'}
-                        </strong>
-                      </div>
-                    )}
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Vendido</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                        {formatQuantityForType(selectedProductLookup.qty, selectedProductLookup.type)}
-                      </strong>
-                    </div>
-                    <div className="rounded-md border border-slate-200 bg-white px-2 py-1.5">
-                      <span className="block text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Ingreso</span>
-                      <strong className="mt-1 block truncate text-[11px] text-slate-700">
-                        <FancyPrice amount={selectedProductLookup.revenue} />
-                      </strong>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="mt-2 text-[11px] font-semibold text-slate-500">
-                    No encontre productos con ese nombre en ventas ni inventario.
-                  </p>
-                )}
-              </div>
-            )}
-            <Table
-              emptyText={hasProductLookup ? 'Sin productos encontrados.' : 'Sin productos vendidos.'}
-              columns={[
-                {
-                  key: 'name',
-                  label: 'Producto',
-                  render: (row) => (
-                    <div className="min-w-0">
-                      <span className="block max-w-[220px] truncate font-black text-slate-800" title={row.name}>
-                        {row.name}
-                      </span>
-                      {row.lookupOnly ? (
-                        <span className="mt-0.5 block text-[10px] font-bold text-slate-400">Sin ventas en el período</span>
-                      ) : row.category ? (
-                        <span className="mt-0.5 block max-w-[220px] truncate text-[10px] font-bold text-slate-400">{row.category}</span>
-                      ) : null}
-                    </div>
-                  ),
-                },
-                { key: 'qty', label: 'Cantidad', align: 'right', render: (row) => formatQuantityForType(row.qty, row.type) },
-                { key: 'revenue', label: 'Ingreso', align: 'right', render: (row) => <FancyPrice amount={row.revenue} /> },
-                ...(canViewProfit ? PRODUCT_LOOKUP_COST_COLUMNS : []),
-              ]}
-              rows={productLookupRows}
-            />
-          </Panel>
+          <MetricProductPanel
+            queryStore={productQueryStore}
+            catalog={catalog}
+            lookup={productLookup}
+            ranking={metrics.current.productStats}
+            filters={filters}
+            canViewProfit={canViewProfit}
+          />
           <Panel title="Tipo de producto" icon={PackageSearch}>
             {metrics.current.typeStats.length ? (
               <PieMetricPanel
@@ -1792,7 +1716,7 @@ export default function MetricsView({
           >
             <Table
               columns={[
-                { key: 'name', label: 'Producto', render: (row) => <ProductNameCell name={row.name} /> },
+                { key: 'name', label: 'Producto' },
                 { key: 'kilos', label: 'Kilos', align: 'right', render: (row) => formatQuantityForType(row.qty, 'weight') },
                 { key: 'revenue', label: 'Ingreso', align: 'right', render: (row) => <FancyPrice amount={row.revenue} /> },
                 ...(canViewProfit ? [{ key: 'marginRate', label: 'Margen', align: 'right', render: (row) => (row.costStatus === 'missing' ? '-' : `${formatNumber(row.marginRate, 1)}%`) }] : []),
@@ -1826,7 +1750,7 @@ export default function MetricsView({
           <Panel
             title="Categorías por ingreso"
             icon={Boxes}
-            hint="Tocá una porción para ver los artículos incluidos en esa categoría."
+            hint="Tocá una porción para ver sus artículos. Si un producto pertenece a varias categorías, su venta se incluye en cada una."
           >
             <PieMetricPanel
               data={categoryPieData}
@@ -1950,8 +1874,8 @@ export default function MetricsView({
           columns={[
             { key: 'date', label: 'Fecha', render: (row) => formatPaymentHistoryDate(row) },
             { key: 'method', label: 'Medio' },
-            { key: 'clientName', label: 'Cliente' },
-            { key: 'user', label: 'Usuario' },
+            ...(canViewClients ? [{ key: 'clientName', label: 'Cliente' }] : []),
+            ...(canViewUsers ? [{ key: 'user', label: 'Usuario' }] : []),
             { key: 'itemQuantity', label: 'Artículos', align: 'right', render: (row) => formatMetricQuantity(row.itemQuantity) },
             { key: 'amount', label: 'Importe', align: 'right', render: (row) => <FancyPrice amount={row.amount} /> },
           ]}
@@ -2128,7 +2052,7 @@ export default function MetricsView({
           <Table
             emptyText="Nada que se venda está por agotarse."
             columns={[
-              { key: 'title', label: 'Producto', render: (row) => <ProductNameCell name={row.title} /> },
+              { key: 'title', label: 'Producto' },
               { key: 'stock', label: 'Stock', align: 'right', render: (row) => formatQuantityForType(row.stock, row.type) },
               { key: 'soldQty', label: 'Vendió', align: 'right', render: (row) => formatQuantityForType(row.soldQty, row.type) },
               { key: 'daysOfStock', label: 'Dura', align: 'right', render: (row) => {
@@ -2153,7 +2077,7 @@ export default function MetricsView({
           <Table
             emptyText="Todo lo que tiene stock se vendió en el período."
             columns={[
-              { key: 'title', label: 'Producto', render: (row) => <ProductNameCell name={row.title} /> },
+              { key: 'title', label: 'Producto' },
               { key: 'stock', label: 'Stock', align: 'right', render: (row) => formatQuantityForType(row.stock, row.type) },
               ...(canViewProfit ? [{ key: 'capital', label: 'Plata parada', align: 'right', render: (row) => <FancyPrice amount={row.capital} /> }] : []),
             ]}
@@ -2169,12 +2093,12 @@ export default function MetricsView({
           onSelectionChange={(name) => updatePieSelection('stock', name)}
         />
       </Panel>
-      <div className={`grid grid-cols-1 gap-4 ${selectedStockStatus ? '' : 'xl:grid-cols-3'}`}>
+      <div className={`metrics-stock-tables grid grid-cols-1 gap-4 ${selectedStockStatus ? '' : 'xl:grid-cols-3'}`}>
         {showStockPanel('Sin stock') && <Panel title="Sin stock" icon={PackageSearch}>
           <Table
             emptyText="Sin productos agotados."
             columns={[
-              { key: 'title', label: 'Producto', render: (row) => <ProductNameCell name={row.title} /> },
+              { key: 'title', label: 'Producto' },
               { key: 'stock', label: 'Stock', align: 'right', render: (row) => formatQuantityForType(row.stock, row.product_type) },
             ]}
             rows={metrics.stockStats.outOfStock.slice(0, 30)}
@@ -2184,7 +2108,7 @@ export default function MetricsView({
           <Table
             emptyText="Sin alertas de bajo stock."
             columns={[
-              { key: 'title', label: 'Producto', render: (row) => <ProductNameCell name={row.title} /> },
+              { key: 'title', label: 'Producto' },
               { key: 'stock', label: 'Stock', align: 'right', render: (row) => formatQuantityForType(row.stock, row.product_type) },
             ]}
             rows={metrics.stockStats.lowStock.slice(0, 30)}
@@ -2194,7 +2118,7 @@ export default function MetricsView({
           <Table
             emptyText="Sin vencimientos cercanos."
             columns={[
-              { key: 'title', label: 'Producto', render: (row) => <ProductNameCell name={row.title} /> },
+              { key: 'title', label: 'Producto' },
               { key: 'daysUntil', label: 'Días', align: 'right', render: (row) => row.daysUntil },
             ]}
             rows={metrics.stockStats.expiring.slice(0, 30)}
@@ -2261,7 +2185,7 @@ export default function MetricsView({
     const selectedUserRecentSales = selectedUserName
       ? metrics.current.filteredTransactions
         .filter((tx) => normalizeMetricText(getMetricUserLabel(tx)) === normalizeMetricText(selectedUserName))
-        .map((tx) => ({ ...tx, metricSortDate: parseMetricDate(tx) }))
+        .map((tx) => ({ ...tx, metricSortDate: getTransactionDate(tx) }))
         .sort((a, b) => (b.metricSortDate?.getTime?.() || 0) - (a.metricSortDate?.getTime?.() || 0))
         .slice(0, 8)
       : [];
@@ -2273,7 +2197,7 @@ export default function MetricsView({
           { label: 'Usuarios activos', value: formatNumber(metrics.current.userStats.length), sub: 'Con ventas', tone: 'border-sky-200 bg-sky-50 text-sky-700' },
           { label: 'Top usuario', value: metrics.current.userStats[0]?.name || '-', sub: 'Mayor ingreso', tone: 'border-violet-200 bg-violet-50 text-violet-700' },
           { label: 'Ingreso top', value: <FancyPrice amount={metrics.current.userStats[0]?.revenue || 0} />, sub: 'Usuario líder', tone: 'border-emerald-200 bg-emerald-50 text-emerald-700' },
-          { label: 'Ventas top', value: formatNumber(metrics.current.userStats[0]?.salesCount || 0), sub: 'Ventas del líder', tone: 'border-amber-200 bg-amber-50 text-amber-700' },
+          { label: 'Ventas del líder', value: formatNumber(metrics.current.userStats[0]?.salesCount || 0), sub: 'Usuario con mayor ingreso', tone: 'border-amber-200 bg-amber-50 text-amber-700' },
         ]}
       />
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.8fr_1.2fr]">
@@ -2339,14 +2263,11 @@ export default function MetricsView({
       { name: 'Manual', count: metrics.closureStats.manual },
       { name: 'Automático', count: metrics.closureStats.automatic },
     ].filter((item) => item.count > 0);
-    const visibleClosureTypes = selectedClosureType
-      ? closureTypeData.filter((item) => item.name === selectedClosureType)
-      : closureTypeData;
 
     return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.8fr_1.2fr]">
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <MetricCard label="Cierres" value={formatNumber(metrics.closureStats.count)} sublabel={`${metrics.closureStats.manual} manuales / ${metrics.closureStats.automatic} auto`} />
+        <MetricCard label="Cierres" value={formatNumber(metrics.closureStats.count)} />
         <MetricCard label="Ventas cerradas" value={<FancyPrice amount={metrics.closureStats.totalSales} />} sublabel="Según reportes" tone="sky" />
         <MetricCard label="Ganancia cierre" value={<FancyPrice amount={metrics.closureStats.netProfit} />} sublabel="Según reportes" tone="emerald" hidden={!canViewProfit} />
         <MetricCard label="Promedio por venta" value={<FancyPrice amount={metrics.closureStats.averageTicket} />} sublabel="Según los cierres" tone="amber" />
@@ -2359,14 +2280,6 @@ export default function MetricsView({
           selectedName={selectedClosureType}
           onSelectionChange={(name) => updatePieSelection('cash', name)}
         />
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {visibleClosureTypes.map((item) => (
-            <div key={item.name} className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
-              <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-400">{item.name}</p>
-              <p className="mt-1 text-2xl font-black text-slate-800">{formatNumber(item.count)}</p>
-            </div>
-          ))}
-        </div>
       </Panel>
     </div>
     );
@@ -2374,23 +2287,24 @@ export default function MetricsView({
 
   const renderActiveSection = () => {
     switch (activeSection) {
-      case 'summary': return renderSummary();
+      case 'summary': return summary;
       case 'sales': return renderSales();
-      case 'profit': return canViewProfit ? renderProfit() : renderSummary();
+      case 'profit': return canViewProfit ? renderProfit() : summary;
       case 'products': return renderProducts();
       case 'categories': return renderCategories();
       case 'payments': return renderPayments();
-      case 'clients': return canViewClients ? renderClients() : renderSummary();
+      case 'clients': return canViewClients ? renderClients() : summary;
       case 'stock': return renderStock();
       case 'orders': return renderOrders();
-      case 'users': return canViewUsers ? renderUsers() : renderSummary();
+      case 'users': return canViewUsers ? renderUsers() : summary;
       case 'cash': return renderCash();
-      default: return renderSummary();
+      default: return summary;
     }
   };
 
   return (
-    <div className="metrics-view flex h-full min-h-0 flex-col bg-slate-100">
+    <div className="metrics-view flex h-full min-h-0 flex-col bg-slate-100" data-section={activeSection}>
+      <ProductLookupPreparation productLookup={productLookup} metrics={metrics} />
       <div className="metrics-header relative z-20 shrink-0 border-b border-slate-200 bg-white px-3 pt-1.5">
         <div className="metrics-header-bar">
           <div className="metrics-header-title">
@@ -2409,13 +2323,14 @@ export default function MetricsView({
             <option value="all">Todo</option>
             <option value="custom">Personalizado</option>
           </MetricLensSelect>
-          {filters.preset === 'custom' && (
+          {filters.preset === 'custom' ? (
             <>
-              <input type="date" className="metrics-date-input" aria-label="Desde" value={filters.startDate} onChange={(event) => updateFilter('startDate', event.target.value)} />
-              <input type="date" className="metrics-date-input" aria-label="Hasta" value={filters.endDate} onChange={(event) => updateFilter('endDate', event.target.value)} />
+              <input type="date" className="metrics-date-input" aria-label="Desde" title={getComparisonLabel(metrics)} value={filters.startDate} onChange={(event) => updateFilter('startDate', event.target.value)} />
+              <input type="date" className="metrics-date-input" aria-label="Hasta" title={getComparisonLabel(metrics)} value={filters.endDate} onChange={(event) => updateFilter('endDate', event.target.value)} />
             </>
+          ) : (
+            <span className="metrics-header-dates" title={getComparisonLabel(metrics)}>{formatComparisonRange(metrics.range)}</span>
           )}
-          <span className="metrics-header-dates" title={getComparisonLabel(metrics)}>{formatComparisonRange(metrics.range)}</span>
           <button
             type="button"
             onClick={() => setShowFilters((prev) => !prev)}
@@ -2426,29 +2341,21 @@ export default function MetricsView({
             <SlidersHorizontal size={14} aria-hidden="true" />
             Filtrar{activeFilterChips.length ? ` (${activeFilterChips.length})` : ''}
           </button>
-          {activeFilterChips.map((chip) => (
+          {!showFilters && activeFilterChips.map((chip) => (
             <button
               key={chip.key}
               type="button"
               className="metrics-filter-chip"
               onClick={() => setFilters((prev) => ({ ...prev, ...chip.reset }))}
-              title="Quitar este filtro"
+              title={`Quitar filtro · ${chip.label}`}
+              aria-label={`Quitar filtro · ${chip.label}`}
             >
               <span>{chip.label}</span>
               <X size={12} aria-hidden="true" />
             </button>
           ))}
           <div className="metrics-header-actions">
-            <button
-              type="button"
-              onClick={handleRefresh}
-              disabled={!onRefresh || isRefreshing}
-              className="metrics-header-action inline-flex h-8 items-center gap-1.5 px-2.5 text-[11px] font-black text-slate-600 transition disabled:cursor-wait disabled:opacity-60"
-              title="Actualizar los datos"
-            >
-              <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} aria-hidden="true" />
-              Actualizar
-            </button>
+            <MetricsRefreshButton />
             {canExport && (
               <>
                 <button type="button" onClick={handleCsvExport} className="metrics-header-action inline-flex h-8 items-center gap-1.5 px-2.5 text-[11px] font-black text-sky-700 transition" title="Descargar en Excel (CSV)">
@@ -2480,7 +2387,7 @@ export default function MetricsView({
                 <option value="">Todas</option>
                 {metrics.filterOptions.categories.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </SelectField>
-              <SelectField label="Producto" value={filters.product} onChange={(value) => updateFilter('product', value)} className="min-w-[220px]">
+              <SelectField label="Producto" value={filters.product} title={selectedProductLabel || undefined} onChange={(value) => updateFilter('product', value)}>
                 <option value="">Todos</option>
                 {visibleProductOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
               </SelectField>
@@ -2493,7 +2400,7 @@ export default function MetricsView({
                 Limpiar todo
               </button>
             </div>
-            <div className="mt-2 grid grid-cols-2 items-end gap-2 border-t border-slate-200 pt-2 md:grid-cols-4 xl:grid-cols-[1fr_1.4fr_auto_auto]">
+            <div className="mt-2 grid grid-cols-2 items-end gap-2 border-t border-slate-200 pt-2 md:grid-cols-4 xl:flex">
               {canViewUsers && (
                 <SelectField label="Usuario" value={filters.user} onChange={(value) => updateFilter('user', value)}>
                   <option value="">Todos</option>
@@ -2506,8 +2413,10 @@ export default function MetricsView({
                   {metrics.filterOptions.clients.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                 </SelectField>
               )}
-              <ToggleField checked={filters.includeVoided} onChange={(value) => updateFilter('includeVoided', value)} label="Anuladas" />
-              <ToggleField checked={filters.includeTest} onChange={(value) => updateFilter('includeTest', value)} label="Test" />
+              {filters.status === 'all' && (
+                <ToggleField checked={filters.includeVoided} onChange={(value) => updateFilter('includeVoided', value)} label="Incluir anuladas y eliminadas" />
+              )}
+              <ToggleField checked={filters.includeTest} onChange={(value) => updateFilter('includeTest', value)} label="Incluir pruebas" />
             </div>
           </div>
         )}
@@ -2575,4 +2484,4 @@ export default function MetricsView({
       </div>
     </div>
   );
-}
+});

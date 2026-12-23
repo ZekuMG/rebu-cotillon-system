@@ -11,6 +11,7 @@ export const TopRanking = ({
   rankingCriteria, 
   setRankingCriteria, 
   getEmptyStateMessage,
+  periodStatus,
   onSelectEntry,
 }) => {
   const getQtyLabel = (item) => (
@@ -84,7 +85,7 @@ export const TopRanking = ({
       </div>
 
       <div className="custom-scrollbar flex-1 min-h-0 overflow-y-auto pr-1">
-          {rankingStats && rankingStats.length > 0 ? (
+          {periodStatus || (rankingStats && rankingStats.length > 0 ? (
             <div className="space-y-1">
               {rankingStats.map((item, idx) => (
                 <button
@@ -128,7 +129,7 @@ export const TopRanking = ({
               <Package size={32} className="text-slate-300 mb-2" />
               <p className="text-xs font-bold text-slate-400 text-center">{getEmptyStateMessage ? getEmptyStateMessage() : 'Sin ventas aún'}</p>
             </div>
-          )}
+          ))}
       </div>
 
     </div>

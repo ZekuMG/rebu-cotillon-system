@@ -20,6 +20,10 @@ import Swal from 'sweetalert2';
 import AsyncActionButton from './AsyncActionButton';
 import { FancyPrice } from './FancyPrice';
 import { HintIcon } from './HintIcon';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
+import useMemberSearch from '../hooks/useMemberSearch';
+import useProductSearch from '../hooks/useProductSearch';
+import { groupProductsByCategory, matchesProductCategory } from '../utils/productSearch';
 import { getProductImageUrl } from '../utils/productImages';
 import {
   buildBudgetSnapshot,
@@ -40,7 +44,6 @@ import {
   getPaymentMethodLabel,
   getPaymentSummary,
 } from '../utils/paymentBreakdown';
-import { getClientSearchTerms, memberMatchesSearchTerms } from '../utils/clientSearch';
 import { normalizeFinalSalePrice } from '../utils/finalSalePrice';
 
 const ITEMS_STEP = 30;
@@ -119,7 +122,6 @@ export default function BudgetBuilderModal({
   const [productSearch, setProductSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Todas');
   const [memberSearch, setMemberSearch] = useState('');
-  const [catalogLimit, setCatalogLimit] = useState(ITEMS_STEP);
   const [showOffersPanel, setShowOffersPanel] = useState(false);
   const [offerView, setOfferView] = useState('combo');
   const [activePaymentLineIndex, setActivePaymentLineIndex] = useState(0);
@@ -146,7 +148,6 @@ export default function BudgetBuilderModal({
         setProductSearch(parsedDraft?.ui?.productSearch || '');
         setSelectedCategory(parsedDraft?.ui?.selectedCategory || 'Todas');
         setMemberSearch(parsedDraft?.ui?.memberSearch || '');
-        setCatalogLimit(ITEMS_STEP);
         return;
       }
     } catch (error) {
@@ -159,7 +160,6 @@ export default function BudgetBuilderModal({
     setProductSearch('');
     setSelectedCategory('Todas');
     setMemberSearch('');
-    setCatalogLimit(ITEMS_STEP);
   }, [isOpen, draftStorageKey]);
 
   useEffect(() => {
@@ -183,10 +183,6 @@ export default function BudgetBuilderModal({
   }, [isOpen, draftConfig, draftItems, productSearch, selectedCategory, memberSearch, draftStorageKey]);
 
   useEffect(() => {
-    setCatalogLimit(ITEMS_STEP);
-  }, [productSearch, selectedCategory]);
-
-  useEffect(() => {
     if (!isOpen) return;
     setActivePaymentLineIndex(0);
     setCompactSection(initialRecordKey === 'new' ? 'catalog' : 'detail');
@@ -207,38 +203,22 @@ export default function BudgetBuilderModal({
     };
   }, [isOpen, onClose]);
 
-  const filteredInventory = useMemo(() => {
-    const searchWords = productSearch.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    return (inventory || []).filter((product) => {
-      const matchesCategory =
-        selectedCategory === 'Todas' ||
-        (Array.isArray(product.categories)
-          ? product.categories.includes(selectedCategory)
-          : product.category === selectedCategory);
+  const categoryProducts = useMemo(() => {
+    if (!isOpen || !inventory) return [];
+    if (selectedCategory === 'Todas') return inventory;
+    return inventory.filter((product) => matchesProductCategory(product, selectedCategory));
+  }, [inventory, isOpen, selectedCategory]);
+  const filteredInventory = useProductSearch(categoryProducts, productSearch, { includeId: false });
 
-      if (!matchesCategory) return false;
-
-      if (searchWords.length === 0) return true;
-
-      const title = (product.title || '').toLowerCase();
-      const barcode = String(product.barcode || '').toLowerCase();
-      return searchWords.every((word) => title.includes(word) || barcode.includes(word));
-    });
-  }, [inventory, productSearch, selectedCategory]);
-
-  const visibleInventory = filteredInventory.slice(0, catalogLimit);
+  const catalog = useIncrementalFeed(filteredInventory, {
+    batchSize: ITEMS_STEP,
+    threshold: 120,
+    resetKey: `${selectedCategory}|${productSearch}`,
+  });
 
   const productsByCategory = useMemo(
-    () =>
-      (categories || []).reduce((acc, categoryName) => {
-        acc[categoryName] = (inventory || []).filter((product) =>
-          Array.isArray(product.categories)
-            ? product.categories.includes(categoryName)
-            : product.category === categoryName
-        );
-        return acc;
-      }, {}),
-    [categories, inventory]
+    () => groupProductsByCategory(inventory, categories),
+    [categories, inventory],
   );
 
   const normalizedBudgetOffers = useMemo(
@@ -276,10 +256,7 @@ export default function BudgetBuilderModal({
     [offerView, selectableBudgetOffers]
   );
 
-  const filteredMembers = useMemo(() => {
-    const searchTerms = getClientSearchTerms(memberSearch);
-    return (members || []).filter((member) => memberMatchesSearchTerms(member, searchTerms));
-  }, [members, memberSearch]);
+  const filteredMembers = useMemberSearch(isOpen && draftConfig.customerMode === 'member' ? members : null, memberSearch);
 
   const selectedMember =
     draftConfig.customerMode === 'member'
@@ -387,13 +364,6 @@ export default function BudgetBuilderModal({
     'budget-builder-input budget-builder-quantity-input w-full rounded-[11px] border border-sky-500/45 bg-[#07111f] px-2 py-1 text-center text-[12px] font-black text-sky-100 outline-none [appearance:textfield] ring-1 ring-sky-500/20 focus:border-sky-300 focus:ring-sky-400/40 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none';
   const lockedFieldClass =
     'budget-builder-locked-field flex min-h-[30px] items-center rounded-[11px] border border-slate-700/90 bg-slate-900/70 px-2 py-1 text-[12px] font-semibold text-slate-200';
-
-  const handleCatalogScroll = (e) => {
-    const { scrollTop, clientHeight, scrollHeight } = e.target;
-    if (scrollHeight - scrollTop <= clientHeight + 120 && catalogLimit < filteredInventory.length) {
-      setCatalogLimit((prev) => prev + ITEMS_STEP);
-    }
-  };
 
   const handleToggleSplitPayment = () => {
     setDraftConfig((prev) => {
@@ -666,7 +636,6 @@ export default function BudgetBuilderModal({
     setProductSearch('');
     setSelectedCategory('Todas');
     setMemberSearch('');
-    setCatalogLimit(ITEMS_STEP);
     setShowOffersPanel(false);
 
     try {
@@ -968,9 +937,9 @@ export default function BudgetBuilderModal({
                 </div>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1.5 py-1.5 scrollbar-hide" onScroll={handleCatalogScroll}>
+              <div ref={catalog.scrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1.5 py-1.5 scrollbar-hide" onScroll={catalog.handleScroll}>
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-2 2xl:grid-cols-3">
-                  {visibleInventory.map((product) => (
+                  {catalog.visibleItems.map((product) => (
                     <button
                       key={`${product.id}-catalog`}
                       type="button"

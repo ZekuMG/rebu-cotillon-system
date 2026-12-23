@@ -1,5 +1,9 @@
 // src/views/InventoryView.jsx
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import useCatalogQuery from '../hooks/useCatalogQuery';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
+import useProductSearch, { getActiveProductsByTitle } from '../hooks/useProductSearch';
+import { sortCatalog, matchesProductCategory } from '../utils/productSearch';
 import {
   Search,
   Plus,
@@ -24,50 +28,19 @@ import {
   Maximize2,
 } from 'lucide-react';
 // ♻️ FIX: Importamos FancyPrice junto con helpers
-import { formatLocalDateOnlyAR, formatStock, formatNumber, parseLocalDateOnly } from '../utils/helpers';
+import { formatStock, formatNumber } from '../utils/helpers';
+import { formatProductExpirationDate, getProductExpirationInfo as getExpirationInfo } from '../utils/productExpirationDates';
+import useCalendarDay from '../hooks/useCalendarDay';
 import { hasPermission } from '../utils/userPermissions';
 import { FancyPrice } from '../components/FancyPrice';
 import ProductImageViewer from '../components/ProductImageViewer';
 import { getProductImageUrl } from '../utils/productImages';
 import { getDeletedItemInfo, getProductActiveState, isDeletedProductRecord } from '../utils/productLifecycle';
 
-const INVENTORY_BATCH_SIZE = 50;
 const REBU_WIDE_QUERY = '(min-width: 1920px)';
 
 const isWideResolution = () =>
   typeof window !== 'undefined' && window.matchMedia(REBU_WIDE_QUERY).matches;
-
-// ✨ HELPER: Verifica si la fecha es menor a 14 dÃ­as o ya pasÃ³
-const getExpirationInfo = (dateString) => {
-  if (!dateString) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const expDate = parseLocalDateOnly(dateString);
-  if (!expDate) return null;
-  expDate.setHours(0, 0, 0, 0);
-  const diffTime = expDate.getTime() - today.getTime();
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-  const isExpired = diffDays < 0;
-  const isExpiringSoon = diffDays >= 0 && diffDays <= 14;
-
-  if (isExpired) {
-    return { daysUntil: diffDays, isExpired: true, isExpiringSoon: false, isAlert: true, label: 'Vencido' };
-  }
-
-  if (isExpiringSoon) {
-    const label = diffDays === 0
-      ? 'Vence hoy'
-      : `Por vencer en ${diffDays} d\u00eda${diffDays === 1 ? '' : 's'}`;
-    return { daysUntil: diffDays, isExpired: false, isExpiringSoon: true, isAlert: true, label };
-  }
-
-  return { daysUntil: diffDays, isExpired: false, isExpiringSoon: false, isAlert: false, label: null };
-};
-
-const isExpiringSoon = (dateString) => {
-  const expirationInfo = getExpirationInfo(dateString);
-  return Boolean(expirationInfo?.isAlert);
-};
 
 const FILTER_MODE = {
   normal: 'normal',
@@ -82,7 +55,7 @@ const getNextFilterMode = (currentMode) => {
 };
 
 export default function InventoryView({
-  inventory, categories, inventorySearch, setInventorySearch,
+  inventory, categories, searchStore,
   inventoryCategoryFilter, setInventoryCategoryFilter,
   setIsModalOpen, setEditingProduct, handleDeleteProduct,
   inventoryViewMode, setInventoryViewMode, gridColumns, setGridColumns,
@@ -98,69 +71,53 @@ export default function InventoryView({
   const [showGridMenu, setShowGridMenu] = useState(false);
   const [showCategoryMenu, setShowCategoryMenu] = useState(false);
   const [categoryFilterSearch, setCategoryFilterSearch] = useState('');
+  const calendarDay = useCalendarDay();
+  const [inventorySearch, setInventorySearch] = useCatalogQuery(searchStore);
   const [showSortMenu, setShowSortMenu] = useState(false);
   const [sortFilterSearch, setSortFilterSearch] = useState('');
   const [expandedCategoryProductId, setExpandedCategoryProductId] = useState(null);
   const [isWideLayout, setIsWideLayout] = useState(isWideResolution);
-  const [inactiveSearchResults, setInactiveSearchResults] = useState([]);
-  const [inactiveSearchLoading, setInactiveSearchLoading] = useState(false);
+  const [inactiveSearch, setInactiveSearch] = useState(null);
   const [showInactiveOnly, setShowInactiveOnly] = useState(false);
   const inactiveSearchHandlerRef = useRef(onSearchInactiveProducts);
+  const inactiveSearchLoading = showInactiveOnly && Boolean(onSearchInactiveProducts) && !inactiveSearch;
+  const inactiveSearchFailed = showInactiveOnly && inactiveSearch?.failed;
   const maxGridColumns = isWideLayout ? 10 : 8;
   const canCreateProducts = hasPermission(currentUser, 'inventory.create');
   const canEditProducts = hasPermission(currentUser, 'inventory.edit');
   const canDeleteProducts = hasPermission(currentUser, 'inventory.delete');
   const hasInventoryWriteAccess = canEditProducts || canDeleteProducts;
   
-  // ✨ ESTADOS DE FILTROS RÃPIDOS
   const [stockFilterMode, setStockFilterMode] = useState(FILTER_MODE.normal);
   const [expirationFilterMode, setExpirationFilterMode] = useState(FILTER_MODE.normal);
   
   const [sortBy, setSortBy] = useState('title-asc'); // ✨ ESTADO PARA EL ORDEN
 
-  const [visibleCount, setVisibleCount] = useState(INVENTORY_BATCH_SIZE);
 
   useEffect(() => {
     inactiveSearchHandlerRef.current = onSearchInactiveProducts;
   }, [onSearchInactiveProducts]);
 
-  // ✨ EFECTO "PUENTE": Atrapa la orden del Dashboard y activa los botones
+  // La consulta devuelve el catálogo inhabilitado completo. Se actualiza al
+  // entrar o cuando cambia el inventario, y se filtra localmente al escribir.
   useEffect(() => {
-    setVisibleCount(INVENTORY_BATCH_SIZE);
-  }, [inventorySearch]);
-
-  useEffect(() => {
-    setVisibleCount(INVENTORY_BATCH_SIZE);
-  }, [stockFilterMode, expirationFilterMode, showInactiveOnly]);
-
-  useEffect(() => {
-    const query = String(inventorySearch || '').trim();
     const searchInactive = inactiveSearchHandlerRef.current;
-    if (!searchInactive || !showInactiveOnly) {
-      setInactiveSearchResults([]);
-      setInactiveSearchLoading(false);
-      return undefined;
-    }
-
+    setInactiveSearch(null);
+    if (!searchInactive || !showInactiveOnly) return;
     let cancelled = false;
-    setInactiveSearchLoading(true);
-    const timer = window.setTimeout(async () => {
+    const load = async () => {
       try {
-        const results = await searchInactive(query);
-        if (!cancelled) setInactiveSearchResults(Array.isArray(results) ? results : []);
+        const results = await searchInactive();
+        if (!cancelled) setInactiveSearch({ results });
       } catch (error) {
+        if (cancelled) return;
         console.warn('No se pudieron buscar productos inhabilitados:', error);
-        if (!cancelled) setInactiveSearchResults([]);
-      } finally {
-        if (!cancelled) setInactiveSearchLoading(false);
+        setInactiveSearch({ failed: true });
       }
-    }, 250);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
     };
-  }, [inventorySearch, showInactiveOnly]);
+    void load();
+    return () => { cancelled = true; };
+  }, [inventory, showInactiveOnly]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -176,9 +133,6 @@ export default function InventoryView({
     setGridColumns(maxGridColumns);
   }, [gridColumns, maxGridColumns, setGridColumns]);
 
-  useEffect(() => {
-    setVisibleCount(INVENTORY_BATCH_SIZE);
-  }, [stockFilterMode, expirationFilterMode]);
 
   useEffect(() => {
     if (closeDetailsToken > 0) {
@@ -214,95 +168,46 @@ export default function InventoryView({
       setSelectedProduct(null);
     }
 
-    setVisibleCount(INVENTORY_BATCH_SIZE);
     lastNavigationTokenRef.current = navigationRequest.token;
   }, [navigationRequest, inventory]);
 
-  const searchString = (inventorySearch || '').toLowerCase().trim();
-  const searchWords = searchString ? searchString.split(/\s+/) : [];
-  const activeInventory = (inventory || []).filter((item) => getProductActiveState(item));
-  const inactiveSearchInventory = showInactiveOnly
-    ? (inactiveSearchResults || []).filter((item) => !getProductActiveState(item))
-    : [];
-  const inactiveSearchResultIds = new Set(inactiveSearchInventory.map((item) => String(item.id)));
-  const inventoryForSearch = showInactiveOnly
-    ? inactiveSearchInventory
-    : activeInventory;
+  const defaultCatalog = !showInactiveOnly && sortBy === 'title-asc' && inventoryCategoryFilter === 'Todas'
+    && stockFilterMode === FILTER_MODE.normal && expirationFilterMode === FILTER_MODE.normal;
+  const inventoryForSearch = useMemo(() => {
+    if (defaultCatalog) return getActiveProductsByTitle(inventory);
+    if (showInactiveOnly) return (inactiveSearch?.results || []).filter(item => !getProductActiveState(item));
+    return (inventory || []).filter(getProductActiveState);
+  }, [inventory, inactiveSearch, showInactiveOnly, defaultCatalog]);
 
-  const filteredInventory = inventoryForSearch.filter((item) => {
-    const matchesSearch = searchWords.length === 0 || searchWords.every(word =>
-      (item.title || '').toLowerCase().includes(word) ||
-      String(item.id).toLowerCase().includes(word) ||
-      (item.barcode && String(item.barcode).toLowerCase().includes(word))
-    );
-
-    const matchesCategory =
-      inventoryCategoryFilter === 'Todas' ||
-      (Array.isArray(item.categories)
-        ? item.categories.includes(inventoryCategoryFilter)
-        : item.category === inventoryCategoryFilter);
-    
-    // ✨ APLICAMOS LOS FILTROS DE BOTONES
-    const isStockEmpty = Number(item.stock) <= 0;
-    const hasExpirationAlert = isExpiringSoon(item.expiration_date);
-    const matchesStock = showInactiveOnly
-      ? true
-      :
-      stockFilterMode === FILTER_MODE.only
-        ? isStockEmpty
-        : stockFilterMode === FILTER_MODE.exclude
-          ? !isStockEmpty
-          : true;
-    const matchesExpiration = showInactiveOnly
-      ? true
-      :
-      expirationFilterMode === FILTER_MODE.only
-        ? hasExpirationAlert
-        : expirationFilterMode === FILTER_MODE.exclude
-          ? !hasExpirationAlert
-          : true;
-        
-    return matchesSearch && matchesCategory && matchesStock && matchesExpiration;
-  });
-
-  // ✨ LÃ“GICA DE ORDENAMIENTO APLICADA SOBRE LOS FILTRADOS
-  const sortedInventory = [...filteredInventory].sort((a, b) => {
-    switch (sortBy) {
-      case 'recent': {
-        const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
-        const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
-        return dateB - dateA; // Ordena de mÃ¡s nuevo a mÃ¡s viejo
+  const catalog = useMemo(() => {
+    if (defaultCatalog) return inventoryForSearch;
+    const filtered = inventoryForSearch.filter(item => {
+      if (!matchesProductCategory(item, inventoryCategoryFilter)) return false;
+      if (showInactiveOnly) return true;
+      if (stockFilterMode !== FILTER_MODE.normal) {
+        const empty = Number(item.stock) <= 0;
+        if (empty !== (stockFilterMode === FILTER_MODE.only)) return false;
       }
-      case 'price-desc':
-        return (Number(b.price) || 0) - (Number(a.price) || 0);
-      case 'price-asc':
-        return (Number(a.price) || 0) - (Number(b.price) || 0);
-      case 'stock-desc':
-        return (Number(b.stock) || 0) - (Number(a.stock) || 0);
-      case 'stock-asc':
-        return (Number(a.stock) || 0) - (Number(b.stock) || 0);
-      case 'title-asc':
-      default:
-        return (a.title || '').localeCompare(b.title || '');
-    }
-  });
-
-  const handleScroll = (e) => {
-    const { scrollTop, clientHeight, scrollHeight } = e.target;
-    if (scrollHeight - scrollTop <= clientHeight + 400) {
-      if (visibleCount < sortedInventory.length) {
-        setVisibleCount((prev) => prev + INVENTORY_BATCH_SIZE);
+      if (expirationFilterMode !== FILTER_MODE.normal) {
+        const alert = Boolean(getExpirationInfo(item.expiration_date, calendarDay)?.isAlert);
+        if (alert !== (expirationFilterMode === FILTER_MODE.only)) return false;
       }
-    }
-  };
-
-  const displayedInventory = sortedInventory.slice(0, visibleCount);
-  const totalInventoryCount = activeInventory.length;
+      return true;
+    });
+    return sortCatalog(filtered, sortBy);
+  }, [inventoryForSearch, inventoryCategoryFilter, showInactiveOnly, stockFilterMode, expirationFilterMode, calendarDay, sortBy, defaultCatalog]);
+  const filteredInventory = useProductSearch(catalog, inventorySearch);
+  const { visibleItems: displayedInventory, handleScroll, scrollRef } = useIncrementalFeed(filteredInventory, {
+    batchSize: inventoryViewMode === 'grid' ? Math.max(15, gridColumns * (isWideLayout ? 4 : 3)) : 30,
+    threshold: 400,
+    resetKey: JSON.stringify([inventorySearch, inventoryCategoryFilter, sortBy, stockFilterMode, expirationFilterMode, showInactiveOnly, inventoryViewMode]),
+  });
+  const totalInventoryCount = inventoryForSearch.length;
   const visibleInventoryCount = filteredInventory.length;
   const inactiveButtonMeta = showInactiveOnly
     ? {
         label: 'Inhabilitados',
-        title: 'Mostrando solo productos inhabilitados. Click para volver al catalogo normal.',
+        title: 'Se muestran los productos inhabilitados. Hacé clic para volver al catálogo.',
         buttonClass: 'bg-slate-800 border-slate-700 text-white shadow-inner hover:bg-slate-700',
         iconClass: 'text-amber-300',
       }
@@ -313,12 +218,12 @@ export default function InventoryView({
         iconClass: 'text-slate-400',
       };
   const sortOptions = [
-    { value: 'title-asc', label: 'A-Z (Alfabetico)' },
-    { value: 'recent', label: 'Mas Recientes' },
-    { value: 'price-desc', label: 'Mayor Precio' },
-    { value: 'price-asc', label: 'Menor Precio' },
-    { value: 'stock-desc', label: 'Mayor Stock' },
-    { value: 'stock-asc', label: 'Menos Stock' },
+    { value: 'title-asc', label: 'A-Z (Alfabético)', compact: 'A-Z' },
+    { value: 'recent', label: 'Más recientes', compact: 'Últimos' },
+    { value: 'price-desc', label: 'Mayor Precio', compact: 'Precio ↓' },
+    { value: 'price-asc', label: 'Menor Precio', compact: 'Precio ↑' },
+    { value: 'stock-desc', label: 'Mayor Stock', compact: 'Stock ↓' },
+    { value: 'stock-asc', label: 'Menos Stock', compact: 'Stock ↑' },
   ];
   const selectedSortOption = sortOptions.find((option) => option.value === sortBy) || sortOptions[0];
   const visibleSortOptions = sortOptions.filter((option) =>
@@ -349,20 +254,20 @@ export default function InventoryView({
   }[stockFilterMode];
   const expirationModeMeta = {
     [FILTER_MODE.normal]: {
-      label: 'Vencidos',
-      title: 'Vencimientos: normal. Click para mostrar solo vencidos o por vencer.',
+      label: 'Vencimientos',
+      title: 'Mostrar productos vencidos y los que vencen en los próximos 14 días',
       buttonClass: 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-700',
       iconClass: 'text-slate-400',
     },
     [FILTER_MODE.only]: {
-      label: 'Solo Vencidos',
-      title: 'Vencimientos: mostrando solo vencidos o por vencer. Click para ocultarlos.',
+      label: 'Vencidos y próximos',
+      title: 'Se muestran los vencidos y los que vencen en los próximos 14 días. Hacé clic para ocultarlos.',
       buttonClass: 'bg-orange-50 border-orange-200 text-orange-600 shadow-inner',
       iconClass: 'text-orange-500',
     },
     [FILTER_MODE.exclude]: {
-      label: 'Sin Vencidos',
-      title: 'Vencimientos: anulados, no aparecen vencidos ni por vencer. Click para volver a normal.',
+      label: 'Sin alertas',
+      title: 'Se ocultan los vencidos y los que vencen en los próximos 14 días. Hacé clic para ver todos.',
       buttonClass: 'bg-slate-100 border-slate-300 text-slate-400 shadow-inner',
       iconClass: 'text-slate-400',
     },
@@ -415,12 +320,12 @@ export default function InventoryView({
         
         {/* Header */}
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 p-2 min-[1920px]:gap-3 min-[1920px]:p-2.5 bg-white border-b shrink-0 z-30 relative">
-          <div className="grid min-w-0 grid-cols-[132px_108px_minmax(136px,168px)_118px_118px_132px] min-[1920px]:grid-cols-[180px_136px_208px_124px_128px_150px] items-center gap-1.5 min-[1920px]:gap-2">
-            <div className="relative min-w-0">
+          <div className="inventory-filters flex min-w-0 flex-wrap items-center gap-1.5 min-[1920px]:gap-2">
+            <div className="relative w-[132px] min-[1920px]:w-[180px]">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
-              <input type="text" placeholder="Buscar..." className="h-8 min-[1920px]:h-9 w-full pl-8 pr-2 min-[1920px]:pr-3 border border-slate-200 rounded-lg bg-slate-50 text-xs min-[1920px]:text-sm font-semibold text-slate-700 focus:bg-white focus:ring-2 focus:ring-fuchsia-500 outline-none transition-all" value={inventorySearch} onChange={(e) => setInventorySearch(e.target.value)} />
+              <input type="text" placeholder="Buscar..." aria-label="Buscar producto en inventario" className="h-8 min-[1920px]:h-9 w-full pl-8 pr-2 min-[1920px]:pr-3 border border-slate-200 rounded-lg bg-slate-50 text-xs min-[1920px]:text-sm font-semibold text-slate-700 focus:bg-white focus:ring-2 focus:ring-fuchsia-500 outline-none transition-all" value={inventorySearch} onChange={(e) => setInventorySearch(e.target.value)} />
             </div>
-            <div className="relative min-w-0">
+            <div className="relative w-[108px] min-[1920px]:w-[136px]">
               <button
                 type="button"
                 onClick={() => setShowCategoryMenu((prev) => !prev)}
@@ -429,7 +334,7 @@ export default function InventoryView({
                     ? 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700 shadow-sm'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
                 }`}
-                title="Filtrar por categoria"
+                title={inventoryCategoryFilter === 'Todas' ? 'Filtrar por categoría' : inventoryCategoryFilter}
               >
                 <Filter size={14} className={inventoryCategoryFilter !== 'Todas' ? 'text-fuchsia-500' : 'text-slate-400'} />
                 <span className="min-w-0 flex-1 truncate">{inventoryCategoryFilter}</span>
@@ -495,7 +400,7 @@ export default function InventoryView({
             </div>
 
             {/* ✨ DROPDOWN: ORDENAR POR */}
-            <div className="relative min-w-0">
+            <div className="inventory-sort relative w-[168px] min-[1920px]:w-[208px]">
               <button
                 type="button"
                 onClick={() => setShowSortMenu((prev) => !prev)}
@@ -504,10 +409,14 @@ export default function InventoryView({
                     ? 'border-sky-200 bg-sky-50 text-sky-700 shadow-sm'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
                 }`}
-                title="Organizar productos"
+                title={selectedSortOption.label}
+                aria-label={`Ordenar por ${selectedSortOption.label}`}
               >
                 <ArrowDownUp size={14} className={sortBy !== 'title-asc' ? 'text-sky-500' : 'text-slate-400'} />
-                <span className="min-w-0 flex-1 truncate">{selectedSortOption.label}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  <span className="inventory-sort-full">{selectedSortOption.label}</span>
+                  <span className="inventory-sort-short">{selectedSortOption.compact}</span>
+                </span>
                 <ChevronDown size={13} className={`shrink-0 text-slate-400 transition-transform ${showSortMenu ? 'rotate-180' : ''}`} />
               </button>
 
@@ -564,10 +473,9 @@ export default function InventoryView({
               <span className="inline truncate">{stockModeMeta.label}</span>
             </button>
 
-            {/* ✨ BOTÃ“N: VENCIMIENTOS */}
             <button
               onClick={() => setExpirationFilterMode((currentMode) => getNextFilterMode(currentMode))}
-              title="Mostrar próximos a vencer y vencidos"
+              title={expirationModeMeta.title}
               className={`flex h-8 min-[1920px]:h-9 min-w-0 items-center justify-center gap-1.5 rounded-lg border px-1.5 text-xs font-semibold transition-all ${expirationModeMeta.buttonClass}`}
             >
               <CalendarX size={14} className={expirationModeMeta.iconClass} />
@@ -616,13 +524,15 @@ export default function InventoryView({
               </div>
             )}
             <div className="flex h-8 min-[1920px]:h-9 bg-slate-100 p-0.5 rounded-lg border">
-              <button onClick={() => setInventoryViewMode('grid')} className={`p-1.5 rounded-md transition-all ${inventoryViewMode === 'grid' ? 'bg-white text-fuchsia-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`} title="Vista CuadrÃ­cula"><LayoutGrid size={18} /></button>
+              <button onClick={() => setInventoryViewMode('grid')} className={`p-1.5 rounded-md transition-all ${inventoryViewMode === 'grid' ? 'bg-white text-fuchsia-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`} title="Vista Cuadrícula"><LayoutGrid size={18} /></button>
               <button onClick={() => setInventoryViewMode('list')} className={`p-1.5 rounded-md transition-all ${inventoryViewMode === 'list' ? 'bg-white text-fuchsia-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`} title="Vista Lista"><List size={18} /></button>
             </div>
             <div className="hidden sm:flex h-8 min-[1920px]:h-9 items-center gap-1.5 px-2 min-[1920px]:px-2.5 rounded-lg border bg-slate-50 text-slate-600 shrink-0">
               <Package size={13} className="text-fuchsia-500" />
               <span className="hidden text-[10px] font-bold uppercase tracking-wide text-slate-500 min-[1920px]:inline">Productos</span>
-              <span className="text-xs font-extrabold text-slate-800">{formatNumber(visibleInventoryCount)}</span>
+              <span className="text-xs font-extrabold text-slate-800">
+                {inactiveSearchLoading ? '…' : inactiveSearchFailed ? '—' : formatNumber(visibleInventoryCount)}
+              </span>
               {visibleInventoryCount !== totalInventoryCount && (
                 <span className="text-[10px] font-semibold text-slate-400">de {formatNumber(totalInventoryCount)}</span>
               )}
@@ -634,22 +544,31 @@ export default function InventoryView({
         </div>
 
         {/* Contenedor con onScroll */}
-        <div className="flex-1 overflow-y-auto p-4 custom-scrollbar" onScroll={handleScroll}>
-          {filteredInventory.length === 0 ? (
+        <div
+          className={`flex-1 overflow-y-auto custom-scrollbar ${inventoryViewMode === 'list' ? 'mt-4 px-4 pb-4' : 'p-4'}`}
+          ref={scrollRef}
+          onScroll={handleScroll}
+          aria-busy={inactiveSearchLoading}
+        >
+          {inactiveSearchLoading || inactiveSearchFailed ? (
+            <p role="status" className="flex h-full items-center justify-center text-sm text-slate-600">
+              {inactiveSearchLoading ? 'Buscando productos inhabilitados…' : 'No se pudieron cargar los productos inhabilitados.'}
+            </p>
+          ) : filteredInventory.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-slate-400">
               {showInactiveOnly ? (
                 <>
                   <PackageX size={64} className="mb-4 text-slate-300" />
                   <p className="text-lg font-bold text-slate-600">Sin inhabilitados</p>
-                  <p className="text-sm">No hay productos inhabilitados para esta busqueda.</p>
+                  <p className="text-sm">No hay productos inhabilitados para esta búsqueda.</p>
                 </>
               ) : stockFilterMode !== FILTER_MODE.normal || expirationFilterMode !== FILTER_MODE.normal ? (
                 <>
                   <div className="w-16 h-16 rounded-full bg-green-50 flex items-center justify-center mb-4">
                     <CalendarX size={32} className="text-green-500" />
                   </div>
-                  <p className="text-lg font-bold text-slate-600">Â¡Todo en orden!</p>
-                  <p className="text-sm">No tienes productos en esta categorÃ­a de alerta.</p>
+                  <p className="text-lg font-bold text-slate-600">Sin resultados</p>
+                  <p className="text-sm">No hay productos que coincidan con los filtros seleccionados.</p>
                 </>
               ) : (
                 <>
@@ -669,9 +588,9 @@ export default function InventoryView({
                     const stockColor = getStockColorClass(product);
                     const outOfStock = isOutOfStock(product);
                     const isInactive = !getProductActiveState(product);
-                    const showInactiveBadge = isInactive && inactiveSearchResultIds.has(String(product.id));
-                    const isDeletedProduct = isDeletedProductRecord(product);
-                    const deletedInfo = getDeletedItemInfo(product);
+                    const showInactiveBadge = isInactive && showInactiveOnly;
+                    const isDeletedProduct = showInactiveBadge && isDeletedProductRecord(product);
+                    const deletedInfo = isDeletedProduct && getDeletedItemInfo(product);
                     const inactiveLabel = isDeletedProduct ? 'ELIMINADO' : 'INHABILITADO';
                     const inactiveTitle = isDeletedProduct
                       ? `Item eliminado${deletedInfo.reason ? `: ${deletedInfo.reason}` : ''}`
@@ -684,7 +603,7 @@ export default function InventoryView({
 
                     return (
                       <div key={product.id} onClick={() => handleCardClick(product)} className={`rounded-lg border overflow-hidden flex flex-col cursor-pointer transition-all hover:shadow-md group relative ${isSelected ? 'ring-2 ring-fuchsia-500 border-fuchsia-500 transform scale-[0.98]' : 'hover:border-fuchsia-200'} ${outOfStock ? 'border-slate-300 bg-slate-100 ring-1 ring-inset ring-slate-200' : 'bg-white'} ${hasExpirationAlert && !outOfStock ? (isExpired ? 'border-red-300 bg-red-50/30' : 'border-amber-200 bg-amber-50/30') : ''}`}>
-                        <div className="aspect-[4/3] bg-slate-50 relative overflow-hidden">
+                        <div className="inventory-thumbnail aspect-[4/3] bg-slate-50 relative overflow-hidden">
                           {productImage ? (
                             <>
                               <img src={productImage} alt={product.title} loading="lazy" decoding="async" fetchpriority="low" className={`w-full h-full object-cover transition-transform group-hover:scale-105 duration-300 ${outOfStock ? 'opacity-75 saturate-50' : ''}`} />
@@ -708,9 +627,9 @@ export default function InventoryView({
                           )}
                           
                           {hasExpirationAlert && !outOfStock && !isInactive && (
-                            <div className={`absolute top-1 right-1 max-w-[calc(100%-0.5rem)] rounded-md border px-1.5 py-0.5 text-[9px] font-black shadow-sm flex items-center gap-1 z-20 truncate ${isExpired ? 'bg-red-100 text-red-700 border-red-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`} title={expirationInfo.label}>
+                            <div className={`inventory-expiration absolute top-1 right-1 max-w-[calc(100%-0.5rem)] rounded-md border px-1.5 py-0.5 text-[9px] font-black shadow-sm flex items-center gap-1 z-20 ${isExpired ? 'bg-red-100 text-red-700 border-red-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`} title={expirationInfo.label}>
                               {isExpired ? <CalendarX size={9} /> : <CalendarClock size={9} />}
-                              <span className="truncate">{expirationInfo.label}</span>
+                              <span>{expirationInfo.label}</span>
                             </div>
                           )}
 
@@ -723,7 +642,7 @@ export default function InventoryView({
                             </div>
                           )}
                           
-                          {!outOfStock && !hasExpirationAlert && ((isWeight && product.stock <= 200) || (!isWeight && product.stock <= 5)) && (
+                          {!isInactive && !outOfStock && !hasExpirationAlert && ((isWeight && product.stock <= 200) || (!isWeight && product.stock <= 5)) && (
                             <div className={`absolute top-1 right-1 bg-red-500 text-white font-bold rounded-full shadow-sm flex items-center justify-center z-20 ${gridColumns > 6 ? 'w-3 h-3 p-0' : 'px-2 py-0.5 text-[10px] gap-1'}`}>
                               {gridColumns > 6 ? '' : <AlertTriangle size={10} />}
                               {gridColumns > 6 ? '' : 'BAJO'}
@@ -731,7 +650,7 @@ export default function InventoryView({
                           )}
                           
                           {isWeight && (
-                            <div className={`absolute top-1 left-1 bg-amber-500 text-white font-bold rounded shadow-sm flex items-center gap-0.5 z-20 ${gridColumns > 7 ? 'px-1 py-0.5' : 'px-1.5 py-0.5 text-[9px]'}`}>
+                            <div className={`inventory-weight absolute top-1 left-1 bg-amber-500 text-white font-bold rounded shadow-sm flex items-center gap-0.5 z-20 ${gridColumns > 7 ? 'px-1 py-0.5' : 'px-1.5 py-0.5 text-[9px]'}`}>
                               <Scale size={gridColumns > 7 ? 7 : 9} />
                               {gridColumns <= 7 && 'PESO'}
                             </div>
@@ -747,7 +666,7 @@ export default function InventoryView({
                             </div>
                           )}
                           <h3 className={`font-bold leading-tight mb-1 flex-1 ${gridColumns > 7 ? 'text-[10px] line-clamp-1' : 'text-[12px] line-clamp-2'} ${isExpired ? 'text-red-700' : outOfStock ? 'text-slate-600' : 'text-slate-800'}`}>{product.title}</h3>
-                          <div className={`flex justify-between items-end mt-auto ${gridColumns > 7 ? 'pt-1' : 'pt-1.5 border-t border-slate-100'}`}>
+                          <div className={`flex flex-wrap gap-1 justify-between items-end mt-auto ${gridColumns > 7 ? 'pt-1' : 'pt-1.5 border-t border-slate-100'}`}>
                             <div>
                               {gridColumns <= 6 && <p className="text-[9px] text-slate-400 leading-none">Precio</p>}
                               <p className={`font-bold text-slate-900 leading-tight ${gridColumns > 7 ? 'text-xs' : 'text-base'}`}>
@@ -755,14 +674,12 @@ export default function InventoryView({
                                 {isWeight && <span className="text-[9px] font-medium text-slate-400">/kg</span>}
                               </p>
                             </div>
-                            {gridColumns <= 8 && (
-                              <div className="text-right">
-                                {gridColumns <= 6 && <p className="text-[9px] text-slate-400 leading-none">Stock</p>}
-                                <p className={`font-bold leading-tight ${stockColor} ${gridColumns > 7 ? 'text-xs' : 'text-[13px]'}`}>
-                                  {formatStock(product)}
-                                </p>
-                              </div>
-                            )}
+                            <div className="ml-auto text-right">
+                              {gridColumns <= 6 && <p className="text-[9px] text-slate-400 leading-none">Stock</p>}
+                              <p className={`font-bold leading-tight ${stockColor} ${gridColumns > 7 ? 'text-xs' : 'text-[13px]'}`}>
+                                {formatStock(product)}
+                              </p>
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -771,12 +688,12 @@ export default function InventoryView({
                 </div>
               ) : (
                 /* VISTA LISTA */
-                <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                <div className="overflow-clip rounded-xl border border-slate-200 bg-white shadow-sm">
                   <div className="sticky top-0 z-10 grid grid-cols-[46px_120px_minmax(180px,1.65fr)_minmax(120px,1fr)_76px_88px] items-center gap-2 border-b border-slate-200 bg-slate-100/95 px-3 py-2 text-[10px] font-black uppercase text-slate-500 backdrop-blur min-[1920px]:grid-cols-[52px_132px_minmax(0,2.25fr)_126px_104px_118px]">
                     <span className="truncate">Foto</span>
-                    <span className="truncate">Codigo</span>
-                    <span className="truncate">Titulo</span>
-                    <span className="truncate">Categoria</span>
+                    <span className="truncate">Código</span>
+                    <span className="truncate">Título</span>
+                    <span className="truncate">Categoría</span>
                     <span className="text-right">Stock</span>
                     <span className="text-right">Precio</span>
                   </div>
@@ -785,9 +702,9 @@ export default function InventoryView({
                     const stockColor = getStockColorClass(product);
                     const outOfStock = isOutOfStock(product);
                     const isInactive = !getProductActiveState(product);
-                    const showInactiveBadge = isInactive && inactiveSearchResultIds.has(String(product.id));
-                    const isDeletedProduct = isDeletedProductRecord(product);
-                    const deletedInfo = getDeletedItemInfo(product);
+                    const showInactiveBadge = isInactive && showInactiveOnly;
+                    const isDeletedProduct = showInactiveBadge && isDeletedProductRecord(product);
+                    const deletedInfo = isDeletedProduct && getDeletedItemInfo(product);
                     const inactiveLabel = isDeletedProduct ? 'Eliminado' : 'Inhabilitado';
                     const inactiveTitle = isDeletedProduct
                       ? `Item eliminado${deletedInfo.reason ? `: ${deletedInfo.reason}` : ''}`
@@ -848,12 +765,12 @@ export default function InventoryView({
                             </span>
                           )}
                         </button>
-                        <span className="min-w-0 truncate text-[11px] font-semibold leading-tight text-slate-400" title={product.barcode || 'Sin codigo'}>
+                        <span className="min-w-0 truncate text-[11px] font-semibold leading-tight text-slate-400" title={product.barcode || 'Sin código'}>
                           <ScanBarcode size={11} className="mr-1 inline text-slate-300" />
                           {product.barcode || '-'}
                         </span>
                         <h4 className={`min-w-0 truncate text-[13px] font-semibold leading-tight ${isInactive ? 'text-slate-500' : isExpired ? 'text-red-700' : outOfStock ? 'text-slate-600' : 'text-slate-800'}`} title={product.title}>
-                          {product.title || 'Sin titulo'}
+                          {product.title || 'Sin título'}
                           {showInactiveBadge && (
                             <span
                               className={`ml-2 rounded px-1.5 py-0.5 text-[8px] font-black uppercase text-white ${isDeletedProduct ? 'bg-red-700' : 'bg-slate-700'}`}
@@ -865,7 +782,7 @@ export default function InventoryView({
                         </h4>
                         <div className={`flex min-w-0 items-center gap-1 overflow-hidden ${isCategoriesExpanded ? 'flex-wrap whitespace-normal' : 'whitespace-nowrap'}`} title={categoryTitle}>
                           {categoriesToRender.map((category) => (
-                            <span key={category} className="inline-flex max-w-full min-w-0 w-fit shrink-0 truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold leading-tight text-slate-500">
+                            <span key={category} className={`min-w-0 max-w-full rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold leading-tight text-slate-500 ${isCategoriesExpanded ? 'break-words' : 'truncate'}`}>
                               {category}
                             </span>
                           ))}
@@ -879,7 +796,8 @@ export default function InventoryView({
                                 );
                               }}
                               className="shrink-0 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-black leading-tight text-slate-500 transition hover:border-fuchsia-200 hover:text-fuchsia-600"
-                              title={isCategoriesExpanded ? 'Ocultar categorias' : categoryTitle}
+                              aria-expanded={isCategoriesExpanded}
+                              title={isCategoriesExpanded ? 'Ocultar categorías' : categoryTitle}
                             >
                               {isCategoriesExpanded ? '-' : `+${visibleCategories.length - 1}`}
                             </button>
@@ -920,7 +838,7 @@ export default function InventoryView({
             <button onClick={() => setSelectedProduct(null)} className="text-slate-400 hover:text-slate-700 hover:bg-slate-200 p-1 rounded-full transition"><X size={18} /></button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          <div className="custom-scrollbar flex-1 overflow-y-auto p-4 space-y-4">
             
             {/* Preview */}
             <div className="text-center">
@@ -1017,7 +935,7 @@ export default function InventoryView({
                 <div className="flex justify-between items-center text-[13px] border-b border-slate-200 pb-2">
                   <span className="text-slate-500 flex items-center gap-2"><CalendarX size={13} /> Vencimiento</span>
                   <span className={`font-bold ${isExpired ? 'text-red-600' : 'text-slate-700'}`}>
-                    {formatLocalDateOnlyAR(selectedProduct.expiration_date)}
+                    {formatProductExpirationDate(selectedProduct.expiration_date)}
                   </span>
                 </div>
               )}

@@ -1,12 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   X,
   Search,
   Trash2,
   AlertTriangle,
   FileText,
-  Barcode,
-  Package,
   ShoppingCart,
   User,
   Gift,
@@ -17,6 +15,8 @@ import {
 import { PAYMENT_METHODS } from '../../data';
 // ♻️ FIX: Importamos FancyPrice
 import AsyncActionButton from '../AsyncActionButton';
+import SaleDocumentationButton from '../history/SaleDocumentationButton';
+import SaleProductSearch from '../history/SaleProductSearch';
 import { FancyPrice } from '../FancyPrice';
 import usePendingAction from '../../hooks/usePendingAction';
 import {
@@ -24,73 +24,115 @@ import {
   getPaymentBreakdownTotals,
   getPaymentLineCashChange,
   getPaymentLineCashMissing,
-  getPaymentLineCashReceived,
   getPaymentLineChargedTotal,
   getPaymentSummary,
   normalizePaymentBreakdown,
+  rebuildEditedSalePayments,
 } from '../../utils/paymentBreakdown';
 import { normalizeLegacyOffer } from '../../utils/offerHelpers';
-import { getClientSearchTerms, memberMatchesSearchTerms } from '../../utils/clientSearch';
+import useMemberSearch from '../../hooks/useMemberSearch';
+import useIncrementalFeed from '../../hooks/useIncrementalFeed';
 import { parseDateTimeLocalValue, toDateTimeLocalValue } from '../../utils/saleDate';
 
 const roundCurrency = (value) => Math.round((Number(value) || 0) * 100) / 100;
 
+function TransactionMemberPicker({ members, selectedMemberId, selectedMemberLabel, onChange }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const matches = useMemberSearch(open ? members : null, query);
+  const feed = useIncrementalFeed(matches, { batchSize: 20, resetKey: query });
+
+  const selectMember = (id) => {
+    onChange(id);
+    setOpen(false);
+    setQuery('');
+  };
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className={`flex h-8 w-full items-center gap-1.5 rounded-lg border px-2 text-left text-[11px] font-bold transition-all ${
+          open || selectedMemberId
+            ? 'border-blue-200 bg-blue-50 text-blue-700 shadow-sm'
+            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
+        }`}
+        title="Filtrar por socio"
+      >
+        <User size={13} className={selectedMemberId ? 'text-blue-500' : 'text-slate-400'} />
+        <span className="min-w-0 flex-1 truncate">{selectedMemberLabel}</span>
+        <ChevronDown size={13} className={`shrink-0 text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
+      </button>
+
+      {open && (
+        <>
+          <div className="fixed inset-0 z-[210]" onClick={() => setOpen(false)} />
+          <div className="absolute left-0 top-full z-[220] mt-1.5 w-full min-w-[260px] rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
+            <div className="relative mb-2">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Buscar socio..."
+                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-2 text-xs font-semibold text-slate-700 outline-none transition focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-100"
+                autoFocus
+              />
+            </div>
+            <div ref={feed.scrollRef} onScroll={feed.handleScroll} className="custom-scrollbar max-h-52 overflow-y-auto pr-1">
+              <button
+                type="button"
+                onClick={() => selectMember('')}
+                className={`mb-1 flex h-8 w-full items-center rounded-lg px-2 text-left text-xs font-bold transition ${
+                  !selectedMemberId
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                Sin socio
+              </button>
+              {feed.visibleItems.map((member) => {
+                const memberNumber = member.memberNumber || member.member_number || '---';
+                return (
+                  <button
+                    key={member.id}
+                    type="button"
+                    onClick={() => selectMember(member.id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-bold transition ${
+                      String(member.id) === selectedMemberId
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'text-slate-600 hover:bg-slate-50'
+                    }`}
+                    title={`${member.name} #${memberNumber}`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{member.name}</span>
+                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">#{memberNumber}</span>
+                  </button>
+                );
+              })}
+              {matches.length === 0 && (
+                <p className="px-2 py-3 text-center text-xs font-semibold text-slate-400">Sin socios</p>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export const EditTransactionModal = ({
   transaction, onClose, inventory, setEditingTransaction,
-  transactionSearch, setTransactionSearch,
+  onTestSearchChange,
   editReason, setEditReason, onSave,
+  onOpenSaleDocumentation, documentationOpen = false,
   members = [],
   offers = [],
   canChangeSaleDate = false,
   registerOpenedAt = null,
 }) => {
-  const searchInputRef = useRef(null);
   const [initialSaleDateInput] = useState(() => transaction?.saleDateInput || '');
   const { isPending, runAction } = usePendingAction();
-  const [showMemberMenu, setShowMemberMenu] = useState(false);
-  const [memberFilterSearch, setMemberFilterSearch] = useState('');
-
-  // Auto-focus en el buscador para que la pistola láser funcione directo
-  useEffect(() => {
-    if (transaction?.id) {
-      setTimeout(() => searchInputRef.current?.focus(), 100);
-    }
-  }, [transaction?.id]);
-
-  // Lector de Código de Barras Global para el Modal
-  useEffect(() => {
-    let buffer = '';
-    let lastTime = 0;
-
-    const handleKeyDown = (e) => {
-      if (!transaction) return;
-      const target = e.target;
-      const isTypingField =
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.tagName === 'SELECT' ||
-        target?.isContentEditable;
-      if (isTypingField && target !== searchInputRef.current) return;
-      
-      if (e.key === 'Enter' && buffer.length > 3) {
-        e.preventDefault();
-        const scanned = buffer;
-        buffer = '';
-        const product = inventory.find(p => String(p.barcode) === scanned);
-        if (product) handleAddLocalItem(product);
-      } else if (e.key.length === 1) {
-        const now = Date.now();
-        if (now - lastTime > 50) buffer = ''; 
-        buffer += e.key;
-        lastTime = now;
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  // transaction already refreshes the scanner closure with the latest item handler.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transaction, inventory]);
 
   if (!transaction) return null;
 
@@ -119,17 +161,6 @@ export const EditTransactionModal = ({
   const getItemsSubtotal = (items = []) =>
     items.reduce((acc, i) => acc + getLineSubtotal(i), 0);
 
-  const formatProductStock = (product = {}) => {
-    const stock = Number(product.stock || 0);
-    if ((product.product_type || 'quantity') === 'weight') {
-      if (Math.abs(stock) >= 1000) {
-        return `${(stock / 1000).toLocaleString('es-AR', { maximumFractionDigits: 2 })} kg`;
-      }
-      return `${stock.toLocaleString('es-AR', { maximumFractionDigits: 0 })} g`;
-    }
-    return `${stock.toLocaleString('es-AR', { maximumFractionDigits: 0 })} u`;
-  };
-
   const getTransactionPaymentLines = (sourceTransaction, subtotal) => {
     if (Array.isArray(sourceTransaction.paymentBreakdown) && sourceTransaction.paymentBreakdown.length > 0) {
       return normalizePaymentBreakdown(
@@ -156,31 +187,7 @@ export const EditTransactionModal = ({
   const buildPaymentState = (sourceTransaction, items, requestedLines = null) => {
     const subtotal = roundCurrency(getItemsSubtotal(items));
     const sourceLines = requestedLines || getTransactionPaymentLines(sourceTransaction, subtotal);
-    const lineCount = sourceLines.length > 1 ? 2 : 1;
-    const primarySource = sourceLines[0] || createPaymentLine({ id: 'edit_payment_primary', method: 'Efectivo', amount: subtotal });
-    const secondarySource = sourceLines[1] || createPaymentLine({
-      id: 'edit_payment_secondary',
-      method: primarySource.method === 'Efectivo' ? 'Debito' : 'Efectivo',
-      amount: 0,
-    });
-    const primaryAmount = lineCount > 1
-      ? Math.min(Math.max(roundCurrency(primarySource.amount || 0), 0), subtotal)
-      : subtotal;
-    const secondaryAmount = lineCount > 1 ? Math.max(roundCurrency(subtotal - primaryAmount), 0) : 0;
-    const baseLines = lineCount > 1
-      ? [
-          { ...primarySource, amount: primaryAmount },
-          { ...secondarySource, amount: secondaryAmount },
-        ]
-      : [{ ...primarySource, amount: subtotal }];
-    const editLines = lineCount > 1
-      ? baseLines.map((line) =>
-          line.method === 'Efectivo'
-            ? { ...line, cashReceived: undefined, cashChange: 0 }
-            : line
-        )
-      : baseLines;
-    const normalizedLines = normalizePaymentBreakdown(editLines, primarySource.method || 'Efectivo', primarySource.installments || 0, 0, 0, subtotal);
+    const normalizedLines = rebuildEditedSalePayments(sourceLines, subtotal);
     const totals = getPaymentBreakdownTotals(normalizedLines);
     const payment = getPaymentSummary(normalizedLines, normalizedLines[0]?.method || 'Efectivo', normalizedLines[0]?.installments || 0);
 
@@ -190,12 +197,8 @@ export const EditTransactionModal = ({
       payment,
       paymentBreakdown: normalizedLines,
       installments: normalizedLines.find((line) => line.method === 'Credito')?.installments || 0,
-      cashReceived: normalizedLines
-        .filter((line) => line.method === 'Efectivo')
-        .reduce((sum, line) => sum + getPaymentLineCashReceived(line), 0),
-      cashChange: normalizedLines
-        .filter((line) => line.method === 'Efectivo')
-        .reduce((sum, line) => sum + getPaymentLineCashChange(line), 0),
+      cashReceived: totals.cashReceivedTotal,
+      cashChange: totals.cashChangeTotal,
     };
   };
 
@@ -236,7 +239,6 @@ export const EditTransactionModal = ({
       });
     }
     applyTransactionState(transaction, newItems);
-    setTransactionSearch('');
   }
 
   const handleUpdateItem = (index, field, value) => {
@@ -284,17 +286,11 @@ export const EditTransactionModal = ({
   const cashMissingAmount = paymentTotals.cashMissingTotal;
   const cashChangeAmount = paymentTotals.cashChangeTotal;
   const creditSurcharge = paymentTotals.surchargeTotal;
+  const showSubtotal = itemsSubtotal !== roundCurrency(transaction.total);
 
   const updatePaymentLines = (updater) => {
     const nextLines = typeof updater === 'function' ? updater(paymentLines.map((line) => ({ ...line }))) : updater;
-    const sanitizedLines = Array.isArray(nextLines) && nextLines.length > 1
-      ? nextLines.map((line) =>
-          line.method === 'Efectivo'
-            ? { ...line, cashReceived: undefined, cashChange: 0 }
-            : line
-        )
-      : nextLines;
-    applyTransactionState(transaction, transaction.items, sanitizedLines);
+    applyTransactionState(transaction, transaction.items, nextLines);
   };
 
   const handleSplitPaymentToggle = () => {
@@ -355,10 +351,6 @@ export const EditTransactionModal = ({
   const selectedMemberLabel = selectedMember
     ? `${selectedMember.name || 'Socio'} #${selectedMember.memberNumber || selectedMember.member_number || '---'}`
     : 'Sin socio';
-  const memberFilterTerms = getClientSearchTerms(memberFilterSearch);
-  const visibleMemberOptions = (members || []).filter((member) =>
-    memberMatchesSearchTerms(member, memberFilterTerms)
-  );
 
   const compactOffers = (offers || [])
     .map((offer) => ({ ...offer, canonical: offer.canonical || normalizeLegacyOffer(offer, {}, inventory) }))
@@ -448,9 +440,12 @@ export const EditTransactionModal = ({
     saleDateMoved && registerStart && !Number.isNaN(registerStart.getTime()) && nextSaleDate < registerStart,
   );
 
-  // Una venta que sale de un pedido no se edita acá: productos, pagos y puntos
-  // los maneja el pedido. Lo único que se puede tocar es la fecha (por ejemplo,
-  // un pedido viejo que se marcó "Retirado" hoy y cayó en la caja de hoy).
+  const documentationButton = (
+    <SaleDocumentationButton transaction={transaction} onOpen={onOpenSaleDocumentation}
+      disabled={isPending(`edit-transaction:${transaction.id}`)} />
+  );
+
+  // La documentación se guarda aparte. Productos, pagos y puntos siguen en Pedidos.
   if (transaction.orderId) {
     const savePending = isPending(`edit-transaction:${transaction.id}`);
     return (
@@ -466,9 +461,12 @@ export const EditTransactionModal = ({
                 <p className="text-[10px] text-slate-500"><FancyPrice amount={transaction.total} /> · {transaction.date} {transaction.time}</p>
               </div>
             </div>
-            <button type="button" onClick={onClose} className="p-1.5 bg-white border border-slate-200 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors">
-              <X size={16} />
-            </button>
+            <div className="flex items-center gap-2">
+              {documentationButton}
+              <button type="button" aria-label="Cerrar edición de venta" onClick={onClose} className="p-1.5 bg-white border border-slate-200 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors">
+                <X size={16} />
+              </button>
+            </div>
           </div>
           <form onSubmit={(event) => {
             event.preventDefault();
@@ -477,8 +475,8 @@ export const EditTransactionModal = ({
             });
           }} className="p-3">
             <p className="mb-3 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-[11px] font-semibold text-blue-800">
-              Productos, pagos y puntos se cambian desde Pedidos. Acá solo se puede corregir la fecha de la venta.
-              No hace falta borrar el pedido: borrarlo anula la venta y le quita los puntos al cliente.
+              Productos, pagos y puntos se cambian desde Pedidos. Acá podés corregir la fecha de la venta.
+              Borrar el pedido anula la venta y le quita los puntos al cliente.
             </p>
             <div className="mb-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
               <label htmlFor="edit-sale-date" className="text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1 flex items-center gap-1"><CalendarClock size={12} /> Fecha y hora de la venta</label>
@@ -521,7 +519,7 @@ export const EditTransactionModal = ({
 
   return (
     <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-[200] p-3 animate-in fade-in duration-200">
-      <div className="bg-white rounded-[14px] shadow-2xl w-full max-w-4xl flex flex-col max-h-[88vh] border border-slate-200">
+      <div className="sale-edit-dialog bg-white rounded-[14px] shadow-2xl w-full max-w-4xl flex flex-col max-h-[calc(100dvh-32px)] border border-slate-200">
         
         {/* HEADER */}
         <div className="flex justify-between items-center p-2.5 border-b border-slate-100 bg-slate-50/50 rounded-t-[14px]">
@@ -534,28 +532,33 @@ export const EditTransactionModal = ({
               <p className="text-[10px] text-slate-500">Agrega, quita o ajusta cantidades</p>
             </div>
           </div>
-          <button onClick={onClose} className="p-1.5 bg-white border border-slate-200 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors">
-            <X size={16} />
-          </button>
+          <div className="flex items-center gap-2">
+            {documentationButton}
+            <button type="button" aria-label="Cerrar edición de venta" onClick={onClose} className="p-1.5 bg-white border border-slate-200 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-50 transition-colors">
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         {/* BODY */}
-        <div className="grid h-[min(62vh,540px)] min-h-0 grid-cols-1 overflow-hidden bg-[#f8fafc] lg:grid-cols-[318px_minmax(0,1fr)]">
+        <div className="grid h-[540px] min-h-0 grid-cols-1 overflow-hidden bg-[#f8fafc] lg:grid-cols-[318px_minmax(0,1fr)]">
           <div className="min-h-0 space-y-1.5 overflow-y-auto border-r border-slate-200 p-2.5 custom-scrollbar">
-            <div className="grid grid-cols-2 gap-2">
-              <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 shadow-sm">
-                <p className="text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Subtotal</p>
-                <p className="mt-1 text-sm font-black text-slate-800"><FancyPrice amount={itemsSubtotal} /></p>
-              </div>
-              <div className="rounded-xl border border-green-200 bg-green-50 px-3 py-2 shadow-sm">
+            <div className={showSubtotal ? 'grid grid-cols-2 gap-2' : ''}>
+              {showSubtotal && (
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 shadow-sm">
+                  <p className="text-[9px] font-black uppercase tracking-[0.12em] text-slate-400">Subtotal</p>
+                  <p className="mt-1 text-sm font-black text-slate-800"><FancyPrice amount={itemsSubtotal} /></p>
+                </div>
+              )}
+              <div className={`rounded-xl border border-green-200 bg-green-50 px-3 py-2 shadow-sm ${showSubtotal ? '' : 'flex items-center justify-between'}`}>
                 <p className="text-[9px] font-black uppercase tracking-[0.12em] text-green-600">Total</p>
-                <p className="mt-1 text-sm font-black text-green-700"><FancyPrice amount={transaction.total} /></p>
+                <p className="text-sm font-black text-green-700"><FancyPrice amount={transaction.total} /></p>
               </div>
             </div>
 
             {creditSurcharge > 0 && (
               <div className="rounded-xl border border-blue-100 bg-blue-50 px-3 py-2 text-[11px] font-bold text-blue-800">
-                <AlertTriangle size={13} className="mr-1 inline" /> Recargo credito: <FancyPrice amount={creditSurcharge} />
+                <AlertTriangle size={13} className="mr-1 inline" /> Recargo crédito <FancyPrice amount={creditSurcharge} />
               </div>
             )}
 
@@ -569,96 +572,12 @@ export const EditTransactionModal = ({
                 </span>
               </div>
 
-              <select
-                className="hidden"
-                value={selectedMemberId}
-                onChange={(e) => handleMemberChange(e.target.value)}
-              >
-                <option value="">Sin socio</option>
-                {(members || []).map((member) => (
-                  <option key={member.id} value={member.id}>
-                    {member.name} #{member.memberNumber || member.member_number || '---'}
-                  </option>
-                ))}
-              </select>
-
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setShowMemberMenu((prev) => !prev)}
-                  className={`flex h-8 w-full items-center gap-1.5 rounded-lg border px-2 text-left text-[11px] font-bold transition-all ${
-                    showMemberMenu || selectedMemberId
-                      ? 'border-blue-200 bg-blue-50 text-blue-700 shadow-sm'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white'
-                  }`}
-                  title="Filtrar por socio"
-                >
-                  <User size={13} className={selectedMemberId ? 'text-blue-500' : 'text-slate-400'} />
-                  <span className="min-w-0 flex-1 truncate">{selectedMemberLabel}</span>
-                  <ChevronDown size={13} className={`shrink-0 text-slate-400 transition-transform ${showMemberMenu ? 'rotate-180' : ''}`} />
-                </button>
-
-                {showMemberMenu && (
-                  <>
-                    <div className="fixed inset-0 z-[210]" onClick={() => setShowMemberMenu(false)} />
-                    <div className="absolute left-0 top-full z-[220] mt-1.5 w-full min-w-[260px] rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
-                      <div className="relative mb-2">
-                        <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                        <input
-                          value={memberFilterSearch}
-                          onChange={(event) => setMemberFilterSearch(event.target.value)}
-                          placeholder="Buscar socio..."
-                          className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-2 text-xs font-semibold text-slate-700 outline-none transition focus:border-blue-300 focus:bg-white focus:ring-2 focus:ring-blue-100"
-                          autoFocus
-                        />
-                      </div>
-                      <div className="custom-scrollbar max-h-52 overflow-y-auto pr-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            handleMemberChange('');
-                            setShowMemberMenu(false);
-                            setMemberFilterSearch('');
-                          }}
-                          className={`mb-1 flex h-8 w-full items-center rounded-lg px-2 text-left text-xs font-bold transition ${
-                            !selectedMemberId
-                              ? 'bg-blue-50 text-blue-700'
-                              : 'text-slate-600 hover:bg-slate-50'
-                          }`}
-                        >
-                          Sin socio
-                        </button>
-                        {visibleMemberOptions.map((member) => {
-                          const memberNumber = member.memberNumber || member.member_number || '---';
-                          return (
-                            <button
-                              key={member.id}
-                              type="button"
-                              onClick={() => {
-                                handleMemberChange(member.id);
-                                setShowMemberMenu(false);
-                                setMemberFilterSearch('');
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs font-bold transition ${
-                                String(member.id) === selectedMemberId
-                                  ? 'bg-blue-50 text-blue-700'
-                                  : 'text-slate-600 hover:bg-slate-50'
-                              }`}
-                              title={`${member.name} #${memberNumber}`}
-                            >
-                              <span className="min-w-0 flex-1 truncate">{member.name}</span>
-                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">#{memberNumber}</span>
-                            </button>
-                          );
-                        })}
-                        {visibleMemberOptions.length === 0 && (
-                          <p className="px-2 py-3 text-center text-xs font-semibold text-slate-400">Sin socios</p>
-                        )}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
+              <TransactionMemberPicker
+                members={members}
+                selectedMemberId={selectedMemberId}
+                selectedMemberLabel={selectedMemberLabel}
+                onChange={handleMemberChange}
+              />
 
               <div className="mt-2 grid grid-cols-[1fr_auto] gap-2">
                 <label className="block">
@@ -709,7 +628,7 @@ export const EditTransactionModal = ({
               <div className="mb-2 flex items-center justify-between gap-2">
                 <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Pago</p>
                 <button type="button" onClick={handleSplitPaymentToggle} className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-black text-slate-600 transition hover:bg-slate-100">
-                  {isSplitPayment ? 'Un solo pago' : 'Dividir pago'}
+                  {isSplitPayment ? 'Pasar a un solo pago' : 'Dividir pago'}
                 </button>
               </div>
 
@@ -718,32 +637,24 @@ export const EditTransactionModal = ({
                   const isCash = line.method === 'Efectivo';
                   const cashMissing = getPaymentLineCashMissing(line);
                   const cashChange = getPaymentLineCashChange(line);
+                  const chargedTotal = getPaymentLineChargedTotal(line);
                   return (
                     <div key={line.id || `edit-payment-${lineIndex}`} className="rounded-xl border border-slate-200 bg-slate-50 p-2">
                       <div className="grid grid-cols-[1fr_96px] gap-2">
-                        <select className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500" value={line.method} onChange={(e) => handlePaymentLineMethodChange(lineIndex, e.target.value)}>
+                        <select aria-label={`Medio de pago ${lineIndex + 1}`} className="min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500" value={line.method} onChange={(e) => handlePaymentLineMethodChange(lineIndex, e.target.value)}>
                           {PAYMENT_METHODS.map((m) => (<option key={m.id} value={m.id}>{m.label}</option>))}
                         </select>
                         {isSplitPayment && lineIndex === 0 ? (
-                          <input type="number" min="0" step="1" className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-[11px] font-black text-slate-700 outline-none focus:ring-2 focus:ring-blue-500" value={line.amount} onChange={(e) => handlePrimaryPaymentAmountChange(e.target.value)} />
+                          <input type="number" aria-label="Importe del primer pago" min="0" step="1" className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-[11px] font-black text-slate-700 outline-none focus:ring-2 focus:ring-blue-500" value={line.amount} onChange={(e) => handlePrimaryPaymentAmountChange(e.target.value)} />
                         ) : (
                           <div className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-[11px] font-black text-slate-700"><FancyPrice amount={line.amount} /></div>
                         )}
                       </div>
 
                       {line.method === 'Credito' && (
-                        <select className="mt-2 w-full rounded-lg border border-blue-200 bg-white px-2 py-1.5 text-[11px] font-bold text-blue-800 outline-none focus:ring-2 focus:ring-blue-500" value={Number(line.installments || 1)} onChange={(e) => updatePaymentLines((lines) => lines.map((entry, index) => index === lineIndex ? { ...entry, installments: Number(e.target.value || 1) || 1 } : entry))}>
+                        <select aria-label={`Cuotas del pago ${lineIndex + 1}`} className="mt-2 w-full rounded-lg border border-blue-200 bg-white px-2 py-1.5 text-[11px] font-bold text-blue-800 outline-none focus:ring-2 focus:ring-blue-500" value={Number(line.installments || 1)} onChange={(e) => updatePaymentLines((lines) => lines.map((entry, index) => index === lineIndex ? { ...entry, installments: Number(e.target.value || 1) || 1 } : entry))}>
                           <option value={1}>1 pago</option><option value={3}>3 cuotas</option><option value={6}>6 cuotas</option><option value={12}>12 cuotas</option>
                         </select>
-                      )}
-
-                      {isCash && isSplitPayment && (
-                        <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1.5">
-                          <p className="text-[9px] font-black uppercase tracking-[0.1em] text-emerald-700">Pagado con efectivo</p>
-                          <p className="mt-0.5 text-[11px] font-black text-emerald-800">
-                            <FancyPrice amount={getPaymentLineChargedTotal(line)} />
-                          </p>
-                        </div>
                       )}
 
                       {isCash && !isSplitPayment && (
@@ -758,95 +669,29 @@ export const EditTransactionModal = ({
                           </div>
                         </div>
                       )}
-                      <p className="mt-1 text-right text-[10px] font-bold text-slate-500">Cobra <FancyPrice amount={getPaymentLineChargedTotal(line)} /></p>
+                      {chargedTotal !== Number(line.amount) && (
+                        <p className="mt-1 text-right text-[10px] font-bold text-slate-500">Cobra <FancyPrice amount={chargedTotal} /></p>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
           
-          {/* Buscador */}
-          <div className="relative hidden">
-            <div className="flex items-center border border-slate-200 rounded-xl px-3 bg-white shadow-sm focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-blue-500 transition-all">
-              <Search size={16} className="text-slate-400" />
-              <input
-                ref={searchInputRef}
-                type="text" 
-                placeholder="Buscar por nombre o escanear código de barras..." 
-                className="w-full p-2 bg-transparent text-xs outline-none text-slate-700"
-                value={transactionSearch} 
-                onChange={(e) => setTransactionSearch(e.target.value)} 
-              />
-              <Barcode size={18} className="text-slate-300" />
-            </div>
-            
-            {transactionSearch && (
-              <div className="absolute top-full left-0 right-0 mt-1 bg-white border border-slate-200 shadow-xl rounded-xl max-h-48 overflow-y-auto z-20 p-1 animate-in fade-in slide-in-from-top-2">
-                {inventory.filter((p) => p.title.toLowerCase().includes(transactionSearch.toLowerCase())).map((p) => (
-                  <button key={p.id} onClick={() => handleAddLocalItem(p)} className="w-full text-left p-2.5 hover:bg-blue-50 text-sm flex justify-between items-center rounded-lg transition-colors group">
-                    <span className="font-medium text-slate-700 group-hover:text-blue-700 flex min-w-0 items-center gap-2">
-                      <Package size={14} className="shrink-0 text-slate-400" />
-                      <span className="min-w-0 truncate">{p.title}</span>
-                      <span className="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-black text-slate-500 group-hover:border-blue-200 group-hover:bg-blue-50 group-hover:text-blue-600">
-                        {formatProductStock(p)}
-                      </span>
-                    </span>
-                    {/* ♻️ FIX: FancyPrice en el precio del buscador */}
-                    <span className="font-bold text-slate-800">
-                      <FancyPrice amount={p.price} />
-                    </span>
-                  </button>
-                ))}
-                {inventory.filter((p) => p.title.toLowerCase().includes(transactionSearch.toLowerCase())).length === 0 && (
-                   <div className="p-3 text-center text-sm text-slate-500">No se encontraron productos.</div>
-                )}
-              </div>
-            )}
-          </div>
-
           </div>
 
           <div className="min-h-0 overflow-y-auto p-2.5 custom-scrollbar">
-          <div className="relative mb-2">
-            <div className="flex items-center border border-slate-200 rounded-xl px-3 bg-white shadow-sm focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-blue-500 transition-all">
-              <Search size={16} className="text-slate-400" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                placeholder="Buscar por nombre o escanear codigo de barras..."
-                className="w-full p-2 bg-transparent text-xs outline-none text-slate-700"
-                value={transactionSearch}
-                onChange={(e) => setTransactionSearch(e.target.value)}
-              />
-              <Barcode size={18} className="text-slate-300" />
-            </div>
-
-            {transactionSearch && (
-              <div className="absolute top-full left-0 right-0 mt-1 bg-white border border-slate-200 shadow-xl rounded-xl max-h-48 overflow-y-auto z-20 p-1 animate-in fade-in slide-in-from-top-2">
-                {inventory.filter((p) => p.title.toLowerCase().includes(transactionSearch.toLowerCase())).map((p) => (
-                  <button key={p.id} onClick={() => handleAddLocalItem(p)} className="w-full text-left p-2.5 hover:bg-blue-50 text-sm flex justify-between items-center rounded-lg transition-colors group">
-                    <span className="font-medium text-slate-700 group-hover:text-blue-700 flex min-w-0 items-center gap-2">
-                      <Package size={14} className="shrink-0 text-slate-400" />
-                      <span className="min-w-0 truncate">{p.title}</span>
-                      <span className="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-black text-slate-500 group-hover:border-blue-200 group-hover:bg-blue-50 group-hover:text-blue-600">
-                        {formatProductStock(p)}
-                      </span>
-                    </span>
-                    <span className="font-bold text-slate-800">
-                      <FancyPrice amount={p.price} />
-                    </span>
-                  </button>
-                ))}
-                {inventory.filter((p) => p.title.toLowerCase().includes(transactionSearch.toLowerCase())).length === 0 && (
-                   <div className="p-3 text-center text-sm text-slate-500">No se encontraron productos.</div>
-                )}
-              </div>
-            )}
-          </div>
+          <SaleProductSearch
+            key={transaction.id}
+            inventory={inventory}
+            onAdd={handleAddLocalItem}
+            onTestSearchChange={onTestSearchChange}
+            documentationOpen={documentationOpen}
+          />
           <p className="mb-2 text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Productos</p>
           <div className="space-y-1.5">
             {transaction.items.map((item, index) => {
-              const isWeight = item.product_type === 'weight' || item.isWeight || (item.qty > 20 && item.price < 50);
+              const isWeight = item.product_type === 'weight' || item.isWeight === true;
               const rowTotal = getLineSubtotal(item);
 
               return (
@@ -854,7 +699,7 @@ export const EditTransactionModal = ({
                   
                   {/* Nombre */}
                   <div className="flex-1 min-w-[120px]">
-                    <p className="text-xs font-bold text-slate-800 truncate" title={item.title}>{item.title}</p>
+                    <p className="text-xs font-bold text-slate-800 [overflow-wrap:anywhere]" title={item.title}>{item.title}</p>
                     <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400">{isWeight ? 'Venta por Peso' : 'Unidades'}</span>
                   </div>
 
@@ -874,7 +719,8 @@ export const EditTransactionModal = ({
                       <input 
                         type="number" 
                         min="1"
-                        step={isWeight ? "10" : "1"}
+                        aria-label={`Cantidad de ${item.title} en ${isWeight ? 'gramos' : 'unidades'}`}
+                        step="1"
                         className="w-full pr-6 pl-2 py-1.5 text-xs font-bold border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" 
                         value={item.qty} 
                         onChange={(e) => handleUpdateItem(index, 'qty', e.target.value)} 
@@ -893,7 +739,7 @@ export const EditTransactionModal = ({
                   </div>
 
                   {/* Eliminar */}
-                  <button type="button" onClick={() => handleRemoveLocalItem(index)} className="w-8 h-8 flex items-center justify-center bg-red-50 text-red-500 rounded-lg hover:bg-red-500 hover:text-white transition-colors mt-3">
+                  <button type="button" aria-label={`Quitar ${item.title}`} onClick={() => handleRemoveLocalItem(index)} className="w-8 h-8 flex items-center justify-center bg-red-50 text-red-500 rounded-lg hover:bg-red-500 hover:text-white transition-colors mt-3">
                     <Trash2 size={14} />
                   </button>
 
@@ -1005,7 +851,8 @@ export const EditTransactionModal = ({
             </div>
           )}
 
-          <div className="mb-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
+          <div className="grid items-start gap-x-4 gap-y-2 mb-2 lg:grid-cols-[minmax(260px,1fr)_2fr]">
+          <div>
             <label htmlFor="edit-sale-date" className="text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1 flex items-center gap-1"><CalendarClock size={12} /> Fecha y hora de la venta</label>
             {canChangeSaleDate ? (
               <input
@@ -1029,9 +876,10 @@ export const EditTransactionModal = ({
             )}
           </div>
 
-          <div className="mb-2">
-            <label className="text-[10px] font-bold text-amber-600 uppercase tracking-wide block mb-1 flex items-center gap-1"><FileText size={12} /> Motivo / Nota de la modificación (Opcional)</label>
-            <textarea className="w-full px-3 py-2 border border-amber-200 rounded-lg text-sm bg-amber-50 focus:ring-2 focus:ring-amber-500 outline-none text-amber-900" rows="2" placeholder="Ej: Me equivoqué en el precio, el cliente sumó un producto..." value={editReason} onChange={(e) => setEditReason(e.target.value)}></textarea>
+          <div>
+            <label htmlFor="edit-sale-reason" className="text-[10px] font-bold text-amber-600 uppercase tracking-wide mb-1 flex items-center gap-1"><FileText size={12} /> Motivo / Nota de la modificación (Opcional)</label>
+            <textarea id="edit-sale-reason" className="block w-full px-3 py-2 border border-amber-200 rounded-lg text-sm bg-amber-50 focus:ring-2 focus:ring-amber-500 outline-none text-amber-900" rows="1" placeholder="Ej. El cliente sumó un producto…" value={editReason} onChange={(e) => setEditReason(e.target.value)}></textarea>
+          </div>
           </div>
 
           <AsyncActionButton type="submit" pending={isPending(`edit-transaction:${transaction.id}`)} disabled={transaction.items.length === 0 || cashMissingAmount > 0 || isPending(`edit-transaction:${transaction.id}`)} loadingLabel="Guardando..." className="w-full bg-blue-600 text-white py-2.5 rounded-xl font-bold hover:bg-blue-700 transition-all shadow-md disabled:bg-slate-300 disabled:cursor-not-allowed">

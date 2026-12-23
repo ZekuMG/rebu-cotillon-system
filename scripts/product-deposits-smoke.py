@@ -1,0 +1,198 @@
+"""Exercise the compiled app in local demo mode; no cloud business writes."""
+import json
+import os
+import re
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+origin = os.environ.get('REBU_TEST_URL', 'http://127.0.0.1:5174')
+out = Path('test-results/product-deposits-ui')
+out.mkdir(parents=True, exist_ok=True)
+
+def no_overflow(locator):
+    problems = locator.evaluate('''(root) => [...root.querySelectorAll('button,input:not([type=radio]),textarea,select,table')].filter(el=>{const r=el.getBoundingClientRect();return r.width && r.height && (r.left < -1 || r.right > document.documentElement.clientWidth+1);}).map(el=>({html:el.outerHTML.slice(0,100),rect:el.getBoundingClientRect().toJSON(),viewport:innerWidth,root:root.getBoundingClientRect().toJSON()}))''')
+    if problems:
+        locator.page.screenshot(path=str(out / 'overflow.png'))
+    assert not problems, json.dumps(problems)
+
+def dismiss(page):
+    page.get_by_role('button', name='Entendido', exact=True).click()
+
+def more(page, action):
+    page.get_by_role('button', name='Más acciones', exact=True).click()
+    page.get_by_role('button', name=action, exact=True).click()
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(origin + '/?demo=1', wait_until='networkidle')
+    page.get_by_role('button', name=re.compile('Caja', re.I)).click()
+    page.locator('input[type="password"]').fill('4321')
+    page.get_by_role('button', name='Ingresar', exact=True).click()
+    expect(page.get_by_text('Modo demo local', exact=True)).to_be_visible()
+    page.get_by_role('button', name='Pedidos', exact=True).click()
+    page.get_by_role('button', name='Productos señados', exact=True).click()
+    page.get_by_role('button', name='Registrar seña', exact=True).click()
+    dialog = page.get_by_role('dialog', name='Registrar seña', exact=True)
+    dialog.locator('header button').focus()
+    page.keyboard.press('Shift+Tab')
+    expect(dialog.get_by_role('button', name='Registrar seña', exact=True)).to_be_focused()
+    page.keyboard.press('Tab')
+    expect(dialog.locator('header button')).to_be_focused()
+    dialog.get_by_role('button', name='Registrar seña', exact=True).click()
+    expect(dialog.get_by_role('alert')).to_contain_text('Elegí el socio')
+    expect(dialog.get_by_role('textbox', name='Buscar socio para la seña')).to_be_focused()
+    dialog.locator('.pd-member-results button').first.click()
+    expect(dialog.get_by_role('textbox', name='Buscar producto para señar')).to_be_focused()
+    product_button = dialog.locator('.product-deposit-catalog button:not(:disabled)').first
+    product_name = product_button.get_attribute('aria-label').removeprefix('Agregar ')
+    product_button.click()
+    quantity = dialog.get_by_role('spinbutton', name=f'Cantidad de {product_name}', exact=True)
+    quantity.fill('51')
+    expect(dialog.locator('#pd-stock-0')).to_contain_text('hasta 50')
+    dialog.get_by_role('button', name='Registrar seña', exact=True).click()
+    expect(dialog).to_be_visible()
+    expect(quantity).to_be_focused()
+    quantity.fill('1')
+    amount = dialog.get_by_role('spinbutton', name='Monto de seña', exact=True)
+    amount.fill('0')
+    dialog.get_by_role('button', name='Registrar seña', exact=True).click()
+    expect(dialog.get_by_role('alert')).to_contain_text('mayor a cero')
+    expect(amount).to_be_focused()
+    amount.fill('100')
+    dialog.get_by_role('spinbutton', name='Efectivo recibido', exact=True).fill('150')
+    expect(dialog.get_by_role('status')).to_contain_text('Vuelto a entregar')
+    dialog.get_by_role('spinbutton', name='Efectivo recibido', exact=True).fill('100')
+    dialog.locator('.pd-optional summary').click()
+    dialog.get_by_label('Fecha de retiro', exact=True).fill('2026-12-01')
+    dialog.get_by_placeholder('Ej.: guardar junto a caja…').fill('Guardar junto a caja')
+    dialog.locator('.pd-optional summary').click()
+
+    for theme in ['light', 'dark']:
+        page.evaluate('(theme) => document.documentElement.dataset.theme = theme', theme)
+        for width, height in [(1440, 900), (1080, 720), (1024, 600), (640, 720), (390, 740)]:
+            page.set_viewport_size({"width": width, "height": height})
+            expect(dialog.locator('header')).to_be_in_viewport()
+            expect(dialog.locator('footer')).to_be_in_viewport()
+            dialog.locator('.product-deposit-scroll').evaluate('(el)=>el.scrollTo({top:0})')
+            no_overflow(dialog)
+            contrast = dialog.get_by_role('button', name='Registrar seña', exact=True).evaluate('''(button) => {const style=getComputedStyle(button); const ctx=document.createElement('canvas').getContext('2d'); const luminance=(color)=>{ctx.fillStyle=color;ctx.fillRect(0,0,1,1);const rgb=[...ctx.getImageData(0,0,1,1).data].slice(0,3).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4;});return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;};const a=luminance(style.color),b=luminance(style.backgroundColor);return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);}''')
+            assert contrast >= 4.5, f'Confirmation button contrast: {contrast}'
+            page.screenshot(path=str(out / f'form-{theme}-{width}.png'))
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("document.documentElement.dataset.theme='light'")
+    dialog.evaluate('(form)=>{form.requestSubmit();form.requestSubmit();}')
+    expect(dialog).not_to_be_visible()
+    dismiss(page)
+    expect(page.locator('.pd-record')).to_have_count(1)
+    expect(page.locator('.pd-record')).to_contain_text(product_name)
+    expect(page.locator('.pd-record')).to_contain_text('Falta pagar')
+    expect(page.get_by_role('button', name='Marcar retirado', exact=True)).to_have_count(0)
+    expect(page.get_by_role('button', name='Cobrar saldo', exact=True)).to_be_visible()
+    page.screenshot(path=str(out / 'pending-light.png'))
+
+    for theme in ['light', 'dark']:
+        page.evaluate('(theme)=>document.documentElement.dataset.theme=theme', theme)
+        for width, height in [(1080, 720), (1024, 600), (640, 720), (390, 740)]:
+            page.set_viewport_size({"width": width, "height": height})
+            no_overflow(page.locator('.product-deposits-workspace'))
+            if width <= 850:
+                page.get_by_role('button', name='← Volver al listado', exact=True).click()
+                expect(page.locator('.pd-record')).to_be_visible()
+                page.locator('.pd-record').click()
+            expect(page.get_by_role('button', name='Cobrar saldo', exact=True)).to_be_visible()
+            page.screenshot(path=str(out / f'detail-{theme}-{width}.png'))
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.evaluate("document.documentElement.dataset.theme='light'")
+
+    page.get_by_role('textbox', name='Buscar productos señados').fill(product_name)
+    expect(page.locator('.pd-record')).to_have_count(1)
+    page.get_by_role('button', name='Para retirar', exact=True).click()
+    expect(page.locator('.pd-record')).to_have_count(0)
+    page.get_by_role('button', name='Limpiar', exact=True).click()
+    page.get_by_role('button', name='Más acciones', exact=True).focus()
+    page.keyboard.press('Enter')
+    expect(page.locator('.pd-more-panel')).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(page.locator('.pd-more-panel')).not_to_be_visible()
+    expect(page.get_by_role('button', name='Más acciones', exact=True)).to_be_focused()
+    more(page, 'Editar reserva')
+    edit = page.get_by_role('dialog', name='Editar productos señados')
+    edit_qty = edit.get_by_role('spinbutton', name=f'Cantidad de {product_name}', exact=True)
+    edit_qty.fill('50')
+    expect(edit.get_by_role('alert')).to_have_count(0)
+    edit_qty.fill('51')
+    expect(edit.get_by_role('alert')).to_contain_text('hasta 50')
+    edit_qty.fill('1')
+    edit.get_by_label('Fecha de retiro', exact=True).fill('2026-12-02')
+    edit.get_by_role('button', name='Guardar cambios', exact=True).click()
+    expect(edit).not_to_be_visible()
+    dismiss(page)
+    expect(page.locator('.pd-pickup')).to_contain_text('02/12/26')
+
+    # Long names, descriptions and large amounts must keep every column inside
+    # the pane, including the narrow list/detail navigation.
+    stress = ['.pd-detail h2', '.pd-products tbody tr:first-child td strong', '.pd-balance dd']
+    originals = [page.locator(selector).inner_text() for selector in stress]
+    for selector, text in zip(stress, ['Nombre y apellido de un socio con varias palabras ' * 3, 'Producto con una descripción extensa y una variante especial ' * 4, '$1.234.567.890,00']):
+        page.locator(selector).evaluate('(element,text)=>element.textContent=text', text)
+    for width, height in [(1024, 600), (640, 720), (390, 740)]:
+        page.set_viewport_size({"width": width, "height": height})
+        no_overflow(page.locator('.product-deposits-workspace'))
+        page.screenshot(path=str(out / f'long-content-{width}.png'))
+    for selector, text in zip(stress, originals):
+        page.locator(selector).evaluate('(element,text)=>element.textContent=text', text)
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    page.get_by_role('button', name='Falta pagar', exact=True).click()
+    page.get_by_role('button', name='Cobrar saldo', exact=True).click()
+    payment = page.get_by_role('dialog', name='Cobrar saldo', exact=True)
+    payment.get_by_role('spinbutton', name='Monto a cobrar', exact=True).fill('3401')
+    payment.get_by_role('button', name=re.compile('Confirmar pago de')).click()
+    expect(payment.get_by_role('alert')).to_contain_text('superar')
+    payment.get_by_role('spinbutton', name='Monto a cobrar', exact=True).fill('3400')
+    payment.get_by_role('button', name='Dividir entre dos medios de pago', exact=True).click()
+    payment.get_by_role('spinbutton', name='Importe del primer medio de pago', exact=True).fill('1700')
+    payment.get_by_role('radio', name='Mercado Pago', exact=True).first.check()
+    expect(payment.locator('.pd-split-balance')).to_contain_text('1.700,00')
+    page.screenshot(path=str(out / 'payment-split.png'))
+    payment.evaluate('(form)=>{form.requestSubmit();form.requestSubmit();}')
+    expect(payment).not_to_be_visible()
+    dismiss(page)
+    expect(page.locator('.pd-detail .pd-status')).to_contain_text('Listo para retirar')
+    expect(page.get_by_role('button', name='Cobrar saldo', exact=True)).to_have_count(0)
+    page.locator('.pd-payments summary').click()
+    expect(page.locator('.pd-history-entry')).to_have_count(2)
+    page.screenshot(path=str(out / 'ready-light.png'))
+    page.get_by_role('button', name='Para retirar', exact=True).click()
+    page.get_by_role('button', name='Marcar retirado', exact=True).click()
+    page.get_by_role('button', name='Sí, marcar', exact=True).click()
+    dismiss(page)
+    expect(page.locator('.pd-detail .pd-status')).to_contain_text('Retirado')
+
+    page.get_by_role('button', name='Registrar seña', exact=True).click()
+    new_dialog = page.get_by_role('dialog', name='Registrar seña', exact=True)
+    new_dialog.locator('.pd-member-results button').first.click()
+    product = new_dialog.get_by_role('button', name=f'Agregar {product_name}', exact=True)
+    before_reserving = product.locator('span').inner_text()
+    product.click()
+    new_dialog.get_by_role('spinbutton', name='Monto de seña', exact=True).fill('100')
+    new_dialog.get_by_role('button', name='Registrar seña', exact=True).click()
+    dismiss(page)
+    more(page, 'Cancelar reserva')
+    page.get_by_role('button', name='Devolver seña', exact=True).click()
+    dismiss(page)
+    expect(page.locator('.pd-detail .pd-status')).to_contain_text('Cancelado')
+    page.get_by_role('button', name='Registrar seña', exact=True).click()
+    reopened = page.get_by_role('dialog', name='Registrar seña', exact=True)
+    expect(reopened.get_by_role('button', name=f'Agregar {product_name}', exact=True).locator('span')).to_have_text(before_reserving)
+    reopened.get_by_role('button', name='Volver', exact=True).click()
+    page.get_by_role('button', name='Presupuestos y pedidos', exact=True).click()
+    expect(page.locator('.order-record-card')).to_have_count(0)
+    expect(page.get_by_role('button', name='Nuevo presupuesto', exact=True)).to_be_visible()
+    assert not errors, json.dumps(errors)
+    print('PASS: field validation/focus, stock limits/editing, cash change, duplicate submits, payment/split, collection, refund, separate budgets and 18 responsive/theme screenshots.')
+    browser.close()

@@ -1,0 +1,81 @@
+.compact-form-dialog { --compact-submit-bg: #102033; --compact-submit-hover: #1e3a5f; display: flex; flex-direction: column; width: 100%; max-width: 520px; max-height: calc(100dvh - 32px); overflow: hidden; border: 1px solid var(--rebu-border); border-radius: 10px; background: var(--rebu-surface-1); color: var(--rebu-text-primary); }
+.compact-form-header { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--rebu-border); background: var(--rebu-surface-2); }
+.compact-form-header h3 { font-size: 15px; line-height: 20px; font-weight: 750; }
+.compact-form-header > button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 5px; color: var(--rebu-text-tertiary); }
+.compact-form-header > button:hover { background: var(--rebu-control); color: var(--rebu-text-primary); }
+.compact-form { display: flex; flex-direction: column; min-height: 0; }
+.compact-form-body { flex: 1 1 auto; display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px; }
+.compact-form-field { min-width: 0; }
+.compact-form-field > label, .compact-form-field-label, .compact-form legend { display: block; margin-bottom: 4px; color: var(--rebu-text-secondary); font-size: 10px; line-height: 14px; font-weight: 700; }
+.compact-form :where(input:not([type='checkbox']):not([type='range']):not([type='file']), select, textarea) { width: 100%; min-width: 0; height: 34px; border: 1px solid var(--rebu-border); border-radius: 5px; padding: 0 10px; background: var(--rebu-control-inset); color: var(--rebu-text-primary); font-size: 12px; line-height: 18px; outline: none; }
+.compact-form textarea { height: auto; min-height: 54px; padding: 7px 10px; resize: vertical; }
+.compact-form-number, .compact-form input[type='number'], .compact-form input[type='date'] { font-variant-numeric: tabular-nums; }
+.compact-form :is(button, input, select, textarea):focus-visible, .compact-form-header button:focus-visible { outline: 2px solid var(--rebu-brand); outline-offset: 2px; }
+.compact-form :is(input, select, textarea):disabled { cursor: not-allowed; opacity: .65; }
+.compact-form input[aria-invalid='true'] { border-color: var(--rebu-danger); }
+.compact-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.compact-form-help { color: var(--rebu-text-tertiary); font-size: 10px; line-height: 15px; }
+.compact-form-error { padding: 8px 10px; border: 1px solid var(--rebu-danger-border); border-radius: 5px; background: var(--rebu-danger-bg); color: var(--rebu-danger); font-size: 11px; line-height: 16px; }
+.compact-form-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; flex-shrink: 0; min-width: 0; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--rebu-border); background: var(--rebu-surface-2); }
+.compact-form-footer button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 34px; padding: 0 12px; border: 1px solid var(--rebu-border); border-radius: 5px; background: var(--rebu-control); color: var(--rebu-text-secondary); font-size: 11px; line-height: 16px; font-weight: 700; }
+.compact-form-footer button:hover { background: var(--rebu-surface-3); border-color: var(--rebu-border-strong); }
+.compact-form-footer button[type='submit'] { background: var(--compact-submit-bg); border-color: var(--compact-submit-bg); color: white; }
+.compact-form-footer button[type='submit']:hover { background: var(--compact-submit-hover); }
+:root[data-theme='dark'] .compact-form-dialog, :root[data-theme='dark'] .member-edit-form { --compact-submit-bg: #c026d3; --compact-submit-hover: #a21caf; }
+.compact-form-footer button:disabled { cursor: wait; opacity: .6; }
+.compact-form-footer .compact-form-danger { margin-right: auto; color: var(--rebu-danger); border-color: var(--rebu-danger-border); }
+.compact-form-footer .compact-form-duplicate { color: var(--rebu-brand); border-color: var(--rebu-brand-border); }
+.compact-form-checkbox { display: flex; align-items: center; gap: 6px; color: var(--rebu-text-secondary); font-size: 11px; line-height: 18px; cursor: pointer; }
+.compact-form-checkbox input { width: 14px; height: 14px; accent-color: var(--rebu-brand); }
+.member-contact-row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+.member-social-fields { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--rebu-border); border-left-color: var(--rebu-brand-border); border-radius: 5px; background: var(--rebu-surface-2); }
+.member-social-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.member-social-heading h4 { display: flex; align-items: center; gap: 5px; font-size: 11px; line-height: 18px; font-weight: 700; color: var(--rebu-brand); }
+.member-drawer.is-editing { max-width: 480px; background: var(--rebu-surface-1); }
+.member-drawer.is-editing .member-drawer-header { padding: 10px 16px; align-items: center; background: var(--rebu-surface-2); }
+.member-drawer.is-editing .member-drawer-header h2 { font-size: 15px; line-height: 20px; }
+.member-drawer.is-editing .member-drawer-content { display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; background: var(--rebu-surface-1); }
+.member-edit-form { --compact-submit-bg: #102033; --compact-submit-hover: #1e3a5f; flex: 1 1 auto; }
+.product-type-selector { display: flex; gap: 6px; }
+.compact-form .product-type-selector button { display: flex; flex: 1; align-items: center; justify-content: center; gap: 6px; min-height: 34px; padding: 0 10px; border: 1px solid var(--rebu-border); border-radius: 5px; background: var(--rebu-control); color: var(--rebu-text-tertiary); font-size: 11px; line-height: 16px; font-weight: 700; }
+.compact-form .product-type-selector button[aria-pressed='true'] { border-color: var(--rebu-info-border); background: var(--rebu-info-bg); color: var(--rebu-info); }
+.compact-form .product-type-selector button[aria-pressed='true'].is-weight { border-color: var(--rebu-warning-border); background: var(--rebu-warning-bg); color: var(--rebu-warning); }
+.product-category-control { padding: 6px; border: 1px solid var(--rebu-border); border-radius: 5px; background: var(--rebu-control-inset); }
+.product-category-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 4px; }
+.product-category-chips:empty { margin: 0; }
+.product-category-chips > span { display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; min-height: 24px; border-radius: 3px; background: var(--rebu-brand-soft); color: var(--rebu-brand); font-size: 10px; line-height: 16px; font-weight: 600; }
+.product-category-chips button { display: grid; place-items: center; width: 20px; height: 24px; }
+.compact-form .product-category-control select { border: 0; height: 28px; padding-left: 2px; background: transparent; font-size: 11px; }
+.product-weight-stock { display: flex; gap: 6px; min-width: 0; }
+.product-weight-stock > input { flex: 1; }
+.product-stock-units { display: flex; align-items: center; flex-shrink: 0; gap: 2px; padding: 2px; border: 1px solid var(--rebu-border); border-radius: 5px; }
+.product-stock-units button { min-width: 34px; height: 28px; border-radius: 3px; font-size: 11px; font-weight: 700; color: var(--rebu-text-tertiary); }
+.product-stock-units button[aria-pressed='true'] { background: var(--rebu-warning-bg); color: var(--rebu-warning); }
+.product-image-section { padding: 10px; border: 1px dashed var(--rebu-border-strong); border-radius: 5px; background: var(--rebu-surface-2); }
+.product-image-preview { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.product-image-preview img { width: 64px; height: 64px; object-fit: contain; border: 1px solid var(--rebu-border); border-radius: 5px; background: var(--rebu-control); }
+.product-image-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.product-image-actions button, .product-image-upload { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 0 8px; border: 1px solid var(--rebu-border); border-radius: 5px; color: var(--rebu-text-secondary); background: var(--rebu-control); font-size: 10px; line-height: 16px; font-weight: 600; }
+.product-image-upload { margin-bottom: 8px; }
+.product-state-control { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--rebu-border); border-radius: 5px; background: var(--rebu-surface-2); }
+.product-state-control p { font-size: 11px; line-height: 16px; font-weight: 600; }
+.product-state-control small { display: block; font-size: 10px; line-height: 15px; color: var(--rebu-text-tertiary); }
+.product-state-control button { min-height: 30px; padding: 0 8px; border: 1px solid var(--rebu-border); border-radius: 5px; color: var(--rebu-text-secondary); background: var(--rebu-control); font-size: 11px; }
+@media (max-width: 640px) {
+  .compact-form-dialog { max-height: calc(100dvh - 16px); }
+  .compact-form-body { padding: 12px; gap: 10px; }
+  .compact-form-header, .compact-form-footer { padding: 10px 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .compact-form-dialog *, .member-drawer.is-editing * { animation: none !important; transition: none !important; }
+}
+
+.image-adjuster-panel { max-height: calc(100dvh - 32px); overscroll-behavior: contain; }
+.image-adjuster-dialog :is(button, input):focus-visible { outline: 2px solid var(--rebu-brand); outline-offset: 2px; }
+.product-price-suggestion { line-height: 16px; }
+
+:root .compact-form-dialog.compact-form-delete-dialog { max-width: 420px; --compact-submit-bg: #dc2626; --compact-submit-hover: #b91c1c; }
+.compact-form-delete-dialog .compact-form-header { background: var(--rebu-danger-bg); border-color: var(--rebu-danger-border); color: var(--rebu-danger); }
+.compact-form input[type='date'] { color-scheme: light; }
+:root[data-theme='dark'] .compact-form input[type='date'] { color-scheme: dark; }
+:root[data-theme='dark'] .compact-form input[type='date']::-webkit-calendar-picker-indicator { filter: none !important; opacity: .8 !important; }

@@ -131,8 +131,7 @@ const findCatalogUserByPersonalName = (userCatalog, normalizedName) => {
   );
 };
 
-const classifyUnifiedUserCandidate = (rawRecord, userCatalog = null) => {
-  const candidate = toUserCandidate(rawRecord);
+const classifyUnifiedUserCandidate = (candidate, userCatalog = null) => {
   if (!candidate) return null;
 
   const normalizedName = normalizeUserText(candidate.displayName || candidate.name);
@@ -204,14 +203,16 @@ const mergeFilterOption = (target, source) => {
     role: source.role,
     displayName: source.displayName,
     color: source.color,
-    userIds: [],
-    aliases: [],
-    remoteAliases: [],
+    userIds: new Set(),
+    aliases: new Set(),
+    remoteAliases: new Set(),
   };
 
-  next.userIds = [...new Set([...(next.userIds || []), ...(source.userIds || [])].filter(Boolean).map(String))];
-  next.aliases = [...new Set([...(next.aliases || []), ...(source.aliases || [])].filter(Boolean))];
-  next.remoteAliases = [...new Set([...(next.remoteAliases || []), ...(source.remoteAliases || [])].filter(Boolean))];
+  // Los registros antiguos pueden aportar un ID distinto por cada venta.
+  // Acumularlos aquí y convertirlos en arrays una sola vez al final.
+  for (const id of source.userIds) if (id) next.userIds.add(String(id));
+  for (const alias of source.aliases) if (alias) next.aliases.add(alias);
+  for (const alias of source.remoteAliases) if (alias) next.remoteAliases.add(alias);
 
   if (!next.color && source.color) {
     next.color = source.color;
@@ -227,9 +228,16 @@ export const buildUnifiedUserFilterOptions = ({
   includeBaseBuckets = false,
 } = {}) => {
   const groupedEntries = new Map();
+  const lastCandidateById = new Map();
 
   const pushCandidate = (rawRecord) => {
-    const classification = classifyUnifiedUserCandidate(rawRecord, userCatalog);
+    const candidate = toUserCandidate(rawRecord);
+    if (!candidate) return;
+    const previous = lastCandidateById.get(candidate.id);
+    if (previous && previous.role === candidate.role && previous.name === candidate.name &&
+        previous.nameColor === candidate.nameColor) return;
+    lastCandidateById.set(candidate.id, candidate);
+    const classification = classifyUnifiedUserCandidate(candidate, userCatalog);
     if (!classification) return;
 
     groupedEntries.set(
@@ -267,7 +275,7 @@ export const buildUnifiedUserFilterOptions = ({
 export const matchesUnifiedUserFilter = (record, selectedFilter, userCatalog = null) => {
   if (!selectedFilter) return true;
 
-  const classification = classifyUnifiedUserCandidate(record, userCatalog);
+  const classification = classifyUnifiedUserCandidate(toUserCandidate(record), userCatalog);
   if (!classification) return false;
 
   if (classification.key === selectedFilter.key) return true;

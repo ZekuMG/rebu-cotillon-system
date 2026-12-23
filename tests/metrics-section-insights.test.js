@@ -47,6 +47,18 @@ test('Ventas: sin ventas lo dice en vez de mostrar ceros', () => {
   assert.equal(buildSectionInsight('sales', { metrics }).headline, 'No hubo ventas en este período.');
 });
 
+test('Ventas identifica anuladas y eliminadas sin presentarlas como ventas vigentes', () => {
+  const metrics = baseMetrics();
+  metrics.current.stats.salesCount = 1;
+  for (const [status, label] of [['voided', 'anulada'], ['deleted', 'eliminada']]) {
+    const insight = buildSectionInsight('sales', { metrics, filters: { status } });
+    assert.ok(insight.headline.startsWith(`1 venta ${label} por `));
+    assert.equal(insight.points.length, 0);
+  }
+  metrics.current.stats.salesCount = 0;
+  assert.equal(buildSectionInsight('sales', { metrics, filters: { status: 'deleted' } }).headline, 'No hubo ventas eliminadas en este período.');
+});
+
 test('Productos: el que más trajo, cuánto juntan los 5 primeros y los de margen bajo solo con permiso', () => {
   const metrics = baseMetrics();
   metrics.current.allProductStats = [
@@ -91,9 +103,16 @@ test('Ganancias: ganancia o faltante en palabras, y aviso de gastos "Otros"', ()
   const loss = buildSectionInsight('profit', { metrics });
   assert.equal(loss.tone, 'bad');
   assert.match(loss.headline, /faltaron \$50\.000/);
-  assert.match(loss.points[0].text, /otros gastos: \$300\.000/);
-  assert.match(loss.points[1].text, /"Otros"/);
-  assert.match(loss.points[2].text, /retiros y préstamos/);
+  assert.equal(loss.points.length, 2);
+  assert.equal(loss.points[0].tone, 'warn');
+  assert.match(loss.points[0].text, /"Otros" es el mayor gasto con \$300\.000/);
+  assert.match(loss.points[1].text, /retiros y préstamos/);
+
+  metrics.current.stats.business.byType = { salaries: 400000, fixed: 0, other: 120000 };
+  const mixed = buildSectionInsight('profit', { metrics });
+  assert.match(mixed.points[0].text, /\$400\.000 en sueldos/);
+  assert.match(mixed.points[1].text, /\$120\.000 en "Otros"/);
+  assert.equal(mixed.points[1].tone, 'warn');
 });
 
 test('Ganancias con filtro de ventas: no inventa una ganancia', () => {
@@ -132,8 +151,11 @@ test('Pedidos, Caja y Usuarios: frases simples y casos vacíos', () => {
   assert.equal(orders.points[0].text, 'De cada 10 presupuestos, 4 terminaron en pedido.');
 
   const cash = buildSectionInsight('cash', { metrics });
-  assert.equal(cash.headline, 'Se cerró la caja 3 veces: 2 a mano y 1 automáticamente.');
-  assert.match(cash.points[1].text, /^1 cierre lo hizo el sistema/);
+  assert.equal(cash.headline, 'Se cerró la caja 3 veces con ventas por $300.000.');
+  assert.equal(cash.points.length, 1);
+  assert.match(cash.points[0].text, /hora programada/);
+  metrics.closureStats = { count: 1, manual: 1, automatic: 0, totalSales: 45000 };
+  assert.deepEqual(buildSectionInsight('cash', { metrics }).points, []);
 
   const users = buildSectionInsight('users', { metrics });
   assert.equal(users.headline, 'Casi todas las ventas se hicieron con el usuario de Sol ($95 de cada $100).');

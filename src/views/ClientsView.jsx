@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useId } from 'react';
 import { 
   Search, 
   History, 
@@ -24,14 +24,21 @@ import {
   ChevronDown
 } from 'lucide-react';
 import { formatNumber, isTestRecord } from '../utils/helpers'; // ✨ Importado isTestRecord
+import { createLastPurchaseLookup } from '../utils/memberPurchases.js';
+import { sortMembersByCreatedDate, formatMemberCreatedDate } from '../utils/memberDates';
+import { formatMemberBirthDate, normalizeMemberBirthDate } from '../utils/memberBirthDate';
 import AsyncActionButton from '../components/AsyncActionButton';
 import { FancyPrice } from '../components/FancyPrice';
 import { hasPermission } from '../utils/userPermissions';
 import { TransactionDetailModal } from '../components/modals/HistoryModals';
 import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import usePendingAction from '../hooks/usePendingAction';
+import useDialogFocus from '../hooks/useDialogFocus';
+import CompactFormDialog from '../components/forms/CompactFormDialog';
+import MemberFormFields from '../components/forms/MemberFormFields';
 import { buildPointExpirationReport, normalizeMemberName } from '../utils/memberPointsExpiration';
-import { getClientSearchTerms, memberMatchesSearchTerms, normalizeClientSearchValue } from '../utils/clientSearch';
+import { normalizeClientSearchValue } from '../utils/clientSearch';
+import useMemberSearch from '../hooks/useMemberSearch';
 import {
   buildSocialConnectionsWithCouponUsageOverrides,
   buildSocialConnectionsWithInstagram,
@@ -45,6 +52,19 @@ import {
 } from '../utils/socialConnections';
 
 const SHOW_LEGACY_CLIENT_TRANSACTION_MODAL = false;
+const NO_TRANSACTIONS = [];
+const EMPTY_DRAWER_FORM = {};
+
+// La última compra depende solo de la versión de ventas. Los vencimientos sí
+// dependen de la hora actual y se vuelven a calcular cada vez que abrimos Socios.
+const lastPurchasesByTransactions = new WeakMap();
+const getLastPurchaseLookup = (transactions) => {
+  const sales = Array.isArray(transactions) ? transactions : NO_TRANSACTIONS;
+  if (!lastPurchasesByTransactions.has(sales)) {
+    lastPurchasesByTransactions.set(sales, createLastPurchaseLookup(sales));
+  }
+  return lastPurchasesByTransactions.get(sales);
+};
 
 const sanitizeOptionalMemberField = (value) => {
   if (value === undefined || value === null) return '';
@@ -57,6 +77,7 @@ const sanitizeMemberFormData = (data = {}) => ({
   dni: sanitizeOptionalMemberField(data.dni),
   phone: sanitizeOptionalMemberField(data.phone),
   email: sanitizeOptionalMemberField(data.email),
+  birthDate: normalizeMemberBirthDate(data.birthDate),
   extraInfo: sanitizeOptionalMemberField(data.extraInfo),
   instagramHandle: normalizeInstagramHandle(data.instagramHandle),
   instagramConnected: Boolean(data.instagramConnected),
@@ -70,6 +91,7 @@ const createEmptyMemberFormData = () => ({
   dni: '',
   phone: '',
   email: '',
+  birthDate: '',
   extraInfo: '',
   points: 0,
   instagramHandle: '',
@@ -84,6 +106,7 @@ const buildMemberFormData = (member = {}) => ({
   dni: member.dni || '',
   phone: member.phone || '',
   email: member.email || '',
+  birthDate: normalizeMemberBirthDate(member.birthDate ?? member.birth_date) || '',
   extraInfo: member.extraInfo || '',
   points: member.points || 0,
   ...getInstagramFormValues(member),
@@ -163,9 +186,10 @@ export default function ClientsView({
   onEditTransaction,
   onDeleteTransaction,
   userCatalog,
-  transactions = [],
+  transactions = NO_TRANSACTIONS,
   dailyLogs = [],
-  checkExpirations 
+  checkExpirations,
+  navigationRequest = null,
 }) {
   
   const [searchTerm, setSearchTerm] = useState('');
@@ -173,6 +197,7 @@ export default function ClientsView({
 
   const [selectedMember, setSelectedMember] = useState(null);
   const [selectedTx, setSelectedTx] = useState(null);
+  const canViewClients = hasPermission(currentUser, 'clients.view');
   const canCreateClients = hasPermission(currentUser, 'clients.create');
   const canEditClients = hasPermission(currentUser, 'clients.edit');
   const canDeleteClients = hasPermission(currentUser, 'clients.delete');
@@ -188,7 +213,7 @@ export default function ClientsView({
   const [memberToDelete, setMemberToDelete] = useState(null);
 
   const [isDrawerEditMode, setIsDrawerEditMode] = useState(false);
-  const [drawerFormData, setDrawerFormData] = useState({});
+  const [drawerFormData, setDrawerFormData] = useState(EMPTY_DRAWER_FORM);
   const [showExpirationDetails, setShowExpirationDetails] = useState(false);
   const [selectedExpirationGroup, setSelectedExpirationGroup] = useState(null);
   const [expirationGroupSortBy, setExpirationGroupSortBy] = useState('expiring_desc');
@@ -197,42 +222,53 @@ export default function ClientsView({
   const [auditReport, setAuditReport] = useState(null);
   const [auditRangeDays, setAuditRangeDays] = useState(90);
   const { isPending, runAction } = usePendingAction();
+  const drawerRef = useRef(null);
+  const drawerBusyRef = useRef(false);
+  const drawerTitleId = useId();
+  const lastNavigationTokenRef = useRef(null);
+  const navigationFocusMemberIdRef = useRef(null);
+  const drawerSaving = isPending(`member-drawer:${selectedMember?.id || 'unknown'}`);
+  drawerBusyRef.current = drawerSaving;
+  const closeMemberDrawer = () => { if (!drawerBusyRef.current) setSelectedMember(null); };
+  useDialogFocus(drawerRef, closeMemberDrawer, drawerBusyRef, Boolean(selectedMember) && isDrawerEditMode);
+  useEffect(() => {
+    if (!isDrawerEditMode) return undefined;
+    const frame = requestAnimationFrame(() => drawerRef.current?.querySelector('[data-dialog-initial-focus]')?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [isDrawerEditMode]);
 
-  const formatShortDate = (isoString) => {
-    if (!isoString) return '--/--/----';
-    try {
-      const d = new Date(isoString);
-      return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: '2-digit' });
-    } catch {
-      return '--/--/----';
+  useEffect(() => {
+    if (!canViewClients || !navigationRequest?.token || drawerSaving ||
+        lastNavigationTokenRef.current === navigationRequest.token) return undefined;
+    const { memberId } = navigationRequest;
+    const member = memberId == null ? null : (members || []).find((entry) =>
+      String(entry.id) === String(memberId) && entry.is_active !== false && entry.isActive !== false && !isTestRecord(entry));
+    // A request may arrive before the cached/cloud member list. Consume it only
+    // after its exact record is available, never by name or current search.
+    if (memberId != null && !member) {
+      navigationFocusMemberIdRef.current = null;
+      setIsDrawerEditMode(false);
+      setDrawerFormData(EMPTY_DRAWER_FORM);
+      setSelectedMember(null);
+      return undefined;
     }
-  };
+    lastNavigationTokenRef.current = navigationRequest.token;
+    navigationFocusMemberIdRef.current = member?.id ?? null;
+    setIsDrawerEditMode(false);
+    setDrawerFormData(EMPTY_DRAWER_FORM);
+    setSelectedMember(member);
+    return undefined;
+  }, [navigationRequest, members, canViewClients, drawerSaving]);
 
-  const getLastPurchaseDate = useCallback((member) => {
-    if (!member || !transactions || transactions.length === 0) return null;
-    
-    const memberTx = transactions.filter(tx => 
-      !['voided', 'deleted'].includes(tx.status) &&
-      tx.client && 
-      (String(tx.client.id) === String(member.id) || String(tx.client.memberNumber) === String(member.memberNumber))
-    );
+  useEffect(() => {
+    if (navigationFocusMemberIdRef.current == null ||
+        String(selectedMember?.id) !== String(navigationFocusMemberIdRef.current) || !drawerRef.current) return;
+    navigationFocusMemberIdRef.current = null;
+    drawerRef.current.focus();
+  }, [selectedMember, navigationRequest]);
 
-    if (memberTx.length === 0) return null;
 
-    memberTx.sort((a, b) => {
-       const parseDate = (dStr) => {
-         if (!dStr) return 0;
-         if (dStr.includes('/')) {
-           const [day, month, year] = dStr.split('/');
-           return new Date(`${year}-${month}-${day}`).getTime();
-         }
-         return new Date(dStr).getTime();
-       };
-       return parseDate(b.date) - parseDate(a.date);
-    });
-
-    return memberTx[0].date;
-  }, [transactions]);
+  const getLastPurchase = useMemo(() => getLastPurchaseLookup(transactions), [transactions]);
 
   const extractCouponCodeFromItem = (item) => {
     const explicitCode = String(item?.couponCode || item?.coupon_code || '').trim();
@@ -432,36 +468,16 @@ export default function ClientsView({
   useEffect(() => {
     if (!selectedMember) {
       setIsDrawerEditMode(false);
-      setDrawerFormData({});
+      setDrawerFormData(EMPTY_DRAWER_FORM);
     }
   }, [selectedMember]);
 
-  const sortedMembers = useMemo(() => {
-    // ✨ 1. Evaluamos si el usuario busca test explícitamente
-    const normalizedSearch = normalizeClientSearchValue(searchTerm);
-    const searchTerms = getClientSearchTerms(searchTerm);
-    const isSearchTest = normalizedSearch.includes('test');
-
-    let result = (Array.isArray(members) ? members : []).filter((m) => {
-      if (!m) return false;
-      
-      // ✨ LIMPIEZA DE TEST: Si el socio tiene palabra "test" y no lo buscan, no aparece
-      const isTest = isTestRecord(m);
-      if (isTest && !isSearchTest) return false;
-
-      return memberMatchesSearchTerms(m, searchTerms);
-    });
-
-    const getMs = (dateStr) => {
-      if (!dateStr || dateStr === '--/--/----' || dateStr === '--/--/--') return 0;
-      if (dateStr.includes('T')) return new Date(dateStr).getTime();
-      if (dateStr.includes('/')) {
-          const [day, month, year] = dateStr.split('/');
-          const fullYear = year.length === 2 ? `20${year}` : year;
-          return new Date(`${fullYear}-${month}-${day}`).getTime();
-      }
-      return new Date(dateStr).getTime() || 0;
-    };
+  const purchaseForSort = sortBy === 'last_purchase_desc' ? getLastPurchase : null;
+  const orderedMembers = useMemo(() => {
+    const result = Array.isArray(members) ? members.filter(Boolean) : [];
+    if (sortBy === 'date_added_desc' || sortBy === 'date_added_asc') {
+      return sortMembersByCreatedDate(result, sortBy === 'date_added_asc' ? 'asc' : 'desc');
+    }
 
     result.sort((a, b) => {
       switch (sortBy) {
@@ -470,26 +486,26 @@ export default function ClientsView({
         case 'id_asc': return Number(a.memberNumber || 0) - Number(b.memberNumber || 0);
         case 'points_desc': return Number(b.points || 0) - Number(a.points || 0);
         case 'points_asc': return Number(a.points || 0) - Number(b.points || 0);
-        case 'date_added_desc': return getMs(b.created_at || b.createdAt) - getMs(a.created_at || a.createdAt);
-        case 'date_added_asc': return getMs(a.created_at || a.createdAt) - getMs(b.created_at || b.createdAt);
-        case 'last_purchase_desc': return getMs(getLastPurchaseDate(b)) - getMs(getLastPurchaseDate(a));
+        case 'last_purchase_desc': return (purchaseForSort(b)?.time ?? 0) - (purchaseForSort(a)?.time ?? 0);
         default: return 0;
       }
     });
 
     return result;
-  }, [getLastPurchaseDate, members, searchTerm, sortBy]);
+  }, [members, purchaseForSort, sortBy]);
 
-  const visibleMembersCount = useMemo(() => {
-    const isSearchTest = normalizeClientSearchValue(searchTerm).includes('test');
-    return (Array.isArray(members) ? members : []).filter((member) => {
-      if (!member) return false;
-      const isTest = isTestRecord(member);
-      if (isTest && !isSearchTest) return false;
-      return true;
-    }).length;
-  }, [members, searchTerm]);
+  const showTests = normalizeClientSearchValue(searchTerm).includes('test');
+  const eligibleMembers = useMemo(
+    () => showTests ? orderedMembers : orderedMembers.filter((member) => !isTestRecord(member)),
+    [orderedMembers, showTests],
+  );
+  const visibleMembersCount = eligibleMembers.length;
+  const sortedMembers = useMemberSearch(eligibleMembers, searchTerm);
+  // En pantallas chicas diez filas cubren la tabla y dejan margen para el scroll.
+  // Mantener fijo el lote al redimensionar conserva las filas ya recorridas.
+  const [memberBatchSize] = useState(() => typeof window !== 'undefined' && window.innerHeight <= 800 ? 10 : 15);
   const visibleMembersFeed = useIncrementalFeed(sortedMembers, {
+    batchSize: memberBatchSize,
     resetKey: `${searchTerm}|${sortBy}|${sortedMembers.length}`,
   });
   const pointsExpirationReport = useMemo(
@@ -528,20 +544,9 @@ export default function ClientsView({
     });
   }, [auditReport, auditPreviewReport]);
 
-  const filteredExpirationGroupMembers = useMemo(() => {
+  const expirationGroupMembers = useMemo(() => {
     if (!selectedExpirationGroup?.members) return [];
-    let list = [...selectedExpirationGroup.members];
-
-    if (expirationGroupSearch.trim()) {
-      const q = normalizeClientSearchValue(expirationGroupSearch);
-      list = list.filter((item) => {
-        const nameMatch = normalizeClientSearchValue(item.name || '').includes(q);
-        const numberMatch = String(item.memberNumber || '').includes(q);
-        const phoneMatch = String(item.member?.phone || item.phone || '').includes(q);
-        const dniMatch = String(item.member?.dni || item.dni || '').includes(q);
-        return nameMatch || numberMatch || phoneMatch || dniMatch;
-      });
-    }
+    const list = [...selectedExpirationGroup.members];
 
     list.sort((a, b) => {
       switch (expirationGroupSortBy) {
@@ -566,8 +571,24 @@ export default function ClientsView({
       }
     });
 
-    return list;
-  }, [expirationGroupSearch, expirationGroupSortBy, selectedExpirationGroup]);
+    return list.map((item) => ({
+      item,
+      fields: [
+        normalizeClientSearchValue(item.name),
+        String(item.memberNumber || ''),
+        String(item.member?.phone || item.phone || ''),
+        String(item.member?.dni || item.dni || ''),
+      ],
+    }));
+  }, [expirationGroupSortBy, selectedExpirationGroup]);
+  const filteredExpirationGroupMembers = useMemo(() => {
+    const query = normalizeClientSearchValue(expirationGroupSearch);
+    if (!query) return expirationGroupMembers;
+    return expirationGroupMembers.filter(({ fields }) => fields.some((text) => text.includes(query)));
+  }, [expirationGroupMembers, expirationGroupSearch]);
+  const expirationFeed = useIncrementalFeed(filteredExpirationGroupMembers, {
+    resetKey: `${expirationGroupSearch}|${expirationGroupSortBy}`,
+  });
   const duplicateFormMember = useMemo(() => {
     const cleanName = normalizeMemberName(formData.name);
     const cleanDni = sanitizeOptionalMemberField(formData.dni);
@@ -602,8 +623,9 @@ export default function ClientsView({
   };
 
   const openDrawerDetails = (member) => {
+    navigationFocusMemberIdRef.current = member.id;
     setIsDrawerEditMode(false);
-    setDrawerFormData({});
+    setDrawerFormData(EMPTY_DRAWER_FORM);
     setSelectedMember(member);
   };
 
@@ -798,7 +820,7 @@ export default function ClientsView({
 
           {canCreateClients && (
             <button
-              onClick={openCreateModal}
+              aria-label="Nuevo Socio" onClick={openCreateModal}
               className="bg-slate-900 hover:bg-slate-800 text-white px-4 py-1.5 rounded-lg flex items-center gap-1.5 font-bold shadow-md transition-all active:scale-95 text-xs uppercase tracking-wide"
             >
               <Plus size={14} />
@@ -817,8 +839,8 @@ export default function ClientsView({
                 <p className="text-xs font-black uppercase tracking-[0.08em]">Vencimiento de puntos</p>
                 <p className="text-xs font-semibold text-amber-800">
                   {pointsExpirationReport.totals.upcomingMembers > 0
-                    ? `${pointsExpirationReport.totals.upcomingMembers} socios tienen ${formatNumber(pointsExpirationReport.totals.upcomingPoints)} pts a vencer en ${pointsExpirationReport.upcomingDays} dias.`
-                    : 'No hay puntos a vencer en los proximos dias.'}
+                    ? `${pointsExpirationReport.totals.upcomingMembers} ${pointsExpirationReport.totals.upcomingMembers === 1 ? 'socio tiene' : 'socios tienen'} ${formatNumber(pointsExpirationReport.totals.upcomingPoints)} pts a vencer en ${pointsExpirationReport.upcomingDays} días.`
+                    : 'No hay puntos a vencer en los próximos días.'}
                   {pointsExpirationReport.totals.expiredMembers > 0 && (
                     <button
                       type="button"
@@ -840,7 +862,7 @@ export default function ClientsView({
                       className="ml-1 font-black text-red-700 underline hover:text-red-800 cursor-pointer transition-colors"
                       title="Ver lista de socios con puntos vencidos"
                     >
-                      {pointsExpirationReport.totals.expiredMembers} socios ya tienen puntos vencidos. (Ver socios)
+                      {pointsExpirationReport.totals.expiredMembers} {pointsExpirationReport.totals.expiredMembers === 1 ? 'socio ya tiene' : 'socios ya tienen'} puntos vencidos. (Ver socios)
                     </button>
                   )}
                 </p>
@@ -850,6 +872,7 @@ export default function ClientsView({
               <button
                 type="button"
                 onClick={() => setShowExpirationDetails((prev) => !prev)}
+                aria-expanded={showExpirationDetails}
                 className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-200 bg-white px-3 text-xs font-black text-amber-800 transition hover:bg-amber-100 cursor-pointer shadow-xs"
               >
                 Ver fechas ({pointsExpirationReport.upcomingGroups.length})
@@ -858,7 +881,7 @@ export default function ClientsView({
             )}
           </div>
           {showExpirationDetails && pointsExpirationReport.upcomingGroups.length > 0 && (
-            <div className="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="scrollbar-visible mt-2.5 grid max-h-[min(30dvh,11.5rem)] gap-2 overflow-y-auto overscroll-contain sm:grid-cols-2 lg:grid-cols-4 [@media(min-height:960px)]:max-h-[17.5rem]">
               {pointsExpirationReport.upcomingGroups.map((group) => (
                 <button
                   key={group.dateKey}
@@ -868,7 +891,7 @@ export default function ClientsView({
                     setExpirationGroupSearch('');
                     setExpirationGroupSortBy('expiring_desc');
                   }}
-                  className="group/card text-left cursor-pointer rounded-xl border border-amber-200 bg-white p-3 shadow-xs hover:border-amber-400 hover:shadow-md hover:bg-amber-50/50 transition-all active:scale-[0.98] flex flex-col justify-between"
+                  className="group/card text-left cursor-pointer rounded-xl border border-amber-200 bg-white p-3 shadow-xs hover:border-amber-400 hover:shadow-md hover:bg-amber-50/50 focus-visible:-outline-offset-2 transition-all active:scale-[0.98] flex flex-col justify-between"
                   title="Clic para ver los socios que perderán puntos en esta fecha"
                 >
                   <div className="flex items-center justify-between gap-1 w-full">
@@ -876,7 +899,7 @@ export default function ClientsView({
                       <CalendarDays size={13} className="text-amber-500 shrink-0" />
                       {group.displayDate}
                     </p>
-                    <span className="text-[10px] font-bold text-amber-600 opacity-0 group-hover/card:opacity-100 transition-opacity">
+                    <span className="text-[10px] font-bold text-amber-600 opacity-0 group-hover/card:opacity-100 group-focus-visible/card:opacity-100 transition-opacity">
                       Ver socios →
                     </span>
                   </div>
@@ -895,7 +918,7 @@ export default function ClientsView({
 
       
       {/* TABLA DE SOCIOS */}
-      <div className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden flex-1 min-h-0 overflow-y-auto" onScroll={visibleMembersFeed.handleScroll}>
+      <div ref={visibleMembersFeed.scrollRef} className="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden flex-1 min-h-0 overflow-y-auto" onScroll={visibleMembersFeed.handleScroll}>
         <table className="w-full text-left">
           <thead className="bg-gray-50/50 border-b border-gray-100 sticky top-0 z-10 backdrop-blur-sm">
             <tr>
@@ -910,7 +933,7 @@ export default function ClientsView({
           <tbody className="divide-y divide-gray-100">
             {sortedMembers.length > 0 ? (
               visibleMembersFeed.visibleItems.map((member) => {
-                const lastPurchase = getLastPurchaseDate(member);
+                const lastPurchase = getLastPurchase(member)?.date;
                 const instagram = getInstagramConnection(member);
                 const instagramLabel = formatInstagramHandle(instagram.handle);
                 const hasContactData = Boolean(member.dni || member.phone || member.email || instagramLabel);
@@ -922,35 +945,35 @@ export default function ClientsView({
                             #{String(member.memberNumber || '0').padStart(4, '0')}
                           </span>
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="w-1/3 max-w-0 px-4 py-3">
                           <div className="flex items-center gap-2.5">
                             <div className="h-9 w-9 rounded-full bg-gradient-to-br from-blue-100 to-blue-200 text-blue-700 flex items-center justify-center font-bold shadow-sm text-sm border border-white shrink-0">
                               {(member.name || '?').charAt(0).toUpperCase()}
                             </div>
                             <div className="min-w-0">
-                              <p className="font-bold text-gray-900 truncate">{member.name || 'Sin Nombre'}</p>
-                              {member.extraInfo && <p className="text-xs text-gray-400 truncate max-w-[200px]">{member.extraInfo}</p>}
+                              <p className="font-bold text-gray-900 truncate" title={member.name}>{member.name || 'Sin Nombre'}</p>
+                              {member.extraInfo && <p className="text-xs text-gray-400 truncate" title={member.extraInfo}>{member.extraInfo}</p>}
                             </div>
                           </div>
                         </td>
-                        <td className="px-4 py-3">
-                          <div className="space-y-0.5">
+                        <td className="w-1/5 max-w-0 px-4 py-3">
+                          <div className="space-y-0.5 [&_svg]:shrink-0">
                             {member.dni && (
                               <div className="flex items-center gap-1.5 text-xs text-gray-600" title="DNI">
                                 <CreditCard size={12} className="text-gray-400" />
-                                <span>{member.dni}</span>
+                            <span className="truncate" title={member.dni}>{member.dni}</span>
                           </div>
                         )}
                         {member.phone && (
                           <div className="flex items-center gap-1.5 text-xs text-gray-600" title="Teléfono">
                             <Phone size={12} className="text-gray-400" />
-                            <span>{member.phone}</span>
+                            <span className="truncate" title={member.phone}>{member.phone}</span>
                           </div>
                         )}
                         {member.email && (
                           <div className="flex items-center gap-1.5 text-xs text-gray-600" title="Email">
                             <Mail size={12} className="text-gray-400" />
-                            <span className="truncate max-w-[150px]">{member.email}</span>
+                            <span className="truncate" title={member.email}>{member.email}</span>
                           </div>
                         )}
                         {instagramLabel && (
@@ -959,16 +982,16 @@ export default function ClientsView({
                             title={instagram.isConnected ? 'Instagram confirmado' : 'Instagram sin confirmar'}
                           >
                             <Instagram size={12} className={instagram.isConnected ? 'text-fuchsia-500' : 'text-gray-400'} />
-                            <span className="truncate max-w-[150px]">{instagramLabel}</span>
+                            <span className="truncate" title={instagramLabel}>{instagramLabel}</span>
                             {instagram.isConnected && (
-                              <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9px] font-black uppercase text-emerald-700">
+                              <span className="shrink-0 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9px] font-black uppercase text-emerald-700">
                                 OK
                               </span>
                             )}
                           </div>
                         )}
                         {!hasContactData && (
-                          <span className="text-xs text-gray-300 italic">Sin datos</span>
+                          <span className="text-xs text-gray-500 italic">Sin datos</span>
                         )}
                           </div>
                         </td>
@@ -977,7 +1000,7 @@ export default function ClientsView({
                           <div className="flex flex-col gap-1">
                             <div className="flex items-center gap-1.5 text-xs text-slate-500" title="Fecha de Adición">
                               <CalendarDays size={13} className="text-slate-400" />
-                              <span>Socio desde: <span className="font-medium text-slate-700">{formatShortDate(member.created_at || member.createdAt)}</span></span>
+                              <span>Socio desde: <span className="font-medium text-slate-700">{formatMemberCreatedDate(member)}</span></span>
                         </div>
                         <div className="flex items-center gap-1.5 text-xs text-slate-500" title="Última Compra">
                           <Clock size={13} className="text-slate-400" />
@@ -997,9 +1020,9 @@ export default function ClientsView({
                           </span>
                         </td>
                         <td className="px-4 py-3 text-center">
-                          <div className="flex items-center justify-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                          <div className="flex items-center justify-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity focus-within:transition-none">
                             <button onClick={(event) => { event.stopPropagation(); openDrawerDetails(member); }} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Ver Detalles e Historial"><History size={16} /></button>
-                            {canEditClients && <button onClick={(event) => { event.stopPropagation(); openDrawerEdit(member); }} className="p-1.5 text-gray-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors" title="Editar Socio"><Edit2 size={16} /></button>}
+                            {canEditClients && <button onClick={(event) => { event.stopPropagation(); openDrawerEdit(member); }} className="p-1.5 text-gray-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors" title="Editar Socio" aria-label={`Editar socio ${member.name}`}><Edit2 size={16} /></button>}
                             {canDeleteClients && <button onClick={(event) => { event.stopPropagation(); handleDeleteRequest(member); }} className="p-1.5 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Eliminar Socio"><Trash2 size={16} /></button>}
                           </div>
                         </td>
@@ -1028,18 +1051,19 @@ export default function ClientsView({
 
       {/* --- PANEL LATERAL (DRAWER) DE DETALLES --- */}
       {selectedMember && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-sm" onClick={() => setSelectedMember(null)}>
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-sm" onClick={closeMemberDrawer}>
           <div 
-            className="w-full max-w-lg h-full bg-white shadow-2xl flex flex-col animate-in slide-in-from-right duration-300" 
+            ref={drawerRef} role={isDrawerEditMode ? 'dialog' : 'region'} aria-modal={isDrawerEditMode || undefined} aria-labelledby={drawerTitleId} aria-busy={drawerSaving} tabIndex={-1}
+            className={`record-dialog member-drawer ${isDrawerEditMode ? 'is-editing' : ''} w-full max-w-lg h-full bg-white shadow-2xl flex flex-col`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="p-6 border-b border-gray-100 flex justify-between items-start bg-slate-50/50">
-              <div>
+            <div className="member-drawer-header p-6 border-b border-gray-100 flex justify-between items-start gap-2 bg-slate-50/50">
+              <div className="min-w-0 max-h-[45dvh] overflow-y-auto scrollbar-visible [overflow-wrap:anywhere]">
                 {!isDrawerEditMode ? (
                   <>
                     <div className="flex items-center gap-3 mb-1">
-                      <h2 className="text-2xl font-bold text-gray-900">{selectedMember.name || 'Sin Nombre'}</h2>
-                      <span className="bg-slate-800 text-white text-xs font-mono py-0.5 px-2 rounded">
+                      <h2 id={drawerTitleId} className="text-2xl font-bold text-gray-900">{selectedMember.name || 'Sin Nombre'}</h2>
+                      <span className="shrink-0 bg-slate-800 text-white text-xs font-mono py-0.5 px-2 rounded">
                         #{String(selectedMember.memberNumber || '0').padStart(4, '0')}
                       </span>
                     </div>
@@ -1047,6 +1071,7 @@ export default function ClientsView({
                       {selectedMember.dni && <p>DNI: {selectedMember.dni}</p>}
                       {selectedMember.phone && <p>Tel: {selectedMember.phone}</p>}
                       {selectedMember.email && <p>{selectedMember.email}</p>}
+                      {selectedMember.birthDate && <p>Nacimiento: {formatMemberBirthDate(selectedMember.birthDate)}</p>}
                       {formatInstagramHandle(getInstagramConnection(selectedMember).handle) && (
                         <p className="inline-flex items-center gap-1.5 text-fuchsia-700">
                           <Instagram size={13} />
@@ -1054,26 +1079,26 @@ export default function ClientsView({
                           {hasInstagramConnection(selectedMember) ? ' confirmado' : ' sin confirmar'}
                         </p>
                       )}
-                      {(selectedMember.created_at || selectedMember.createdAt) && <p className="text-xs mt-1 text-slate-400">Socio desde: {formatShortDate(selectedMember.created_at || selectedMember.createdAt)}</p>}
+                      <p className="text-xs mt-1 text-slate-400">Socio desde: {formatMemberCreatedDate(selectedMember)}</p>
                     </div>
                   </>
                 ) : (
-                  <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2"><Edit2 size={20} /> Editando Socio</h2>
+                  <h2 id={drawerTitleId} className="text-xl font-bold text-gray-800 flex items-center gap-2"><Edit2 size={16} aria-hidden="true" /> Editando Socio</h2>
                 )}
               </div>
               
-              <div className="flex gap-2">
+              <div className="flex shrink-0 gap-2">
                 {!isDrawerEditMode && canEditClients && (
                   <button 
                     onClick={startDrawerEdit}
                     className="p-2 bg-white border hover:bg-blue-50 hover:text-blue-600 rounded-full text-gray-500 transition-colors shadow-sm"
-                    title="Editar Información"
+                    title="Editar Información" aria-label="Editar información del socio"
                   >
                     <Edit2 size={18} />
                   </button>
                 )}
                 <button 
-                  onClick={() => setSelectedMember(null)}
+                  type="button" aria-label="Cerrar ficha del socio" disabled={drawerSaving} onClick={closeMemberDrawer}
                   className="p-2 hover:bg-slate-200 rounded-full text-gray-500 transition-colors"
                 >
                   <X size={20} />
@@ -1081,63 +1106,22 @@ export default function ClientsView({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-6 bg-slate-50">
+            <div className="member-drawer-content flex-1 overflow-y-auto p-6 bg-slate-50">
               
               {isDrawerEditMode ? (
-                <form onSubmit={handleDrawerEditSubmit} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Nombre Completo</label>
-                    <input className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100" value={drawerFormData.name} onChange={e => setDrawerFormData({...drawerFormData, name: e.target.value})} required />
-                  </div>
-                  {duplicateDrawerMember && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">
-                      Socio duplicado, elegir otro nombre o introducir DNI.
-                    </div>
-                  )}
-                  <div className="grid grid-cols-2 gap-3">
-                    <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">DNI</label><input className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100" value={drawerFormData.dni} onChange={e => setDrawerFormData({...drawerFormData, dni: e.target.value})} /></div>
-                    <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Teléfono</label><input className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100" value={drawerFormData.phone} onChange={e => setDrawerFormData({...drawerFormData, phone: e.target.value})} /></div>
-                  </div>
-                  <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Puntos (Ajuste Manual)</label><input type="number" className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100 font-bold text-blue-600" value={drawerFormData.points} onChange={e => setDrawerFormData({...drawerFormData, points: Number(e.target.value) || 0})} /></div>
-                  <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Email</label><input className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100" value={drawerFormData.email} onChange={e => setDrawerFormData({...drawerFormData, email: e.target.value})} /></div>
-                  <div className="rounded-xl border border-fuchsia-100 bg-fuchsia-50/60 p-3">
-                    <div className="mb-2 flex items-center justify-between gap-3">
-                      <label className="flex items-center gap-1.5 text-xs font-bold uppercase text-fuchsia-700">
-                        <Instagram size={14} />
-                        Instagram
-                      </label>
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-black text-slate-600">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(drawerFormData.instagramConnected)}
-                          onChange={e => setDrawerFormData({...drawerFormData, instagramConnected: e.target.checked})}
-                          className="h-4 w-4 rounded border-fuchsia-200 text-fuchsia-600 focus:ring-fuchsia-200"
-                        />
-                        Confirmado
-                      </label>
-                    </div>
-                    <input
-                      className="w-full rounded-lg border border-fuchsia-100 bg-white p-2.5 text-sm outline-none focus:ring-2 focus:ring-fuchsia-100"
-                      placeholder="@usuario"
-                      value={drawerFormData.instagramHandle || ''}
-                      onChange={e => setDrawerFormData({...drawerFormData, instagramHandle: e.target.value})}
-                    />
-                    <textarea
-                      rows="2"
-                      className="mt-2 w-full resize-none rounded-lg border border-fuchsia-100 bg-white p-2.5 text-xs outline-none focus:ring-2 focus:ring-fuchsia-100"
-                      placeholder="Nota interna opcional"
-                      value={drawerFormData.instagramNotes || ''}
-                      onChange={e => setDrawerFormData({...drawerFormData, instagramNotes: e.target.value})}
-                    />
-                    <p className="mt-2 text-[11px] font-semibold text-fuchsia-700">
-                      Instagram queda guardado en la ficha del socio. La confirmación permite validar promociones que lo requieran, como REBUINSTA.
-                    </p>
-                  </div>
-                  <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Notas</label><textarea rows="3" className="w-full rounded-lg border p-2.5 outline-none focus:ring-2 focus:ring-blue-100 resize-none" value={drawerFormData.extraInfo} onChange={e => setDrawerFormData({...drawerFormData, extraInfo: e.target.value})} /></div>
-                  <div className="flex gap-3 pt-2">
-                    <button type="button" onClick={() => setIsDrawerEditMode(false)} className="flex-1 py-2.5 border rounded-lg font-bold text-gray-600 hover:bg-white">Cancelar</button>
-                    <AsyncActionButton type="submit" pending={isPending(`member-drawer:${selectedMember?.id || 'unknown'}`)} loadingLabel="Guardando..." className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-bold hover:bg-blue-700 shadow-md disabled:opacity-60 disabled:cursor-wait">Guardar Cambios</AsyncActionButton>
-                  </div>
+                <form onSubmit={handleDrawerEditSubmit} className="compact-form member-edit-form">
+                  <fieldset disabled={drawerSaving} className="compact-form-body custom-scrollbar">
+                    <MemberFormFields data={drawerFormData} duplicateMember={duplicateDrawerMember} onChange={(patch) => setDrawerFormData((previous) => ({
+                      ...previous, ...patch, ...('points' in patch ? { points: Number(patch.points) || 0 } : {}),
+                    }))} />
+                  </fieldset>
+                  <fieldset disabled={drawerSaving} className="compact-form-footer">
+                    <button type="button" onClick={() => {
+                      setIsDrawerEditMode(false);
+                      requestAnimationFrame(() => drawerRef.current?.querySelector('[title="Editar Información"]')?.focus());
+                    }}>Cancelar</button>
+                    <AsyncActionButton type="submit" pending={drawerSaving} loadingLabel="Guardando…">Guardar Cambios</AsyncActionButton>
+                  </fieldset>
                 </form>
               ) : (
                 <>
@@ -1423,89 +1407,30 @@ export default function ClientsView({
 
       {/* --- MODAL CREAR / EDITAR SOCIO --- */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-          <div className="max-h-[90vh] bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden animate-in fade-in zoom-in duration-200">
-              <div className="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-              <h3 className="font-bold text-lg text-gray-800">{modalMode === 'create' ? 'Nuevo Socio' : 'Editar Socio'}</h3>
-              <button onClick={() => setIsModalOpen(false)} className="text-gray-400 hover:text-gray-600 transition-colors"><X size={20} /></button>
-            </div>
-            <form onSubmit={handleSubmit} className="max-h-[calc(90vh-76px)] overflow-y-auto p-6 space-y-4">
-              <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Nombre Completo *</label><input type="text" required className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 font-medium" placeholder="Ej: Juan Pérez" value={formData.name} onChange={(e) => setFormData({...formData, name: e.target.value})} autoFocus /></div>
-              {duplicateFormMember && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700">
-                  Socio duplicado, elegir otro nombre o introducir DNI.
-                </div>
-              )}
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase mb-1">DNI <span className="text-[9px] font-normal lowercase">(Opcional)</span></label>
-                  <input type="text" className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 font-mono text-sm" placeholder="Sin puntos" value={formData.dni} onChange={(e) => setFormData({...formData, dni: e.target.value})} />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Teléfono <span className="text-[9px] font-normal lowercase">(Opcional)</span></label>
-                  <input type="text" className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 font-mono text-sm" placeholder="Cod. Área + Num" value={formData.phone} onChange={(e) => setFormData({...formData, phone: e.target.value})} />
-                </div>
-              </div>    
-                        
-              <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Puntos (Ajuste Manual)</label><input type="number" className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 font-bold text-blue-600" placeholder="0" value={formData.points} onChange={(e) => setFormData({...formData, points: e.target.value})} /></div>
-
-              <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Correo Electrónico</label><input type="email" className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 text-sm" placeholder="ejemplo@email.com" value={formData.email} onChange={(e) => setFormData({...formData, email: e.target.value})} /></div>
-              <div className="rounded-xl border border-fuchsia-100 bg-fuchsia-50/60 p-3">
-                <div className="mb-2 flex items-center justify-between gap-3">
-                  <label className="flex items-center gap-1.5 text-xs font-bold uppercase text-fuchsia-700">
-                    <Instagram size={14} />
-                    Instagram
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] font-black text-slate-600">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(formData.instagramConnected)}
-                      onChange={(e) => setFormData({...formData, instagramConnected: e.target.checked})}
-                      className="h-4 w-4 rounded border-fuchsia-200 text-fuchsia-600 focus:ring-fuchsia-200"
-                    />
-                    Confirmado
-                  </label>
-                </div>
-                <input
-                  className="w-full rounded-lg border border-fuchsia-100 bg-white p-2.5 text-sm outline-none focus:border-fuchsia-400 focus:ring-2 focus:ring-fuchsia-100"
-                  placeholder="@usuario"
-                  value={formData.instagramHandle || ''}
-                  onChange={(e) => setFormData({...formData, instagramHandle: e.target.value})}
-                />
-                <textarea
-                  rows="2"
-                  className="mt-2 w-full resize-none rounded-lg border border-fuchsia-100 bg-white p-2.5 text-xs outline-none focus:border-fuchsia-400 focus:ring-2 focus:ring-fuchsia-100"
-                  placeholder="Nota interna opcional"
-                  value={formData.instagramNotes || ''}
-                  onChange={(e) => setFormData({...formData, instagramNotes: e.target.value})}
-                />
-                <p className="mt-2 text-[11px] font-semibold text-fuchsia-700">
-                  Instagram queda guardado en la ficha del socio. La confirmación permite validar promociones que lo requieran, como REBUINSTA.
-                </p>
-              </div>
-              <div><label className="block text-xs font-bold text-gray-500 uppercase mb-1">Notas / Extra</label><textarea rows="2" className="w-full rounded-lg border border-gray-300 p-2.5 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 text-sm resize-none" placeholder="Información adicional..." value={formData.extraInfo} onChange={(e) => setFormData({...formData, extraInfo: e.target.value})}></textarea></div>
-              <div className="pt-2 flex gap-3">
-                <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 px-4 py-2.5 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-bold transition-colors">Cancelar</button>
-                <AsyncActionButton type="submit" pending={isPending(`member-form:${modalMode}`)} loadingLabel="Guardando..." className="flex-1 px-4 py-2.5 bg-slate-900 text-white rounded-lg hover:bg-slate-800 font-bold shadow-md transition-colors flex justify-center items-center gap-2 disabled:opacity-60 disabled:cursor-wait"><Save size={18} />{modalMode === 'create' ? 'Registrar Socio' : 'Guardar Cambios'}</AsyncActionButton>
-              </div>
-            </form>
-          </div>
-        </div>
+        <CompactFormDialog title={modalMode === 'create' ? 'Nuevo Socio' : 'Editar Socio'} closeLabel="Cerrar formulario de socio"
+          onClose={() => setIsModalOpen(false)} onSubmit={handleSubmit} busy={isPending(`member-form:${modalMode}`)}
+          className="member-form-dialog" actions={
+            <AsyncActionButton type="submit" pending={isPending(`member-form:${modalMode}`)} loadingLabel="Guardando…">
+              <Save size={15} aria-hidden="true" /> {modalMode === 'create' ? 'Registrar Socio' : 'Guardar Cambios'}
+            </AsyncActionButton>
+          }>
+          <MemberFormFields data={formData} duplicateMember={duplicateFormMember} onChange={(patch) => setFormData((previous) => ({ ...previous, ...patch }))} />
+        </CompactFormDialog>
       )}
 
-      {/* --- MODAL CONFIRMAR ELIMINACIÓN --- */}
+      {/* --- AUDITORÍA DE PUNTOS --- */}
       {isAuditModalOpen && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
           <div className="flex h-[86vh] max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl animate-in fade-in zoom-in duration-200">
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 bg-slate-50 px-5 py-4">
               <div>
-                <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-400">Auditoria de puntos</p>
+                <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-400">Auditoría de puntos</p>
                 <h3 className="text-lg font-black text-slate-900">Puntos vencidos</h3>
                 <p className="mt-1 text-xs font-semibold text-slate-500">
-                  Se revisan puntos ganados hace mas de 6 meses y todavia disponibles.
+                  Se revisan los puntos ganados hace más de 6 meses que todavía están disponibles.
                 </p>
               </div>
-              <button onClick={() => setIsAuditModalOpen(false)} className="rounded-full p-2 text-slate-400 transition hover:bg-slate-200 hover:text-slate-700">
+              <button aria-label="Cerrar auditoría" onClick={() => setIsAuditModalOpen(false)} className="rounded-full p-2 text-slate-400 transition hover:bg-slate-200 hover:text-slate-700">
                 <X size={18} />
               </button>
             </div>
@@ -1517,7 +1442,7 @@ export default function ClientsView({
                     <p className="text-[10px] font-black uppercase tracking-[0.12em] text-red-500">Vencidos ahora</p>
                     <h4 className="text-sm font-black text-slate-900">Puntos para auditar</h4>
                     <p className="mt-0.5 text-xs font-semibold text-slate-500">
-                      Solo esta columna se modifica al aplicar auditoria.
+                      La auditoría solo descuenta los puntos de esta columna.
                     </p>
                   </div>
                   <div className="grid grid-cols-3 gap-2 px-3 py-3">
@@ -1538,18 +1463,18 @@ export default function ClientsView({
                     {auditExpiredMemberRows.length > 0 ? (
                       <div className="divide-y divide-slate-100 overflow-hidden rounded-xl border border-red-100 bg-white">
                         <div className="bg-red-50/60 px-3 py-2 text-[10px] font-black uppercase tracking-[0.12em] text-red-500">
-                          Socios que pierden puntos
+                          Socios con puntos vencidos
                         </div>
-                        {auditExpiredMemberRows.slice(0, 80).map((member) => (
+                        {auditExpiredMemberRows.map((member) => (
                           <div key={member.memberId} className="flex items-center justify-between gap-3 px-3 py-2">
                             <div className="min-w-0">
                               <p className="truncate text-sm font-black text-slate-800">{member.name}</p>
                               <p className="text-[11px] font-semibold text-slate-400">
-                                #{String(member.memberNumber || '---').padStart(4, '0')} - saldo {formatNumber(member.currentPoints)} &gt; {formatNumber(member.newPoints)} pts
+                                #{String(member.memberNumber || '---').padStart(4, '0')} - saldo {formatNumber(member.currentPoints)} → {formatNumber(member.newPoints)} pts
                               </p>
                             </div>
                             <span className="shrink-0 rounded-full bg-red-100 px-2.5 py-1 text-xs font-black text-red-700">
-                              Pierde {formatNumber(member.expiredPoints)} pts
+                              −{formatNumber(member.expiredPoints)} pts
                             </span>
                           </div>
                         ))}
@@ -1558,7 +1483,7 @@ export default function ClientsView({
                       <div className="rounded-xl border border-dashed border-red-100 bg-white px-4 py-8 text-center">
                         <ClipboardCheck className="mx-auto text-emerald-500" size={28} />
                         <p className="mt-2 text-sm font-black text-slate-700">No hay puntos vencidos</p>
-                        <p className="mt-1 text-xs font-semibold text-slate-400">Los saldos actuales no requieren auditoria.</p>
+                        <p className="mt-1 text-xs font-semibold text-slate-400">Los saldos actuales no requieren auditoría.</p>
                       </div>
                     )}
                   </div>
@@ -1571,7 +1496,7 @@ export default function ClientsView({
                         <p className="text-[10px] font-black uppercase tracking-[0.12em] text-blue-500">Consulta futura</p>
                         <h4 className="text-sm font-black text-slate-900">Puntos a vencer</h4>
                         <p className="mt-0.5 text-xs font-semibold text-slate-500">
-                          Muestra puntos que venceran desde hoy hasta dentro de {selectedAuditRange.label}.
+                          Puntos que vencerán desde hoy hasta dentro de {selectedAuditRange.label}.
                         </p>
                       </div>
                       <div className="inline-flex shrink-0 rounded-lg border border-blue-100 bg-white p-1 shadow-sm">
@@ -1613,9 +1538,9 @@ export default function ClientsView({
                       {auditFutureReport.upcomingMembers.length > 0 ? (
                         <div className="divide-y divide-slate-100">
                           <div className="bg-blue-50/60 px-3 py-2 text-[10px] font-black uppercase tracking-[0.12em] text-blue-500">
-                            Socios con puntos proximos a vencer
+                            Socios con puntos próximos a vencer
                           </div>
-                          {auditFutureReport.upcomingMembers.slice(0, 60).map((member) => (
+                          {auditFutureReport.upcomingMembers.map((member) => (
                             <div key={member.memberId} className="flex items-center justify-between gap-3 px-3 py-2">
                               <div className="min-w-0">
                                 <p className="truncate text-sm font-black text-slate-800">{member.name}</p>
@@ -1624,7 +1549,7 @@ export default function ClientsView({
                                 </p>
                               </div>
                               <span className="shrink-0 rounded-full bg-blue-100 px-2.5 py-1 text-xs font-black text-blue-700">
-                                Vence {formatNumber(member.upcomingPoints)} pts
+                                {member.upcomingPoints === 1 ? 'Vence 1 punto' : `Vencen ${formatNumber(member.upcomingPoints)} pts`}
                               </span>
                             </div>
                           ))}
@@ -1632,7 +1557,7 @@ export default function ClientsView({
                       ) : (
                         <div className="px-4 py-8 text-center">
                           <p className="text-sm font-black text-slate-700">No hay puntos a vencer en este rango</p>
-                          <p className="mt-1 text-xs font-semibold text-slate-400">Proba con un rango mas amplio.</p>
+                          <p className="mt-1 text-xs font-semibold text-slate-400">Probá con un rango más amplio.</p>
                         </div>
                       )}
                     </div>
@@ -1641,7 +1566,7 @@ export default function ClientsView({
                       <div className="mt-3">
                         <p className="mb-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-400">Por fecha</p>
                         <div className="grid gap-2 sm:grid-cols-2">
-                          {auditFutureReport.upcomingGroups.slice(0, 12).map((group) => (
+                          {auditFutureReport.upcomingGroups.map((group) => (
                             <button
                               key={group.dateKey}
                               type="button"
@@ -1658,7 +1583,7 @@ export default function ClientsView({
                                 <span className="text-[10px] font-bold text-blue-500">Ver socios →</span>
                               </div>
                               <p className="mt-0.5 text-xs font-bold text-slate-700">
-                                {formatNumber(group.points)} pts - {group.memberCount} socios
+                                {formatNumber(group.points)} pts - {group.memberCount} {group.memberCount === 1 ? 'socio' : 'socios'}
                               </p>
                             </button>
                           ))}
@@ -1685,7 +1610,7 @@ export default function ClientsView({
                   loadingLabel="Aplicando..."
                   className="flex-1 rounded-lg bg-red-600 px-4 py-2.5 text-sm font-black text-white shadow-sm transition hover:bg-red-700 disabled:cursor-wait disabled:opacity-60"
                 >
-                  Aplicar auditoria
+                  Aplicar auditoría
                 </AsyncActionButton>
               )}
             </div>
@@ -1698,7 +1623,7 @@ export default function ClientsView({
           className="fixed inset-0 z-[75] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150"
           role="dialog"
           aria-modal="true"
-          aria-label={`Socios con puntos a vencer el ${selectedExpirationGroup.displayDate}`}
+          aria-labelledby="expiration-group-title"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setSelectedExpirationGroup(null);
           }}
@@ -1711,11 +1636,13 @@ export default function ClientsView({
                   <CalendarDays size={22} />
                 </div>
                 <div>
-                  <h3 className="text-base font-black text-slate-900">
+                  <h3 id="expiration-group-title" className="text-base font-black text-slate-900">
                     {selectedExpirationGroup.title || `Vencimiento de puntos · ${selectedExpirationGroup.displayDate}`}
                   </h3>
                   <p className="text-xs font-semibold text-slate-500">
-                    Socios que perderán puntos en esta fecha ({selectedExpirationGroup.memberCount} socios en total)
+                    {selectedExpirationGroup.isExpired
+                      ? 'Estos puntos se descuentan al aplicar la auditoría.'
+                      : 'Estos puntos vencerán en la fecha indicada.'}
                   </p>
                 </div>
               </div>
@@ -1733,15 +1660,21 @@ export default function ClientsView({
             <div className="p-4 bg-slate-50/70 border-b border-slate-100 space-y-3">
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Total a perder</p>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    {selectedExpirationGroup.isExpired ? 'Total vencido' : 'Total a vencer'}
+                  </p>
                   <p className="text-lg font-black text-amber-700">{formatNumber(selectedExpirationGroup.points)} pts</p>
                 </div>
                 <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs">
                   <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Socios afectados</p>
-                  <p className="text-lg font-black text-slate-800">{selectedExpirationGroup.memberCount} socios</p>
+                  <p className="text-lg font-black text-slate-800">
+                    {selectedExpirationGroup.memberCount} {selectedExpirationGroup.memberCount === 1 ? 'socio' : 'socios'}
+                  </p>
                 </div>
                 <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs col-span-2 sm:col-span-1">
-                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">Fecha límite</p>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                    {selectedExpirationGroup.isExpired ? 'Estado' : 'Fecha límite'}
+                  </p>
                   <p className="text-lg font-black text-slate-800">{selectedExpirationGroup.displayDate}</p>
                 </div>
               </div>
@@ -1776,8 +1709,8 @@ export default function ClientsView({
                     onChange={(e) => setExpirationGroupSortBy(e.target.value)}
                     className="text-xs font-bold text-slate-700 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-amber-500 shadow-xs cursor-pointer"
                   >
-                    <option value="expiring_desc">Puntos a perder (Mayor a menor)</option>
-                    <option value="expiring_asc">Puntos a perder (Menor a mayor)</option>
+                    <option value="expiring_desc">Puntos {selectedExpirationGroup.isExpired ? 'vencidos' : 'a vencer'} (Mayor a menor)</option>
+                    <option value="expiring_asc">Puntos {selectedExpirationGroup.isExpired ? 'vencidos' : 'a vencer'} (Menor a mayor)</option>
                     <option value="points_desc">Saldo actual (Mayor a menor)</option>
                     <option value="points_asc">Saldo actual (Menor a mayor)</option>
                     <option value="name_asc">Nombre (A - Z)</option>
@@ -1790,7 +1723,7 @@ export default function ClientsView({
             </div>
 
             {/* List / Table */}
-            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
+            <div ref={expirationFeed.scrollRef} onScroll={expirationFeed.handleScroll} className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
               {filteredExpirationGroupMembers.length > 0 ? (
                 <table className="w-full text-left border-collapse">
                   <thead className="bg-slate-50/80 sticky top-0 z-10 text-[10px] font-black uppercase tracking-wider text-slate-400 border-b border-slate-100 backdrop-blur-xs">
@@ -1799,12 +1732,12 @@ export default function ClientsView({
                       <th className="px-4 py-2.5">Socio</th>
                       <th className="px-4 py-2.5">Contacto</th>
                       <th className="px-4 py-2.5 text-center">Saldo Actual</th>
-                      <th className="px-4 py-2.5 text-center">Puntos a Perder</th>
+                      <th className="px-4 py-2.5 text-center">Puntos {selectedExpirationGroup.isExpired ? 'vencidos' : 'a vencer'}</th>
                       <th className="px-4 py-2.5 text-right">Acción</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs font-semibold text-slate-700">
-                    {filteredExpirationGroupMembers.map((item) => {
+                    {expirationFeed.visibleItems.map(({ item }) => {
                       const fullMember = item.member || (Array.isArray(members) ? members : []).find((m) => String(m.id) === String(item.memberId));
                       const phoneStr = fullMember?.phone || item.phone;
                       return (
@@ -1837,7 +1770,7 @@ export default function ClientsView({
                           </td>
                           <td className="px-4 py-3 text-center">
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-100 text-red-700 font-black text-xs border border-red-200">
-                              Pierde {formatNumber(item.expiringPoints)} pts
+                              {formatNumber(item.expiringPoints)} pts
                             </span>
                           </td>
                           <td className="px-4 py-3 text-right">
@@ -1872,7 +1805,7 @@ export default function ClientsView({
 
             {/* Footer */}
             <div className="px-6 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-between text-xs font-semibold text-slate-500">
-              <span>Mostrando {filteredExpirationGroupMembers.length} de {selectedExpirationGroup.memberCount} socios</span>
+              <span>Mostrando {filteredExpirationGroupMembers.length} de {selectedExpirationGroup.memberCount} {selectedExpirationGroup.memberCount === 1 ? 'socio' : 'socios'}</span>
               <button
                 type="button"
                 onClick={() => setSelectedExpirationGroup(null)}

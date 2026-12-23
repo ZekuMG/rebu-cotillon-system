@@ -1,5 +1,6 @@
 const ORDER_STOCK_POLICY_FIELD = '_rebu_order_stock_policy';
 const DEFERRED_STOCK_POLICY = 'deferred_until_completion';
+const DEPOSIT_RESERVED_POLICY = 'reserved_on_deposit';
 
 const asItems = (recordOrItems) => {
   if (Array.isArray(recordOrItems)) return recordOrItems;
@@ -21,6 +22,10 @@ export const hasDeferredOrderStockPolicy = (recordOrItems) =>
 
 export const isOrderStockReserved = (orderRecord) => {
   if (!orderRecord || hasDeferredOrderStockPolicy(orderRecord)) return false;
+  if (asItems(orderRecord).some((item) => item?.[ORDER_STOCK_POLICY_FIELD] === DEPOSIT_RESERVED_POLICY)) {
+    return !['Retirado', 'Cancelado'].includes(String(orderRecord.status || '')) &&
+      orderRecord.isActive !== false && orderRecord.is_active !== false;
+  }
 
   // Pedidos anteriores a la política diferida no guardaban una marca explícita.
   // En ellos, una seña parcial implicaba que el stock ya había sido descontado.

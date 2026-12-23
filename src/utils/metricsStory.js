@@ -6,6 +6,21 @@ import { formatNumber, isTestRecord } from './helpers.js';
 const toNumber = (value) => Number(value) || 0;
 const count = (n, singular, plural) => `${formatNumber(n)} ${n === 1 ? singular : plural}`;
 
+export const formatSalesCount = (n, status) => {
+  if (status === 'voided') return count(n, 'venta anulada', 'ventas anuladas');
+  if (status === 'deleted') return count(n, 'venta eliminada', 'ventas eliminadas');
+  return count(n, 'venta', 'ventas');
+};
+
+export const describeSalesScope = ({ status, includeVoided, includeTest } = {}) => {
+  const state = { completed: 'completadas', restored: 'restauradas', voided: 'anuladas', deleted: 'eliminadas' }[status];
+  if (state) return `las ventas ${state}, ${includeTest ? 'incluidas' : 'excepto'} las de prueba`;
+  if (includeVoided) return `las ventas de todos los estados, ${includeTest ? 'incluidas' : 'excepto'} las de prueba`;
+  return includeTest
+    ? 'las ventas, incluidas las de prueba, salvo las anuladas o eliminadas'
+    : 'las ventas, salvo las anuladas, eliminadas o de prueba';
+};
+
 // "$8,05 M" o "$527.240": sin centavos, para leer rápido.
 export const formatMoneyShort = (value) => {
   const amount = toNumber(value);
@@ -122,8 +137,7 @@ export const buildActionTasks = ({
 
   if (canViewProfit) {
     const belowCost = inventory
-      .filter(isActive)
-      .filter((product) => toNumber(product.price) > 0 && toNumber(product.purchasePrice) > toNumber(product.price))
+      .filter((product) => toNumber(product?.price) > 0 && toNumber(product.purchasePrice) > toNumber(product.price) && isActive(product))
       .sort((a, b) => (toNumber(b.purchasePrice) - toNumber(b.price)) - (toNumber(a.purchasePrice) - toNumber(a.price)));
     if (belowCost.length) {
       tasks.push({
@@ -197,7 +211,7 @@ export const buildHighlights = ({ dailySeries = [], productStats = [], paymentSt
     highlights.push({ key: 'star', label: 'Producto estrella', value: star.name, detail: `${formatMoneyShort(star.revenue)} · ${formatNumber(share, 1)} % de lo vendido`, section: 'products' });
   }
   if (hourlyPeak && toNumber(hourlyPeak.salesCount) > 0) {
-    highlights.push({ key: 'peak', label: 'Hora con más gente', value: hourlyPeak.label, detail: `${formatNumber(hourlyPeak.salesCount)} ventas en esa hora`, section: 'sales' });
+    highlights.push({ key: 'peak', label: 'Hora con más gente', value: hourlyPeak.label, detail: `${formatSalesCount(hourlyPeak.salesCount)} en esa hora`, section: 'sales' });
   }
   const totalPaid = paymentStats.reduce((sum, row) => sum + toNumber(row.value), 0);
   const topPayment = paymentStats[0];

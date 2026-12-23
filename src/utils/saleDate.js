@@ -15,7 +15,10 @@ export const parseDateTimeLocalValue = (value) => {
   const [, year, month, day, hours, minutes] = match.map(Number);
   const date = new Date(year, month - 1, day, hours, minutes, 0, 0);
   // Descarta fechas que el Date "acomoda" solo, como el 31 de febrero.
-  if (date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  if (
+    date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day
+    || date.getHours() !== hours || date.getMinutes() !== minutes
+  ) return null;
   return date;
 };
 

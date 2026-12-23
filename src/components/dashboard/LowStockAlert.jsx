@@ -1,20 +1,25 @@
 // src/components/dashboard/LowStockAlert.jsx
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Package, CalendarX, Info } from 'lucide-react';
-import { formatLocalDateOnlyAR, formatNumber } from '../../utils/helpers';
+import { formatNumber } from '../../utils/helpers';
+import { formatProductExpirationDate } from '../../utils/productExpirationDates';
 import { getProductImageUrl } from '../../utils/productImages';
 import useIncrementalFeed from '../../hooks/useIncrementalFeed';
 
 // ✨ NUEVO: Agregamos la prop onAlertClick
 export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], onAlertClick }) => {
-  const outOfStockProducts = lowStockProducts.filter(p => p.stock <= 0);
+  const outOfStockProducts = useMemo(() => lowStockProducts.filter(p => p.stock <= 0), [lowStockProducts]);
   const hasAlerts = outOfStockProducts.length > 0 || expiringProducts.length > 0;
   
   const [activeTab, setActiveTab] = useState('stock');
   const stockFeed = useIncrementalFeed(outOfStockProducts, {
+    batchSize: 10,
+    compactBatchSize: 7,
     resetKey: `${activeTab}-stock-${outOfStockProducts.length}`,
   });
   const expirationFeed = useIncrementalFeed(expiringProducts, {
+    batchSize: 10,
+    compactBatchSize: 7,
     resetKey: `${activeTab}-exp-${expiringProducts.length}`,
   });
 
@@ -36,7 +41,7 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
                 onClick={() => onAlertClick && onAlertClick('out_of_stock')}
                 className="bg-red-100 text-red-700 text-[9px] font-bold px-2 py-1 rounded uppercase leading-none tracking-wider hover:bg-red-200 transition-colors cursor-pointer"
               >
-                {outOfStockProducts.length} Agotados
+                {outOfStockProducts.length} {outOfStockProducts.length === 1 ? 'Agotado' : 'Agotados'}
               </button>
             )}
             {expiringProducts.length > 0 && (
@@ -45,7 +50,7 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
                 onClick={() => onAlertClick && onAlertClick('expirations')}
                 className="bg-orange-100 text-orange-700 text-[9px] font-bold px-2 py-1 rounded uppercase leading-none tracking-wider hover:bg-orange-200 transition-colors cursor-pointer"
               >
-                {expiringProducts.length} Vencidos
+                {expiringProducts.length} {expiringProducts.length === 1 ? 'Vencimiento' : 'Vencimientos'}
               </button>
             )}
           </div>
@@ -67,7 +72,7 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
               activeTab === 'expirations' ? 'bg-white shadow text-orange-600' : 'text-slate-400 hover:text-slate-600'
             }`}
           >
-            Vencidos
+            Vencimientos
           </button>
         </div>
       </div>
@@ -81,7 +86,8 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
         </div>
       ) : (
         <div
-          className="custom-scrollbar flex-1 min-h-0 overflow-y-auto pr-1"
+          className="custom-scrollbar flex-1 min-h-0 max-h-[var(--rebu-dashboard-widget-tall)] overflow-y-auto pr-1"
+          ref={activeTab === 'stock' ? stockFeed.scrollRef : expirationFeed.scrollRef}
           onScroll={activeTab === 'stock' ? stockFeed.handleScroll : expirationFeed.handleScroll}
         >
               
@@ -135,7 +141,10 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
             {activeTab === 'expirations' && (
               <div className="space-y-1">
                 {expirationFeed.visibleItems.length > 0 ? expirationFeed.visibleItems.map((product) => {
-                  const isExpired = product.daysUntil <= 0;
+                  const { daysUntil } = product;
+                  const isExpired = daysUntil < 0;
+                  const label = isExpired ? '¡VENCIDO!' : daysUntil === 0 ? 'Vence hoy'
+                    : `Vence en ${daysUntil} ${daysUntil === 1 ? 'día' : 'días'}`;
                   return (
                     <button key={`exp-${product.id}`} type="button" onClick={() => onAlertClick && onAlertClick({ type: 'product', product, alertType: 'expirations' })} className={`flex w-full justify-between items-center px-2 py-1.5 rounded-md border transition-colors text-left ${isExpired ? 'bg-red-50 border-red-200 hover:border-red-300' : 'bg-orange-50 border-orange-200 hover:border-orange-300'}`}>
                       <div className="flex-1 min-w-0 pr-2 flex items-center gap-1.5">
@@ -145,13 +154,13 @@ export const LowStockAlert = ({ lowStockProducts = [], expiringProducts = [], on
                         <div className="flex min-w-0 flex-col">
                         <p className={`font-bold text-[11px] truncate leading-tight ${isExpired ? 'text-red-800' : 'text-orange-800'}`}>{product.title}</p>
                         <p className={`text-[8px] flex items-center gap-1 font-medium leading-tight ${isExpired ? 'text-red-600' : 'text-orange-600'}`}>
-                          {isExpired ? '¡VENCIDO!' : `Vence en ${product.daysUntil} días`}
+                          {label}
                         </p>
                         </div>
                       </div>
                       <div className="text-right shrink-0">
                         <p className={`font-bold text-[11px] bg-white px-1.5 py-0.5 rounded border ${isExpired ? 'text-red-700 border-red-200' : 'text-orange-700 border-orange-200'}`}>
-                          {formatLocalDateOnlyAR(product.expiration_date, { day: '2-digit', month: '2-digit', year: '2-digit' })}
+                          {formatProductExpirationDate(product.expiration_date, { day: '2-digit', month: '2-digit', year: '2-digit' })}
                         </p>
                       </div>
                     </button>

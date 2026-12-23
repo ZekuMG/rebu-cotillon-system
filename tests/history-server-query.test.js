@@ -6,10 +6,12 @@ import {
   foldHistoryText,
   getHistorySearchTokens,
   isTestModeSearch,
+  matchesHistoryDateRange,
   resolveCategoryProductIds,
   resolveHistoryDateRange,
   selectPageWindowExtras,
 } from '../src/utils/historyServerQuery.js';
+import { formatLocalDateInputValue } from '../src/utils/expenseDates.js';
 
 // El encabezado del Historial sumaba en el navegador solo las ventas que
 // alcanzaba a descargar, y la busqueda miraba esa misma ventana. Ahora el filtro
@@ -73,6 +75,43 @@ test('el rango elegido a mano y el modo se cruzan: gana el mas angosto', () => {
     resolveHistoryDateRange({ viewMode: 'today', dateStart: '2026-08-01', today: HOY }),
     { start: HOY, end: HOY },
   );
+});
+
+test('Solo Hoy con un extremo incompatible devuelve cero ventas locales y remotas', () => {
+  for (const [dateStart, dateEnd, start, end] of [
+    ['', '2026-08-31', HOY, '2026-08-31'],
+    ['2026-09-02', '', '2026-09-02', HOY],
+  ]) {
+    const today = { viewMode: 'today', today: HOY };
+    const range = resolveHistoryDateRange({ ...today, dateStart, dateEnd });
+    assert.deepEqual(range, { start, end });
+    const args = buildHistoryQueryArgs({ ...today, filterDateStart: dateStart, filterDateEnd: dateEnd });
+    assert.equal(args.p_date_start, start);
+    assert.equal(args.p_date_end, end);
+    assert.equal(matchesHistoryDateRange(new Date('2026-09-01T12:00:00Z'), range), false);
+  }
+});
+
+test('las ventas locales incluyen hasta el último milisegundo del día de Buenos Aires', () => {
+  const range = resolveHistoryDateRange({ viewMode: 'today', today: HOY });
+  assert.equal(matchesHistoryDateRange(new Date('2026-09-01T02:59:59.999Z'), range), false);
+  assert.equal(matchesHistoryDateRange(new Date('2026-09-01T03:00:00Z'), range), true);
+  assert.equal(matchesHistoryDateRange(new Date('2026-09-02T02:59:59.999Z'), range), true);
+  assert.equal(matchesHistoryDateRange(new Date('2026-09-02T03:00:00Z'), range), false);
+  assert.equal(matchesHistoryDateRange(null, range), false);
+  assert.equal(matchesHistoryDateRange(null, resolveHistoryDateRange()), true);
+});
+
+test('los períodos de gastos incluyen hoy una sola vez y respetan la fecha operativa local', () => {
+  const resolve = (viewMode, dates) => resolveHistoryDateRange({ viewMode, today: HOY, ...dates });
+  assert.deepEqual(resolve('7d'), { start: '2026-08-26', end: HOY });
+  assert.deepEqual(resolve('30d'), { start: '2026-08-03', end: HOY });
+  assert.deepEqual(resolve('month'), { start: HOY, end: HOY });
+  assert.deepEqual(resolve('yesterday'), { start: '2026-08-31', end: '2026-08-31' });
+  const range = resolve('7d', { dateStart: '2026-08-29', dateEnd: '2026-08-30' });
+  assert.deepEqual(range, { start: '2026-08-29', end: '2026-08-30' });
+  assert.equal(matchesHistoryDateRange(new Date(2026, 7, 30, 23, 59, 59, 999), range, formatLocalDateInputValue), true);
+  assert.equal(matchesHistoryDateRange(new Date(2026, 7, 31), range, formatLocalDateInputValue), false);
 });
 
 // --- Categoria ------------------------------------------------------------

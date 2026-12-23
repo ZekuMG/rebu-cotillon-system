@@ -1,22 +1,11 @@
-import { getInstagramConnection } from './socialConnections';
+import { getInstagramConnection } from './socialConnections.js';
+import { normalizeSearchText, getSearchTerms } from './searchText.js';
 
-export const normalizeClientSearchValue = (value) =>
-  String(value ?? '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
+export { normalizeSearchText as normalizeClientSearchValue, getSearchTerms as getClientSearchTerms };
 
-export const getClientSearchTerms = (value) =>
-  normalizeClientSearchValue(value)
-    .split(/\s+/)
-    .filter(Boolean);
-
-export const memberMatchesSearchTerms = (member, searchTerms) => {
-  if (!searchTerms || searchTerms.length === 0) return true;
-
+const getMemberSearchText = (member) => {
   const instagram = getInstagramConnection(member).handle;
-  const searchableText = normalizeClientSearchValue([
+  return normalizeSearchText([
     member?.name,
     member?.memberNumber,
     member?.member_number,
@@ -26,6 +15,19 @@ export const memberMatchesSearchTerms = (member, searchTerms) => {
     member?.email,
     instagram,
   ].filter(Boolean).join(' '));
+};
 
-  return searchTerms.every((term) => searchableText.includes(term));
+const matchesTerms = (text, terms) => terms.every((term) => text.includes(term));
+
+export const memberMatchesSearchTerms = (member, searchTerms) =>
+  !searchTerms?.length || matchesTerms(getMemberSearchText(member), searchTerms);
+
+export const createMemberSearch = (members) => {
+  const list = Array.isArray(members) ? members.filter(Boolean) : [];
+  const texts = list.map(getMemberSearchText);
+  return (query) => {
+    const terms = getSearchTerms(query);
+    if (!terms.length) return list;
+    return list.filter((_, index) => matchesTerms(texts[index], terms));
+  };
 };

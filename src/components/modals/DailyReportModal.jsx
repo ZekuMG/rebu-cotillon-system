@@ -1,4 +1,6 @@
-import React from 'react';
+import React, { useId, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import useDialogFocus from '../../hooks/useDialogFocus';
 import {
   X,
   Printer,
@@ -15,8 +17,13 @@ import {
 // ♻️ FIX: Importamos formatNumber y FancyPrice
 import { formatNumber, formatWeight } from '../../utils/helpers';
 import { FancyPrice } from '../FancyPrice';
+import { formatCashClosureDate, formatCashClosureTime } from '../../utils/cashClosureDates';
 
 export const DailyReportModal = ({ isOpen, onClose, report }) => {
+  const dialogRef = useRef(null);
+  const busyRef = useRef(false);
+  const titleId = useId();
+  useDialogFocus(dialogRef, onClose, busyRef, isOpen && Boolean(report));
   if (!isOpen || !report) return null;
 
   const handlePrint = () => {
@@ -49,39 +56,39 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
     return `${formatNumber(unitQty || qty, qty % 1 !== 0 ? 2 : 0)} u`;
   };
 
-  return (
-    // CORRECCIÓN VISUAL: Usamos 'items-start' y 'overflow-y-auto' en el padre para evitar que el centro corte el contenido
-    <div className="fixed inset-0 bg-black/80 flex justify-center items-start z-[70] p-4 backdrop-blur-sm overflow-y-auto">
+  // El panel de Historial se oculta al imprimir y tiene su propio contexto de apilado.
+  return createPortal(
+    <div className="report-overlay bg-black/80 flex justify-center items-center z-[120] p-2 sm:p-4 backdrop-blur-sm">
       
-      {/* Margen vertical (my-10) para dar aire y permitir scroll natural */}
-      <div className="relative w-full max-w-3xl bg-gray-100 my-10 flex flex-col shadow-2xl rounded-xl overflow-hidden animate-in fade-in zoom-in duration-200">
+      {/* The document scrolls beneath the persistent preview controls. */}
+      <div ref={dialogRef} role="dialog" tabIndex={-1} aria-modal="true" aria-labelledby={titleId} className="record-dialog report-preview relative w-full max-w-3xl bg-gray-100 flex flex-col shadow-2xl rounded-xl overflow-hidden">
         
         {/* HEADER MODAL (No sale en impresión) */}
-        <div className="bg-slate-900 text-white p-4 flex justify-between items-center shrink-0 print:hidden">
-          <h2 className="text-lg font-bold flex items-center gap-2">
-            <FileText className="text-fuchsia-400" size={20} /> Visualización de Reporte
+        <div className="bg-slate-900 text-white px-3 py-2 flex flex-wrap gap-2 justify-between items-center shrink-0 print:hidden">
+          <h2 id={titleId} className="m-0 text-white text-sm font-bold flex items-center gap-2">
+            <FileText aria-hidden="true" className="text-fuchsia-400" size={20} /> Visualización de Reporte
           </h2>
           <div className="flex gap-3">
             <button 
-              onClick={handlePrint}
+              type="button" onClick={handlePrint}
               className="bg-fuchsia-600 hover:bg-fuchsia-700 text-white px-4 py-2 rounded-lg font-bold flex items-center gap-2 transition-colors text-sm"
             >
-              <Printer size={16} /> Imprimir / PDF
+              <Printer aria-hidden="true" size={16} /> Imprimir / PDF
             </button>
             <button 
-              onClick={onClose}
+              type="button" data-dialog-initial-focus aria-label="Cerrar reporte" onClick={onClose}
               className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white px-3 py-2 rounded-lg transition-colors"
             >
-              <X size={20} />
+              <X aria-hidden="true" size={20} />
             </button>
           </div>
         </div>
 
         {/* --- DOCUMENTO A4 (ÁREA DE IMPRESIÓN) --- */}
-        <div className="flex-1 p-8 print:p-0 bg-gray-50 flex justify-center">
+        <div className="report-preview-body min-h-0 flex-1 overflow-auto p-4 print:p-0 bg-gray-50" role="region" aria-label="Contenido del reporte" tabIndex={0}>
           <div 
             id="printable-report"
-            className="bg-white w-full max-w-[210mm] min-h-[297mm] p-[15mm] shadow-lg print:shadow-none print:w-full print:max-w-none box-border text-slate-800"
+            className="mx-auto bg-white w-full max-w-[210mm] min-h-[297mm] p-[15mm] shadow-lg print:shadow-none print:w-full print:max-w-none box-border text-slate-800"
           >
             {/* ================= PÁGINA 1: RESUMEN FINANCIERO ================= */}
             
@@ -93,7 +100,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
               </div>
               <div className="text-right">
                 <p className="text-xs font-bold text-slate-400 uppercase">Fecha de Cierre</p>
-                <p className="text-xl font-bold text-slate-800">{report.date}</p>
+                <p className="text-xl font-bold text-slate-800">{formatCashClosureDate(report)}</p>
               </div>
             </div>
 
@@ -103,7 +110,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
                 <div className="p-2 bg-blue-100 text-blue-600 rounded-full print:border print:border-slate-300"><Clock size={20} /></div>
                 <div>
                   <p className="text-[10px] uppercase font-bold text-slate-400">Horario</p>
-                  <p className="font-bold text-sm">{report.openTime} - {report.closeTime}</p>
+                  <p className="font-bold text-sm">{formatCashClosureTime(report.openTime || report.open_time)} - {formatCashClosureTime(report.closeTime || report.close_time)}</p>
                 </div>
               </div>
               <div className="flex items-center gap-3">
@@ -117,7 +124,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
                 <div className="p-2 bg-emerald-100 text-emerald-600 rounded-full print:border print:border-slate-300"><TrendingUp size={20} /></div>
                 <div>
                   <p className="text-[10px] uppercase font-bold text-slate-400">Operaciones</p>
-                  <p className="font-bold text-sm">{report.salesCount} ventas</p>
+                  <p className="font-bold text-sm">{report.salesCount ?? 0} {Number(report.salesCount) === 1 ? 'venta' : 'ventas'}</p>
                 </div>
               </div>
             </div>
@@ -175,7 +182,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
             {/* DETALLE STOCK VENDIDO */}
             <div className="mb-8">
               <h3 className="text-sm font-black text-slate-900 uppercase border-b border-slate-200 pb-2 mb-4 flex items-center gap-2">
-                <Package size={16} /> Stock Vendido ({visibleItemsSold.length} items)
+                <Package size={16} /> Stock Vendido ({visibleItemsSold.length} {visibleItemsSold.length === 1 ? 'ítem' : 'ítems'})
               </h3>
               
               <table className="w-full text-xs text-left">
@@ -189,7 +196,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
                 <tbody className="divide-y divide-slate-100">
                   {visibleItemsSold.map((item, idx) => (
                     <tr key={idx}>
-                      <td className="py-2 px-2 text-slate-700 font-medium truncate max-w-[200px]">{item.title}</td>
+                      <td className="py-2 px-2 text-slate-700 font-medium max-w-[200px]">{item.title}</td>
                       <td className="py-2 px-2 text-slate-600 text-center font-bold">{getItemQtyLabel(item)}</td>
                       <td className="py-2 px-2 text-slate-800 text-right font-bold"><FancyPrice amount={item.revenue} /></td>
                     </tr>
@@ -205,10 +212,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
             {/* Solo mostramos la página si hay clientes nuevos */}
             {visibleNewClients.length > 0 && (
               <>
-                {/* SALTO DE PÁGINA PARA IMPRESIÓN */}
-                <div className="print:break-before-page mt-12 print:mt-0"></div>
-                
-                <div className="pt-8 print:pt-8">
+                <div className="mt-12 pt-8 print:break-before-page print:mt-0 print:pt-0">
                     <div className="border-b-2 border-slate-800 pb-4 mb-6 flex justify-between items-end">
                       <div>
                         <h1 className="text-2xl font-black text-slate-900 uppercase tracking-wide flex items-center gap-2">
@@ -223,28 +227,28 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
                       </div>
                     </div>
 
-                    <table className="w-full text-xs text-left border border-slate-200 rounded-lg overflow-hidden">
+                    <table className="report-members w-full text-xs text-left border border-slate-200 rounded-lg">
                         <thead>
                           <tr className="bg-slate-100 print:bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
                             <th className="py-3 px-4 font-bold">Hora</th>
                             <th className="py-3 px-4 font-bold">N° Socio</th>
                             <th className="py-3 px-4 font-bold">Nombre</th>
-                            <th className="py-3 px-4 font-bold">Numero</th>
+                            <th className="py-3 px-4 font-bold">Teléfono</th>
                             <th className="py-3 px-4 font-bold">Contacto</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {visibleNewClients.map((client, idx) => {
                             const phone = client.phone || client.phoneNumber || client.contactNumber || '';
-                            const contact = client.email || client.contact || phone || 'Sin datos';
+                            const contact = client.email || client.contact;
 
                             return (
                               <tr key={idx} className="hover:bg-slate-50">
                                 <td className="py-3 px-4 font-mono text-slate-500">{client.time}</td>
                                 <td className="py-3 px-4 font-bold text-slate-700">#{String(client.number).padStart(4, '0')}</td>
                                 <td className="py-3 px-4 font-medium text-slate-800">{client.name}</td>
-                                <td className="py-3 px-4 text-slate-700">{phone || 'Sin numero'}</td>
-                                <td className="py-3 px-4 text-slate-600">{contact}</td>
+                                <td className="py-3 px-4 text-slate-700">{phone || '—'}</td>
+                                <td className="py-3 px-4 text-slate-600">{contact && contact !== phone ? contact : '—'}</td>
                               </tr>
                             );
                           })}
@@ -255,8 +259,8 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
             )}
 
             {/* FOOTER GLOBAL */}
-            <div className="mt-12 pt-4 border-t border-slate-100 flex justify-center text-xs text-slate-300">
-                <p>Generado automáticamente por PartyManager - {new Date().toLocaleString()}</p>
+            <div className="mt-12 pt-4 border-t border-slate-100 flex justify-center text-xs text-slate-500">
+                <p>Generado por Cotillón Rebu · {new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour12: false })}</p>
             </div>
 
           </div>
@@ -266,22 +270,29 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
       {/* ESTILOS DE IMPRESIÓN ESPECÍFICOS */}
       <style>{`
         @media print {
-          @page { size: A4; margin: 0; }
-          body { background: white; }
-          /* Reset de posición para que imprima todo el scroll */
-          .fixed { position: static; overflow: visible; background: white; display: block; } 
-          .bg-black\\/80 { background: white !important; }
-          .animate-in { animation: none !important; }
-          .shadow-2xl { box-shadow: none !important; }
-          
-          /* Ocultar elementos de UI */
-          button { display: none !important; }
-          ::-webkit-scrollbar { display: none; }
-          
-          /* Forzar salto de página */
-          .break-before-page { page-break-before: always; }
+          @page { size: A4; margin: 12mm 15mm; }
+          body > :not(.report-overlay) { display: none !important; }
+          .report-overlay, :root .report-overlay .report-preview, .report-preview-body, #printable-report {
+            display: block;
+            position: static;
+            height: auto;
+            min-height: 0;
+            max-height: none !important;
+            max-width: none;
+            overflow: visible;
+            padding: 0;
+            background: white !important;
+            box-shadow: none !important;
+            backdrop-filter: none;
+            border-radius: 0;
+          }
+          #printable-report { print-color-adjust: exact; }
+          #printable-report .bg-slate-900 { background: #f1f5f9 !important; color: #0f172a !important; }
+          #printable-report tr { break-inside: avoid; }
+          #printable-report h3 { break-after: avoid; }
         }
       `}</style>
-    </div>
+    </div>,
+    document.body
   );
 };

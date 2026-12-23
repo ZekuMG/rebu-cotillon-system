@@ -956,6 +956,22 @@
   overflow-y: auto;
 }
 
+.wa-inbox :is(.wa-rows, .wa-stream, .wa-context-panel, .wa-budget-fields) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--wa-chat-muted, var(--rebu-border-strong)) transparent;
+}
+
+.wa-inbox :is(.wa-rows, .wa-stream, .wa-context-panel, .wa-budget-fields)::-webkit-scrollbar {
+  display: block;
+  width: 8px;
+  height: 8px;
+}
+
+.wa-inbox :is(.wa-rows, .wa-stream, .wa-context-panel, .wa-budget-fields)::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: var(--wa-chat-muted, var(--rebu-border-strong));
+}
+
 .wa-load-more {
   display: flex;
   width: calc(100% - 20px);
@@ -1210,28 +1226,28 @@
 .wa-row header .wa-responder.unanswered-green,
 .wa-chat-head nav em.unanswered-green {
   background: rgba(22, 163, 74, .14);
-  color: #16a34a;
+  color: #126736;
   border: 1px solid rgba(22, 163, 74, .25);
 }
 
 .wa-row header .wa-responder.unanswered-yellow,
 .wa-chat-head nav em.unanswered-yellow {
   background: rgba(234, 179, 8, .16);
-  color: #ca8a04;
+  color: #885406;
   border: 1px solid rgba(234, 179, 8, .3);
 }
 
 .wa-row header .wa-responder.unanswered-red,
 .wa-chat-head nav em.unanswered-red {
   background: rgba(220, 38, 38, .15);
-  color: #dc2626;
+  color: #a51e24;
   border: 1px solid rgba(220, 38, 38, .3);
 }
 
 .wa-row header .wa-responder.phone,
 .wa-row header .wa-responder.unanswered {
   background: var(--rebu-control);
-  color: var(--rebu-text-muted);
+  color: var(--rebu-text-tertiary);
 }
 
 .wa-row time {
@@ -1303,7 +1319,7 @@
 .wa-tag-chip {
   display: inline-flex;
   align-items: center;
-  border: 1px solid currentColor;
+  border-width: 1px;
   border-radius: 4px;
   padding: 1px 5px;
   font-size: 10px;
@@ -1413,19 +1429,21 @@
 }
 
 .wa-chat-head {
+  container: wa-header / inline-size;
   display: flex;
   min-height: 62px;
   flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 8px;
   border-bottom: 1px solid var(--rebu-border);
   padding: 8px 14px;
   background: var(--rebu-surface-2);
 }
 
 .wa-chat-contact-trigger {
-  min-width: 0;
+  min-width: 174px;
+  max-width: 340px;
   gap: 10px;
   margin-left: -4px;
   border: 0;
@@ -1449,7 +1467,7 @@
   outline-offset: 1px;
 }
 
-.wa-chat-contact-trigger > span {
+.wa-chat-contact-trigger > span:not(.wa-avatar-shell) {
   display: grid;
   min-width: 0;
   gap: 2px;
@@ -1468,18 +1486,28 @@
   font-family: inherit;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .wa-chat-head nav {
   min-width: 0;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 7px;
+  gap: 4px 7px;
 }
 
 .wa-chat-head nav > em {
+  max-width: 100%;
   height: 32px;
   padding: 0 8px;
-  line-height: 1;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.wa-chat-head nav > em span {
+  max-width: 20ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wa-chat-head nav > button {
@@ -1506,11 +1534,45 @@
   border-color: var(--rebu-warning-border);
   background: var(--rebu-warning-bg);
   color: var(--rebu-warning);
+  white-space: nowrap;
 }
 
 .wa-chat-head nav > button svg {
   width: 12px;
   height: 12px;
+  flex: none;
+}
+
+.wa-chat-head nav > .wa-chat-head-icon-btn {
+  padding: 0;
+  flex: none;
+  justify-content: center;
+}
+
+.wa-chat-head nav > .wa-chat-head-icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Con el panel lateral abierto, la identidad y los botones comparten menos ancho. */
+@container wa-header (max-width: 650px) {
+  .wa-chat-contact-trigger {
+    flex: 1 0 160px;
+    min-width: 0;
+    padding-inline: 4px;
+    gap: 6px;
+  }
+
+  .wa-chat-head nav { gap: 4px; }
+  .wa-chat-head nav > button.attention {
+    max-width: 98px;
+    justify-content: center;
+    gap: 4px;
+    padding-inline: 4px;
+    white-space: normal;
+  }
+  .wa-chat-head nav > em { padding-inline: 5px; }
+  .wa-chat-head nav > em.typing { height: 22px; }
 }
 
 .wa-chat-menu-wrap {
@@ -1593,6 +1655,7 @@
    ninguna forma de volver a la lista sin elegir otro chat. */
 .wa-back {
   display: inline-flex;
+  flex: none;
   width: 30px;
   height: 30px;
   align-items: center;
@@ -1908,16 +1971,22 @@
 .wa-message-menu-popover {
   position: absolute;
   z-index: 24;
-  top: 26px;
-  right: 0;
+  top: calc(100% + 3px);
   display: grid;
   width: 210px;
-  overflow: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   border: 1px solid var(--rebu-border);
   border-radius: 7px;
   padding: 4px;
   background: var(--rebu-surface-3);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .28);
+}
+
+.wa-message-menu-popover.opens-up {
+  top: auto;
+  bottom: calc(100% + 3px);
 }
 
 .wa-message-menu-popover > button {
@@ -6075,6 +6144,31 @@
   object-fit: contain;
 }
 
+/* Mantener el total y las acciones a la vista mientras se revisan los productos. */
+.wa-budget-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+}
+
+.wa-budget-panel > header,
+.wa-budget-total,
+.wa-budget-panel > footer {
+  flex-shrink: 0;
+}
+
+.wa-budget-fields {
+  display: grid;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: 10px;
+  margin: -3px -10px -3px -3px;
+  padding: 3px 10px 3px 3px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .wa-budget-customer {
   display: grid;
   gap: 7px;
@@ -6086,7 +6180,9 @@
 }
 
 .wa-budget-items {
+  --wa-budget-columns: minmax(0, 1fr) 58px 82px 32px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
 }
 
@@ -6094,7 +6190,7 @@
    cuál era cantidad y cuál precio. */
 .wa-budget-head {
   display: grid;
-  grid-template-columns: minmax(90px, 1fr) 64px 88px 32px;
+  grid-template-columns: var(--wa-budget-columns);
   gap: 6px;
   padding: 0 2px;
   color: var(--rebu-text-muted);
@@ -6112,16 +6208,17 @@
 .wa-budget-line {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(90px, 1fr) 64px 88px 32px;
+  grid-template-columns: var(--wa-budget-columns);
   gap: 6px;
 }
 
-.wa-budget-line input {
+.wa-budget-line input,
+.wa-budget-line textarea.title {
   min-width: 0;
   min-height: 32px;
   border: 1px solid var(--rebu-border);
   border-radius: 5px;
-  padding: 6px 8px;
+  padding: 6px 4px;
   background: var(--rebu-control-inset);
   color: var(--rebu-text-primary);
   font-family: inherit;
@@ -6130,6 +6227,7 @@
 }
 
 .wa-budget-line input:focus-visible,
+.wa-budget-line textarea.title:focus-visible,
 .wa-budget-customer input:focus-visible,
 .wa-budget-add > input:focus-visible {
   border-color: var(--rebu-brand);
@@ -6141,8 +6239,12 @@
   text-align: right;
 }
 
-.wa-budget-line input.title {
-  font-family: inherit;
+.wa-budget-line textarea.title {
+  field-sizing: content;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+  padding-inline: 6px;
+  resize: none;
 }
 
 /* Cuánto suma el renglón, para no tener que multiplicar de cabeza. */
@@ -6195,12 +6297,14 @@
 }
 
 .wa-budget-add {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
 }
 
 .wa-budget-add > input,
 .wa-budget-customer input,
-.wa-budget-panel textarea {
+.wa-budget-fields > label textarea {
   width: 100%;
   min-height: 32px;
   border: 1px solid var(--rebu-border);
@@ -6212,13 +6316,13 @@
   font-size: 12px;
 }
 
-.wa-budget-panel textarea {
+.wa-budget-fields > label textarea {
   min-height: 58px;
   resize: vertical;
 }
 
 .wa-budget-customer label,
-.wa-budget-panel > label {
+.wa-budget-fields > label {
   display: grid;
   gap: 3px;
   color: var(--rebu-text-muted);
@@ -6227,13 +6331,10 @@
 }
 
 .wa-budget-add > div {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 3px);
-  right: 0;
-  left: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   overflow: hidden;
+  overflow-wrap: anywhere;
   border: 1px solid var(--rebu-border-strong);
   border-radius: 5px;
   background: var(--rebu-surface-3);
@@ -6260,9 +6361,8 @@
 
 .wa-budget-add > div button span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .wa-budget-add > div button strong {
@@ -7167,7 +7267,10 @@
 }
 
 :root[data-theme='dark'] .wa-stream,
-:root[data-theme='dark'] .wa-rows,
+:root[data-theme='dark'] .wa-rows {
+  scrollbar-color: var(--wa-chat-muted) var(--wa-chat-canvas);
+}
+
 :root[data-theme='dark'] .wa-quick-reply-list {
   scrollbar-color: var(--wa-chat-control) var(--wa-chat-canvas);
 }
@@ -7808,36 +7911,28 @@
    TAG FILTERS IN TOOLS
    ========================================================================== */
 .wa-tag-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  min-width: 0;
   margin-top: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.wa-tag-filter-bar::-webkit-scrollbar {
-  display: none;
 }
 
 .wa-tag-filter-chips {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: nowrap;
+  gap: 4px 2px;
+  flex-wrap: wrap;
 }
 
-.wa-tag-pill {
+.wa-inbox .wa-tag-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   border: 1px solid var(--rebu-border);
   border-radius: 12px;
-  padding: 2px 8px;
+  padding: 2px 4px;
   background: var(--rebu-control);
   color: var(--rebu-text-secondary);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: all .15s ease;
@@ -7849,11 +7944,22 @@
   border-color: var(--tag-border, var(--rebu-border-strong));
 }
 
-.wa-tag-pill.active {
-  background: var(--tag-bg, var(--rebu-brand));
-  color: var(--tag-color, #fff);
-  border-color: var(--tag-border, var(--rebu-brand));
+.wa-tag-chip,
+.wa-tag-modal-chip,
+.wa-inbox .wa-tag-pill.active {
+  background: var(--tag-bg);
+  color: color-mix(in srgb, var(--tag-color) 68%, black);
+  border-color: var(--tag-border);
+}
+
+.wa-inbox .wa-tag-pill.active {
   font-weight: 750;
+}
+
+.wa-inbox .wa-tag-pill.active:first-child {
+  background: #a21caf;
+  border-color: #a21caf;
+  color: white;
 }
 
 .wa-tag-pill-dot {
@@ -8156,7 +8262,7 @@
 .wa-tag-modal-chip {
   display: inline-flex;
   align-items: center;
-  border: 1px solid currentColor;
+  border-width: 1px;
   border-radius: 5px;
   padding: 2px 8px;
   font-size: 12px;
@@ -8215,11 +8321,6 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, .08);
 }
 
-.wa-avatar-shell.large {
-  width: 84px !important;
-  height: 84px !important;
-}
-
 .wa-contact-name-lg {
   font-size: 17px !important;
   font-weight: 800 !important;
@@ -8244,7 +8345,7 @@
   flex-wrap: wrap;
 }
 
-.wa-contact-quick-btn {
+.wa-inbox .wa-contact-quick-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -8540,10 +8641,18 @@
   border-color: rgba(134, 150, 160, .35);
 }
 
-:root[data-theme='dark'] .wa-tag-pill.active {
-  background: var(--tag-bg, #00a884);
-  color: var(--tag-color, #ffffff);
-  border-color: var(--tag-border, #00a884);
+:root[data-theme='dark'] .wa-inbox .wa-tag-pill.active,
+:root[data-theme='dark'] .wa-tag-chip,
+:root[data-theme='dark'] .wa-tag-modal-chip {
+  background: var(--tag-bg);
+  border-color: var(--tag-border);
+  color: color-mix(in srgb, var(--tag-color) 52%, white);
+}
+
+:root[data-theme='dark'] .wa-inbox .wa-tag-pill.active:first-child {
+  background: #007960;
+  border-color: #00a884;
+  color: white;
 }
 
 :root[data-theme='dark'] .wa-context-menu {

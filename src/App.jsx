@@ -1,4 +1,5 @@
-import React, { lazy, Suspense, useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } from 'react';
+import { createCatalogQuery } from './hooks/useCatalogQuery';
 import {
   Lock,
   Clock,
@@ -36,7 +37,7 @@ import {
 } from './utils/storage';
 import { hasProductImage } from './utils/productImages';
 import { formatCurrency, formatDateAR, formatNumber, formatTimeAR, formatTimeFullAR, isTestRecord } from './utils/helpers';
-import { isFutureExpenseDate, normalizeExpenseDateValue } from './utils/expenseDates';
+import { getExpenseHistoryDate, isFutureExpenseDate, normalizeExpenseDateValue } from './utils/expenseDates';
 import {
   getExpenseCashAmount,
   getExpensePaymentBreakdown,
@@ -82,6 +83,7 @@ import {
   shouldUseIncrementalProductSync,
   summarizeCloudResults,
 } from './utils/cloudLoadControl';
+import { createCloudRecoveryLoop } from './utils/cloudRecoveryLoop';
 import {
   createRealtimeIdBatcher,
   createSingleFlightTask,
@@ -104,7 +106,8 @@ import {
   getDashboardSnapshotScope,
   shouldUseIncrementalDashboardSync,
 } from './utils/dashboardSync';
-import { isDashboardSourceStale } from './utils/dashboardPeriodAvailability';
+import { getDashboardDayReadRange, isDashboardSourceStale, makeDashboardDayRecordFilter } from './utils/dashboardPeriodAvailability';
+import { getTransactionDate } from './utils/salesMetricsCore';
 import {
   createTransactionSnapshotPersistence,
   isTransactionHistorySnapshotFresh,
@@ -131,6 +134,11 @@ import {
   sortCloudRowsNewestFirst,
 } from './utils/supabaseSchemaFallback';
 import { buildBudgetPdfPayload, deriveOrderStatus, hydrateBudgetSnapshot } from './utils/budgetHelpers';
+import { getOrderPickupDateError, normalizeOrderPickupDate } from './utils/orderDates';
+import { getMemberCreatedDate } from './utils/memberDates';
+import { formatMemberBirthDate, getMemberBirthDateError, normalizeMemberBirthDate } from './utils/memberBirthDate';
+import { getProductExpirationDateError, normalizeProductExpirationDate } from './utils/productExpirationDates';
+import { isProductDeposit, markProductDepositItems, getProductDepositValidationError } from './utils/productDeposits';
 import {
   buildSupplierPriceChangeReport,
   getSupplierPriceReportCutoff,
@@ -200,15 +208,16 @@ import {
 } from './utils/userPermissions';
 import { isSafeExcelImportNumber } from './utils/excelImportNumbers';
 import { getSaleDateChange, toDateTimeLocalValue } from './utils/saleDate';
+import { getRegisterPreview, getTransactionPaymentTotals, parseRegisterDate } from './utils/registerPreview';
 import {
   createOrderPaymentEntry,
   createOrderPaymentLine,
   getPaymentBreakdownTotals,
-  getPaymentMethodTotals,
   getOrderPaymentHistorySummary,
   getPrimaryPaymentInfo,
   normalizePaymentBreakdown,
   normalizeOrderPaymentHistory,
+  rebuildEditedSalePayments,
   replaceOrderDepositPaymentHistory,
 } from './utils/paymentBreakdown';
 import {
@@ -260,6 +269,9 @@ import {
   getExcelImportUndoConflicts,
   runExcelImportBatch,
 } from './utils/excelImportOperations';
+import { buildExcelImportRowSignature } from './utils/excelImportIdentity';
+import { updateExcelImportProduct, updateReviewedProduct } from './utils/excelImportCloudUpdate';
+import { getExcelImportAppliedQuantity, recoverExcelImportQuantityFromLogs, validateExcelImportStockCorrection } from './utils/excelImportCorrections';
 import {
   getStoredProductSalePrice,
   normalizeFinalSalePrice,
@@ -293,12 +305,14 @@ const lazyNamedComponent = (importer, exportName) =>
 
 // Vistas: se cargan bajo demanda para que Electron no parse/ejecute toda la app al abrir.
 const OfflineActionsPanel = lazy(() => import('./components/OfflineActionsPanel'));
-const DashboardView = lazy(() => import('./views/DashboardView'));
+const loadDashboardView = () => import('./views/DashboardView');
+const DashboardView = lazy(loadDashboardView);
 const InventoryView = lazy(() => import('./views/InventoryView'));
 const POSView = lazy(() => import('./views/POSView'));
 const ClientsView = lazy(() => import('./views/ClientsView'));
 const AgendaView = lazy(() => import('./views/AgendaView'));
 const HistoryView = lazy(() => import('./views/HistoryView'));
+const SaleDocumentationDialog = lazy(() => import('./components/history/SaleDocumentationDialog'));
 const LogsView = lazy(() => import('./views/LogsView'));
 const ExtrasView = lazy(() => import('./views/ExtrasView'));
 const ReportsHistoryView = lazy(() => import('./views/ReportsHistoryView'));
@@ -337,9 +351,6 @@ import { ExportPdfLayout } from './components/ExportPdfLayout';
 
 // Código de barras
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
-import { buildExcelImportRowSignature } from './utils/excelImportIdentity';
-import { updateExcelImportProduct, updateReviewedProduct } from './utils/excelImportCloudUpdate';
-import { getExcelImportAppliedQuantity, recoverExcelImportQuantityFromLogs, validateExcelImportStockCorrection } from './utils/excelImportCorrections';
 
 const OFFLINE_CORE_CACHE_KEY = 'party_cloud_snapshot_core_v2';
 const APP_VERSION = appPackage?.version || '1.0.0';
@@ -359,7 +370,6 @@ const OFFLINE_REPORTS_CACHE_KEY = 'party_cloud_snapshot_reports_v1';
 const OFFLINE_METRICS_CACHE_KEY = 'party_cloud_snapshot_metrics_v1';
 const OFFLINE_SHARED_USERS_CACHE_KEY = 'party_shared_users_snapshot_v1';
 const OFFLINE_SHARED_USER_AVATARS_CACHE_KEY = 'party_shared_user_avatar_thumbnails_v1';
-const OFFLINE_POS_CACHE_KEY = 'party_pos_snapshot_v1';
 const OFFLINE_LOGIN_CACHE_KEY = 'party_offline_login_verifiers_v1';
 const LEGACY_OFFLINE_CACHE_KEY = 'party_cloud_snapshot_v1';
 const EMPTY_POS_CART = Object.freeze([]);
@@ -497,6 +507,7 @@ const readLocalDemoModePreference = () => {
 
 const IS_LOCAL_DEMO_MODE = readLocalDemoModePreference();
 const isLocalDemoMode = () => IS_LOCAL_DEMO_MODE;
+const OFFLINE_POS_CACHE_KEY = IS_LOCAL_DEMO_MODE ? 'party_pos_demo_snapshot_v1' : 'party_pos_snapshot_v1';
 
 const nextLocalDemoId = (table) => `demo-${table}-${Date.now()}-${++localDemoIdCounter}`;
 
@@ -515,6 +526,7 @@ const buildLocalDemoStore = () => ({
     dni: member.dni || '',
     phone: member.phone || '',
     email: member.email || '',
+    birth_date: normalizeMemberBirthDate(member.birthDate),
     social_connections: member.socialConnections || {},
     points: Number(member.points || 0),
     is_active: true,
@@ -789,6 +801,7 @@ const MODULE_LOAD_DEFAULT_STATE = {
   core: { status: 'idle', lastLoadedAt: 0, dirty: false, failedSources: [] },
   transactions: { status: 'idle', lastLoadedAt: 0, dirty: false, cloudRefreshFailed: false },
   dashboard: { status: 'idle', lastLoadedAt: 0, dirty: false, cloudRefreshFailed: false },
+  expenses: { status: 'idle', lastLoadedAt: 0, dirty: false, cloudRefreshFailed: false },
   history: { status: 'idle', lastLoadedAt: 0, dirty: false },
   orders: { status: 'idle', lastLoadedAt: 0, dirty: false },
   reports: { status: 'idle', lastLoadedAt: 0, dirty: false },
@@ -815,6 +828,7 @@ const MODULE_FRESHNESS_MS = {
   core: 2 * 60 * 1000,
   transactions: 30 * 1000,
   dashboard: 30 * 1000,
+  expenses: 30 * 1000,
   history: 30 * 1000,
   orders: 60 * 1000,
   reports: 60 * 1000,
@@ -913,6 +927,10 @@ const fetchAllChronologicalRowsWithSelectFallback = async (
     : { ...result, data: sortCloudRowsNewestFirst(result.data) };
 };
 
+const filterCloudQueryByDashboardDay = (query, day) => (
+  query.gte('created_at', day.start).lt('created_at', day.end)
+);
+
 const fetchRecentRowsWithOptionalActiveFilter = async ({
   table,
   selectColumns,
@@ -954,13 +972,21 @@ const fetchRecentRowsWithOptionalActiveFilter = async ({
   }
 };
 
-const getLatestCreatedAt = (records = []) =>
-  (Array.isArray(records) ? records : []).reduce((latest, record) => {
+const getLatestCreatedAt = (records) => {
+  if (!Array.isArray(records)) return null;
+  let latest = null;
+  let latestTime;
+  for (const record of records) {
     const candidate = record?.createdAt || record?.created_at || null;
-    if (!candidate) return latest;
-    if (!latest) return candidate;
-    return new Date(candidate).getTime() > new Date(latest).getTime() ? candidate : latest;
-  }, null);
+    if (!candidate || candidate === latest) continue;
+    const time = new Date(candidate).getTime();
+    if (!latest || time > latestTime) {
+      latest = candidate;
+      latestTime = time;
+    }
+  }
+  return latest;
+};
 
 const getScheduledRegisterCloseAt = (closingTime, openedAt = null, now = new Date()) => {
   const [hoursPart, minutesPart] = String(closingTime || '').split(':');
@@ -1011,6 +1037,7 @@ const buildSaleHistoryLogsQuery = (selectColumns) =>
 const fetchSaleHistoryLogsForTransactions = async ({
   createdAfter = null,
   limit = null,
+  day = null,
   signal = null,
 } = {}) => {
   const logsResult = createdAfter
@@ -1020,7 +1047,7 @@ const fetchSaleHistoryLogsForTransactions = async ({
         createdAfter,
         { signal },
       )
-    : limit
+    : limit && !day
       ? await fetchRecentRowsWithSelectFallback(
           buildSaleHistoryLogsQuery,
           CLOUD_SELECTS.logs,
@@ -1028,11 +1055,10 @@ const fetchSaleHistoryLogsForTransactions = async ({
           { signal },
         )
       : await fetchAllChronologicalRowsWithSelectFallback(
-          (selectColumns) =>
-            supabase
-              .from('logs')
-              .select(selectColumns)
-              .in('action', HISTORY_LOG_ACTIONS),
+          (selectColumns) => {
+            const query = supabase.from('logs').select(selectColumns).in('action', HISTORY_LOG_ACTIONS);
+            return day ? filterCloudQueryByDashboardDay(query, day) : query;
+          },
           CLOUD_SELECTS.logs,
           CLOUD_FETCH_BATCH_SIZE,
           { signal },
@@ -1586,22 +1612,25 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
   };
 };
 
-const fetchTransactionsCloudPayload = async ({ signal = null } = {}) => {
-  const [salesResult, logsResult] = await Promise.all([
+const fetchTransactionsCloudPayload = async ({ day = null, signal = null } = {}) => {
+  const [salesResult, initialLogs] = await Promise.all([
     fetchAllChronologicalRowsWithSelectFallback(
-      (selectColumns) =>
-        supabase
-          .from('sales')
-          .select(selectColumns),
+      (selectColumns) => {
+        const query = supabase.from('sales').select(selectColumns);
+        return day ? filterCloudQueryByDashboardDay(query, day) : query;
+      },
       CLOUD_SELECTS.sales,
       CLOUD_FETCH_BATCH_SIZE,
       { signal },
     ),
-    fetchSaleHistoryLogsForTransactions({ signal }),
+    fetchSaleHistoryLogsForTransactions({ day, signal }),
   ]);
 
   const salesData = salesResult.error ? null : salesResult.data || [];
   const saleLogsAreRequired = Boolean(salesData && saleRowsRequireHistoryLogs(salesData));
+  // A legacy sale can be moved to today after its original snapshot log was written.
+  const logsResult = day && saleLogsAreRequired
+    ? await fetchSaleHistoryLogsForTransactions({ signal }) : initialLogs;
   const criticalLogsError = saleLogsAreRequired ? logsResult.error : null;
   const failedSources = [
     salesResult.error ? 'ventas' : null,
@@ -1617,7 +1646,7 @@ const fetchTransactionsCloudPayload = async ({ signal = null } = {}) => {
   return {
     hasCloudConnection,
     failedSources,
-    isComplete: hasCloudConnection,
+    isComplete: hasCloudConnection && !day,
     shouldRetry: retryableErrors.some(isRecoverableCloudError),
     transactions: hasCloudConnection && salesData
       ? mapSaleRecords(salesData, logsResult.logs)
@@ -1747,7 +1776,43 @@ const getSettledCloudError = (result) => (
   result?.status === 'rejected' ? result.reason : result?.value?.error || null
 );
 
-const fetchDashboardCloudPayload = async ({ signal = null } = {}) => {
+const fetchDashboardExpensesPayload = async ({ full = false, after = null, day = null, signal = null } = {}) => {
+  const buildQuery = (columns) => supabase.from('expenses').select(columns);
+  let result;
+  if (day) {
+    result = await fetchAllChronologicalRowsWithSelectFallback(
+      (columns) => buildQuery(columns).or(
+        `expense_date.eq.${day.date},and(expense_date.is.null,created_at.gte.${day.start},created_at.lt.${day.end})`,
+      ),
+      CLOUD_SELECTS.expenses, CLOUD_FETCH_BATCH_SIZE, { signal },
+    );
+    if (getSchemaMissingColumnName(extractSchemaMissingColumn(result.error)) === 'expense_date') {
+      result = await fetchAllChronologicalRowsWithSelectFallback(
+        (columns) => filterCloudQueryByDashboardDay(buildQuery(columns), day),
+        removeColumnFromSelect(CLOUD_SELECTS.expenses, 'expense_date'), CLOUD_FETCH_BATCH_SIZE, { signal },
+      );
+    }
+  } else {
+    result = full
+      ? await fetchAllChronologicalRowsWithSelectFallback(buildQuery, CLOUD_SELECTS.expenses, CLOUD_FETCH_BATCH_SIZE, { signal })
+      : after
+        ? await fetchRowsCreatedAfterWithSelectFallback(
+            (columns) => buildQuery(columns).order('created_at', { ascending: false }).order('id', { ascending: false }),
+            CLOUD_SELECTS.expenses, after, { signal },
+          )
+        : await fetchRecentRowsWithSelectFallback(
+            (columns) => buildQuery(columns).order('created_at', { ascending: false }).order('id', { ascending: false }),
+            CLOUD_SELECTS.expenses, CLOUD_RECENT_SYNC_LIMIT, { signal },
+          );
+  }
+  return {
+    hasCloudConnection: !result.error,
+    shouldRetry: Boolean(result.error && isRecoverableCloudError(result.error)),
+    expenses: result.error ? null : mapExpenseRecords(result.data || []),
+  };
+};
+
+const fetchDashboardCloudPayload = async ({ signal = null, includeExpenses = true } = {}) => {
   const [logsResult, expResult, closuresResult] = await Promise.allSettled([
     runSelectWithSchemaFallback(
       (selectColumns) =>
@@ -1760,7 +1825,8 @@ const fetchDashboardCloudPayload = async ({ signal = null } = {}) => {
       CLOUD_SELECTS.logsSummary,
       { signal },
     ),
-    fetchAllChronologicalRowsWithSelectFallback(
+    includeExpenses ? (
+      fetchAllChronologicalRowsWithSelectFallback(
       (selectColumns) =>
         supabase
           .from('expenses')
@@ -1768,7 +1834,8 @@ const fetchDashboardCloudPayload = async ({ signal = null } = {}) => {
       CLOUD_SELECTS.expenses,
       CLOUD_FETCH_BATCH_SIZE,
       { signal },
-    ),
+    )
+    ) : Promise.resolve({ data: null, error: null }),
     fetchAllChronologicalRowsWithSelectFallback(
       (selectColumns) =>
         supabase
@@ -1809,7 +1876,7 @@ const fetchDashboardCloudPayload = async ({ signal = null } = {}) => {
   };
 };
 
-const fetchRecentDashboardCloudPayload = async ({ signal = null } = {}) => {
+const fetchRecentDashboardCloudPayload = async ({ signal = null, includeExpenses = true } = {}) => {
   const [logsResult, expResult, closuresResult] = await Promise.allSettled([
     runSelectWithSchemaFallback(
       (selectColumns) =>
@@ -1822,7 +1889,8 @@ const fetchRecentDashboardCloudPayload = async ({ signal = null } = {}) => {
       CLOUD_SELECTS.logsSummary,
       { signal },
     ),
-    fetchRecentRowsWithSelectFallback(
+    includeExpenses ? (
+      fetchRecentRowsWithSelectFallback(
       (selectColumns) =>
         supabase
           .from('expenses')
@@ -1832,7 +1900,8 @@ const fetchRecentDashboardCloudPayload = async ({ signal = null } = {}) => {
       CLOUD_SELECTS.expenses,
       CLOUD_RECENT_SYNC_LIMIT,
       { signal },
-    ),
+    )
+    ) : Promise.resolve({ data: null, error: null }),
     fetchRecentRowsWithSelectFallback(
       (selectColumns) =>
         supabase
@@ -1879,6 +1948,7 @@ const fetchDashboardCloudPayloadSince = async ({
   expensesAfter,
   closuresAfter,
   signal = null,
+  includeExpenses = true,
 }) => {
   const [logsResult, expResult, closuresResult] = await Promise.allSettled([
     logsAfter
@@ -1904,7 +1974,8 @@ const fetchDashboardCloudPayloadSince = async ({
           CLOUD_SELECTS.logsSummary,
           { signal },
         ),
-    expensesAfter
+    includeExpenses ? (
+      expensesAfter
       ? fetchRowsCreatedAfterWithSelectFallback(
           (selectColumns) =>
             supabase
@@ -1926,7 +1997,8 @@ const fetchDashboardCloudPayloadSince = async ({
           CLOUD_SELECTS.expenses,
           CLOUD_RECENT_SYNC_LIMIT,
           { signal },
-        ),
+        )
+    ) : Promise.resolve({ data: null, error: null }),
     closuresAfter
       ? fetchRowsCreatedAfterWithSelectFallback(
           (selectColumns) =>
@@ -2517,6 +2589,7 @@ const hasMatchingMemberIdentity = (member = {}, data = {}) => {
 const formatClientRecordAsMember = (client = {}, fallback = {}) => ({
   ...client,
   memberNumber: client.member_number ?? client.memberNumber ?? fallback.memberNumber,
+  birthDate: normalizeMemberBirthDate(client.birth_date ?? client.birthDate ?? fallback.birthDate),
   extraInfo: client.extraInfo ?? client.extrainfo ?? fallback.extraInfo ?? '',
   socialConnections: client.social_connections ?? client.socialConnections ?? fallback.socialConnections ?? {},
   createdAt: client.created_at ?? client.createdAt ?? fallback.createdAt ?? null,
@@ -2651,6 +2724,7 @@ const loadOfflineTransactionsSnapshot = () => {
   return snapshot;
 };
 const saveOfflineTransactionsSnapshot = (snapshot) => {
+  if (isLocalDemoMode()) return;
   transactionSnapshotPersistence.schedule(snapshot);
 };
 
@@ -2907,21 +2981,37 @@ const formatOfflineElapsed = (startedAt, now = new Date()) => {
 };
 
 function PersistentTabPanel({ tab, activeTab, className = '', children }) {
-  const cachedChildrenRef = useRef(children);
-  const hasMountedRef = useRef(activeTab === tab);
+  const cachedChildrenRef = useRef(null);
+  const cached = cachedChildrenRef.current;
 
   if (activeTab === tab) {
-    hasMountedRef.current = true;
     cachedChildrenRef.current = children;
+  } else if (tab === 'metrics' && cached && cached.props.currentUser !== children.props.currentUser) {
+    // Una revocación puede ocurrir y revertirse antes de volver a Métricas.
+    // Propagar solo el usuario y mantener en pausa los datos y la preparación.
+    cachedChildrenRef.current = React.cloneElement(cached, {
+      isActive: false,
+      currentUser: children.props.currentUser,
+    });
+  } else if (cached?.props?.isActive === true) {
+    // Avisar una sola vez al salir. Se conserva la instancia y sus datos, pero
+    // se suspenden las consultas y temporizadores que dependen de isActive.
+    cachedChildrenRef.current = React.cloneElement(cached, { isActive: false });
   }
 
-  if (!hasMountedRef.current) {
+  if (!cachedChildrenRef.current) {
     return null;
   }
 
+  const pausedMetrics = tab === 'metrics' && activeTab !== tab;
   return (
-    <div className={`${activeTab === tab ? 'block' : 'hidden'} ${className}`.trim()}>
-      {cachedChildrenRef.current}
+    <div
+      className={`${activeTab === tab ? 'block' : 'hidden'} ${className}`.trim()}
+      inert={pausedMetrics ? '' : undefined}
+    >
+      <Suspense fallback={<TabLoadingFallback />}>
+        {cachedChildrenRef.current}
+      </Suspense>
     </div>
   );
 }
@@ -3208,6 +3298,8 @@ export default function PartySupplyApp() {
   offlineActionEntriesRef.current = offlineActions.entries;
   const wasOfflineForActionsRef = useRef(false);
   const [isReconnectAttempting, setIsReconnectAttempting] = useState(false);
+  const cloudRecoveryBusyRef = useRef(false);
+  cloudRecoveryBusyRef.current = isReconnectAttempting || isForceReloading;
   const [offlineSnapshotAt, setOfflineSnapshotAt] = useState(null);
   const [offlineDetectedAt, setOfflineDetectedAt] = useState(null);
   const [appUpdateStatus, setAppUpdateStatus] = useState(DEFAULT_APP_UPDATE_STATUS);
@@ -3253,6 +3345,7 @@ export default function PartySupplyApp() {
     core: null,
     transactions: null,
     dashboard: null,
+    expenses: null,
     history: null,
     orders: null,
     reports: null,
@@ -3261,11 +3354,13 @@ export default function PartySupplyApp() {
   const moduleLoadRequestOptionsRef = useRef({
     transactions: null,
     dashboard: null,
+    expenses: null,
   });
   const moduleLoadRequestSeqRef = useRef({
     core: 0,
     transactions: 0,
     dashboard: 0,
+    expenses: 0,
     history: 0,
     orders: 0,
     reports: 0,
@@ -3282,6 +3377,8 @@ export default function PartySupplyApp() {
   const registerStateSnapshotRef = useRef(null);
   const transactionSnapshotScopeRef = useRef(TRANSACTION_SNAPSHOT_SCOPE_PARTIAL);
   const dashboardSnapshotScopeRef = useRef(DASHBOARD_SNAPSHOT_SCOPE_PARTIAL);
+  const expensesSnapshotScopeRef = useRef(DASHBOARD_SNAPSHOT_SCOPE_PARTIAL);
+  const dashboardDayCoverageRef = useRef({});
   const indexedTransactionHydrationPromiseRef = useRef(null);
   const inventorySnapshotScopeRef = useRef(PRODUCT_SNAPSHOT_SCOPE_PARTIAL);
   const productsSyncedThroughRef = useRef(null);
@@ -3289,6 +3386,7 @@ export default function PartySupplyApp() {
 
   const markCloudSourceMutation = (...sources) => {
     recordCloudSourceMutations(cloudSourceMutationVersionsRef.current, sources);
+    if (sources.includes('expenses')) setModuleState('expenses', { dirty: true });
   };
 
   const [openingBalance, setOpeningBalance] = useState(0);
@@ -3400,7 +3498,7 @@ export default function PartySupplyApp() {
     return true;
   };
 
-  const applyDashboardSnapshot = (snapshot) => {
+  const applyDashboardSnapshot = (snapshot, { preserveExpenses = false } = {}) => {
     const hasDashboardData =
       snapshot &&
       (
@@ -3411,7 +3509,16 @@ export default function PartySupplyApp() {
     if (!hasDashboardData) return false;
     dashboardSnapshotScopeRef.current = getDashboardSnapshotScope(snapshot);
     const nextDailyLogs = Array.isArray(snapshot.dailyLogs) ? snapshot.dailyLogs : [];
-    const nextExpenses = Array.isArray(snapshot.expenses) ? snapshot.expenses : [];
+    const nextExpenses = preserveExpenses
+      ? dataStateRef.current.expenses || []
+      : Array.isArray(snapshot.expenses) ? snapshot.expenses : [];
+    if (!preserveExpenses && Array.isArray(snapshot.expenses)) {
+      delete dashboardDayCoverageRef.current.expenses;
+      expensesSnapshotScopeRef.current = snapshot.expensesScope === DASHBOARD_SNAPSHOT_SCOPE_FULL
+        || dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL
+        ? DASHBOARD_SNAPSHOT_SCOPE_FULL : DASHBOARD_SNAPSHOT_SCOPE_PARTIAL;
+      setModuleState('expenses', { status: 'loaded', dirty: true, cloudRefreshFailed: false, lastLoadedAt: Date.parse(snapshot.savedAt) || 0 });
+    }
     const nextPastClosures = Array.isArray(snapshot.pastClosures) ? snapshot.pastClosures : [];
     dataStateRef.current = {
       ...dataStateRef.current,
@@ -3430,6 +3537,7 @@ export default function PartySupplyApp() {
     if (!hasTransactionsData) return false;
     const nextTransactions = Array.isArray(snapshot.transactions) ? snapshot.transactions : [];
     transactionSnapshotScopeRef.current = getTransactionSnapshotScope(snapshot);
+    delete dashboardDayCoverageRef.current.transactions;
     dataStateRef.current = { ...dataStateRef.current, transactions: nextTransactions };
     setTransactions(nextTransactions);
     return true;
@@ -3481,6 +3589,7 @@ export default function PartySupplyApp() {
     if (includeTransactions && 'transactions' in snapshot) {
       const nextTransactions = Array.isArray(snapshot.transactions) ? snapshot.transactions : [];
       transactionSnapshotScopeRef.current = getTransactionSnapshotScope(snapshot);
+      delete dashboardDayCoverageRef.current.transactions;
       nextDataState.transactions = nextTransactions;
       setTransactions(nextTransactions);
       didApply = true;
@@ -3491,6 +3600,7 @@ export default function PartySupplyApp() {
       didApply = true;
     }
     if (includeExpenses && 'expenses' in snapshot) {
+      delete dashboardDayCoverageRef.current.expenses;
       nextDataState.expenses = Array.isArray(snapshot.expenses) ? snapshot.expenses : [];
       setExpenses(nextDataState.expenses);
       didApply = true;
@@ -3940,7 +4050,8 @@ export default function PartySupplyApp() {
     applyOrdersPayload(payload, { merge });
   };
 
-  const loadCoreCloudData = async ({ showSpinner = false, force = false, requireCloud = false } = {}) => {
+  const loadCoreCloudData = async ({ showSpinner = false, force = false, requireCloud = false, notifyFallback = true, shouldApply = () => true } = {}) => {
+    if (!shouldApply()) return false;
     if (isLocalDemoMode()) {
       return completeLocalDemoModuleLoad('core');
     }
@@ -3984,11 +4095,11 @@ export default function PartySupplyApp() {
       setModuleState('core', { status: 'loading', dirty: false });
 
       const applyCachedCoreFallback = (notify = false) => {
-        if (!isCurrentModuleLoadRequest('core', requestId)) return false;
+        if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
         const cachedSnapshot = loadOfflineSnapshot();
         if (applyCoreSnapshot(cachedSnapshot)) {
           setIsOfflineReadOnly(true);
-          if (notify) {
+          if (notify && notifyFallback) {
             notifyCloudFallback(
               'Trabajando con datos locales',
               'No se pudo confirmar conexion con Supabase despues de varios intentos. Reconecta la nube antes de hacer cambios importantes.'
@@ -4037,7 +4148,7 @@ export default function PartySupplyApp() {
             ? await (initialBootstrapPromise ||= fetchCorePayloadWithTimeout())
             : await fetchCorePayloadWithTimeout();
 
-        if (!isCurrentModuleLoadRequest('core', requestId)) return false;
+        if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
 
         if (!payload?.hasCloudConnection) {
           recordDiagnosticError('cloud:core', {
@@ -4093,7 +4204,7 @@ export default function PartySupplyApp() {
         });
         return true;
       } catch (error) {
-        if (!isCurrentModuleLoadRequest('core', requestId)) return false;
+        if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
         recordDiagnosticError('cloud:core', error, {
           browserOnline: !isBrowserOffline(),
           elapsedMs: Date.now() - startedAt,
@@ -4103,6 +4214,17 @@ export default function PartySupplyApp() {
         initialBootstrapPromise = null;
         return applyCachedCoreFallback(true);
       } finally {
+        if (
+          isCurrentModuleLoadRequest('core', requestId)
+          && !shouldApply()
+          && moduleLoadStateRef.current.core.status === 'loading'
+        ) {
+          setModuleState('core', (previous) => ({
+            ...previous,
+            status: previous.lastLoadedAt > 0 ? 'loaded' : 'error',
+            dirty: true,
+          }));
+        }
         moduleLoadPromisesRef.current.core = null;
         if (showSpinner) setIsCloudLoading(false);
       }
@@ -4118,6 +4240,7 @@ export default function PartySupplyApp() {
     requireCloud = false,
     full = false,
     progressive = false,
+    day = null,
   } = {}) => {
     if (isLocalDemoMode()) return completeLocalDemoModuleLoad('transactions');
 
@@ -4128,6 +4251,7 @@ export default function PartySupplyApp() {
     const requestedLoad = {
       full: Boolean(full),
       nonProgressive: !progressive,
+      day: day?.date,
     };
 
     if (moduleLoadPromisesRef.current.transactions) {
@@ -4135,7 +4259,8 @@ export default function PartySupplyApp() {
         moduleLoadRequestOptionsRef.current.transactions,
         requestedLoad,
         ['full', 'nonProgressive'],
-      )) {
+      ) && (!day || moduleLoadRequestOptionsRef.current.transactions?.full
+        || moduleLoadRequestOptionsRef.current.transactions?.day === day.date)) {
         const loaded = await moduleLoadPromisesRef.current.transactions;
         return resolveCoveredCloudLoadResult({
           loaded,
@@ -4148,14 +4273,16 @@ export default function PartySupplyApp() {
         FORCE_RELOAD_TIMEOUT_MS,
         'Espera de transacciones anterior',
       );
+      return loadTransactionsCloudData({ force, requireCloud, full, progressive, day });
     }
 
     const currentState = moduleLoadStateRef.current.transactions;
     const hasCompleteTransactionSnapshot =
       transactionSnapshotScopeRef.current === TRANSACTION_SNAPSHOT_SCOPE_FULL;
+    const hasFreshDashboardDay = day && dashboardDayCoverageRef.current.transactions === day.date;
     if (
       !force &&
-      hasCompleteTransactionSnapshot &&
+      (hasCompleteTransactionSnapshot || hasFreshDashboardDay) &&
       isModuleStateFresh(currentState, MODULE_FRESHNESS_MS.transactions)
     ) {
       return true;
@@ -4170,7 +4297,6 @@ export default function PartySupplyApp() {
         dirty: false,
         cloudRefreshFailed: false,
       });
-      const latestTransactionCreatedAt = getLatestCreatedAt(dataStateRef.current.transactions);
       const hasExistingTransactions =
         Array.isArray(dataStateRef.current.transactions) &&
         dataStateRef.current.transactions.length > 0;
@@ -4179,24 +4305,31 @@ export default function PartySupplyApp() {
         hasExistingTransactions,
         snapshotScope: transactionSnapshotScopeRef.current,
       });
+      const readDay = !full && !hasCompleteTransactionSnapshot ? day : null;
+      const latestTransactionCreatedAt = useRecentSync && !readDay
+        ? getLatestCreatedAt(dataStateRef.current.transactions)
+        : null;
       const useProgressiveBootstrap = progressive && !full && !useRecentSync;
-      const shouldMergeTransactions = useRecentSync || useProgressiveBootstrap;
+      const shouldMergeTransactions = useRecentSync || useProgressiveBootstrap || Boolean(readDay);
+      const isInReadDay = readDay && makeDashboardDayRecordFilter(readDay, getTransactionDate);
 
       try {
         const fetchPayload = ({ signal }) => (
-          useRecentSync
-            ? latestTransactionCreatedAt
-              ? fetchTransactionsCloudPayloadSince(latestTransactionCreatedAt, { signal })
-              : fetchRecentTransactionsCloudPayload({ signal })
-            : useProgressiveBootstrap
-              ? fetchRecentTransactionsCloudPayload({ signal })
-              : fetchTransactionsCloudPayload({ signal })
+          readDay
+            ? fetchTransactionsCloudPayload({ day: readDay, signal })
+            : useRecentSync
+              ? latestTransactionCreatedAt
+                ? fetchTransactionsCloudPayloadSince(latestTransactionCreatedAt, { signal })
+                : fetchRecentTransactionsCloudPayload({ signal })
+              : useProgressiveBootstrap
+                ? fetchRecentTransactionsCloudPayload({ signal })
+                : fetchTransactionsCloudPayload({ signal })
         );
         const fetchReliablePayload = () => fetchModuleCloudPayloadWithRetries({
           fetchPayload,
           label: 'Carga de transacciones',
         });
-        const payload = shouldMergeTransactions
+        const payload = shouldMergeTransactions && !readDay
           ? await fetchReliablePayload()
           : await fetchCloudPayloadWithMutationGuard({
               fetchPayload: fetchReliablePayload,
@@ -4255,10 +4388,18 @@ export default function PartySupplyApp() {
             cloudRefreshFailed: false,
             lastLoadedAt: Date.now(),
           });
-          return true;
+          return !requireCloud || (shouldMergeTransactions && !readDay);
         }
 
-        applyTransactionsPayload(payload, { merge: shouldMergeTransactions });
+        const mergePayload = (previous) => {
+          const merged = mergeTransactionsPreservingCostContext(previous, payload.transactions, {
+            replace: !shouldMergeTransactions,
+          });
+          if (!isInReadDay) return merged;
+          const loadedIds = new Set(payload.transactions.map(({ id }) => String(id)));
+          return merged.filter((record) => !isInReadDay(record) || loadedIds.has(String(record.id)));
+        };
+        if (readDay) dashboardDayCoverageRef.current.transactions = readDay.date;
         if (!shouldMergeTransactions) {
           transactionSnapshotScopeRef.current = TRANSACTION_SNAPSHOT_SCOPE_FULL;
         }
@@ -4266,11 +4407,10 @@ export default function PartySupplyApp() {
         const rawNextTransactions =
           payload.transactions === null
             ? dataStateRef.current.transactions ?? []
-            : mergeTransactionsPreservingCostContext(dataStateRef.current.transactions, payload.transactions, {
-                replace: !shouldMergeTransactions,
-              });
+            : mergePayload(dataStateRef.current.transactions);
         const nextTransactions = applyLocalTransactionOverrides(rawNextTransactions);
         dataStateRef.current = { ...dataStateRef.current, transactions: nextTransactions };
+        setTransactions(nextTransactions);
 
         const nextSnapshot = {
           savedAt: new Date().toISOString(),
@@ -4280,7 +4420,7 @@ export default function PartySupplyApp() {
         saveOfflineTransactionsSnapshot(nextSnapshot);
         setModuleState('transactions', {
           status: 'loaded',
-          dirty: transactionSnapshotScopeRef.current !== TRANSACTION_SNAPSHOT_SCOPE_FULL,
+          dirty: !readDay && transactionSnapshotScopeRef.current !== TRANSACTION_SNAPSHOT_SCOPE_FULL,
           cloudRefreshFailed: false,
           lastLoadedAt: Date.now(),
         });
@@ -4330,6 +4470,90 @@ export default function PartySupplyApp() {
     return currentPromise;
   };
 
+  const loadDashboardExpensesCloudData = async ({ force = false, requireCloud = false, full = false, day = null } = {}) => {
+    if (isLocalDemoMode()) return completeLocalDemoModuleLoad('expenses');
+    const requestedLoad = { full: Boolean(full), day: day?.date };
+    if (moduleLoadPromisesRef.current.expenses) {
+      const activeRequest = moduleLoadRequestOptionsRef.current.expenses;
+      if (doesCloudLoadCoverRequest(activeRequest, requestedLoad, ['full'])
+        && (!day || activeRequest.full || activeRequest.day === day.date)) {
+        const loaded = await moduleLoadPromisesRef.current.expenses;
+        return resolveCoveredCloudLoadResult({ loaded, requireCloud, cloudRefreshFailed: moduleLoadStateRef.current.expenses.cloudRefreshFailed });
+      }
+      await withTimeout(moduleLoadPromisesRef.current.expenses, FORCE_RELOAD_TIMEOUT_MS, 'Espera de gastos anteriores');
+      return loadDashboardExpensesCloudData({ force, requireCloud, full, day });
+    }
+    const complete = expensesSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL
+      || dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL;
+    if (!force && (complete || (!full && (!day || dashboardDayCoverageRef.current.expenses === day.date)))
+      && isModuleStateFresh(moduleLoadStateRef.current.expenses, MODULE_FRESHNESS_MS.expenses)) return true;
+
+    let currentPromise = null;
+    const run = async () => {
+      const requestId = beginModuleLoadRequest('expenses');
+      setModuleState('expenses', { status: 'loading', dirty: false, cloudRefreshFailed: false });
+      const after = !full && complete ? getLatestCreatedAt(dataStateRef.current.expenses) : null;
+      const readDay = !full && !complete ? day : null;
+      try {
+        const payload = await fetchCloudPayloadWithMutationGuard({
+          fetchPayload: () => fetchModuleCloudPayloadWithRetries({
+            fetchPayload: ({ signal }) => fetchDashboardExpensesPayload({ full, after, day: readDay, signal }),
+            label: 'Carga de gastos',
+          }),
+          getMutationVersions: () => cloudSourceMutationVersionsRef.current,
+          sources: ['expenses'], retryCount: 1,
+        });
+        if (!isCurrentModuleLoadRequest('expenses', requestId)) return true;
+        if (!payload?.hasCloudConnection || !Array.isArray(payload.expenses)) throw new Error('No se pudieron cargar los gastos.');
+        if (payload.mutationConsistent === false) {
+          setModuleState('expenses', { status: 'loaded', dirty: true, cloudRefreshFailed: true });
+          return false;
+        }
+        const existing = dataStateRef.current.expenses;
+        const isInReadDay = readDay && makeDashboardDayRecordFilter(readDay, getExpenseHistoryDate);
+        const next = full ? payload.expenses : mergeLatestRecords(
+          isInReadDay ? existing?.filter((record) => !isInReadDay(record)) : existing,
+          payload.expenses,
+        );
+        if (readDay) dashboardDayCoverageRef.current.expenses = readDay.date;
+        dataStateRef.current = { ...dataStateRef.current, expenses: next };
+        setExpenses(next);
+        if (full || complete) expensesSnapshotScopeRef.current = DASHBOARD_SNAPSHOT_SCOPE_FULL;
+        saveOfflineDashboardSnapshot({
+          savedAt: new Date().toISOString(), dashboardScope: dashboardSnapshotScopeRef.current,
+          expensesScope: expensesSnapshotScopeRef.current,
+          dailyLogs: dataStateRef.current.dailyLogs || [], expenses: next, pastClosures: dataStateRef.current.pastClosures || [],
+        });
+        setModuleState('expenses', { status: 'loaded', dirty: false, cloudRefreshFailed: false, lastLoadedAt: Date.now() });
+        return true;
+      } catch (error) {
+        if (!isCurrentModuleLoadRequest('expenses', requestId)) return true;
+        console.error('Error de carga de gastos:', error);
+        const snapshot = loadOfflineDashboardSnapshot() || loadOfflineSnapshot();
+        const hasCurrentData = Array.isArray(dataStateRef.current.expenses) && dataStateRef.current.expenses.length > 0;
+        const hasCachedData = Array.isArray(snapshot?.expenses);
+        if (!hasCurrentData && hasCachedData) {
+          delete dashboardDayCoverageRef.current.expenses;
+          dataStateRef.current = { ...dataStateRef.current, expenses: snapshot.expenses };
+          setExpenses(snapshot.expenses);
+          expensesSnapshotScopeRef.current = snapshot.expensesScope === DASHBOARD_SNAPSHOT_SCOPE_FULL || getDashboardSnapshotScope(snapshot) === DASHBOARD_SNAPSHOT_SCOPE_FULL
+            ? DASHBOARD_SNAPSHOT_SCOPE_FULL : DASHBOARD_SNAPSHOT_SCOPE_PARTIAL;
+        }
+        setModuleState('expenses', { status: hasCurrentData || hasCachedData ? 'loaded' : 'error', dirty: true, cloudRefreshFailed: true, lastLoadedAt: Date.now() });
+        return (hasCurrentData || hasCachedData) && !requireCloud;
+      } finally {
+        if (moduleLoadPromisesRef.current.expenses === currentPromise) {
+          moduleLoadPromisesRef.current.expenses = null;
+          moduleLoadRequestOptionsRef.current.expenses = null;
+        }
+      }
+    };
+    moduleLoadRequestOptionsRef.current.expenses = requestedLoad;
+    currentPromise = run();
+    moduleLoadPromisesRef.current.expenses = currentPromise;
+    return currentPromise;
+  };
+
   const loadDashboardCloudData = async ({
     force = false,
     requireCloud = false,
@@ -4338,6 +4562,7 @@ export default function PartySupplyApp() {
     includeTransactions = true,
   } = {}) => {
     if (isLocalDemoMode()) return completeLocalDemoModuleLoad('dashboard');
+    const day = full ? null : getDashboardDayReadRange();
 
     const requestedLoad = {
       full: Boolean(full),
@@ -4371,7 +4596,11 @@ export default function PartySupplyApp() {
 
     const currentState = moduleLoadStateRef.current.dashboard;
     if (!force && isModuleStateFresh(currentState, MODULE_FRESHNESS_MS.dashboard)) {
-      return true;
+      const loaded = await Promise.all([
+        loadDashboardExpensesCloudData({ force, requireCloud, full, day }),
+        includeTransactions ? loadTransactionsCloudData({ force, requireCloud, full, day, progressive: !full }) : true,
+      ]);
+      return loaded.every(Boolean);
     }
 
     let currentPromise = null;
@@ -4380,9 +4609,6 @@ export default function PartySupplyApp() {
       setModuleState('dashboard', background
         ? { status: 'loaded', dirty: true }
         : { status: 'loading', dirty: false, cloudRefreshFailed: false });
-      const latestDashboardLogCreatedAt = getLatestCreatedAt(dataStateRef.current.dailyLogs);
-      const latestExpenseCreatedAt = getLatestCreatedAt(dataStateRef.current.expenses);
-      const latestClosureCreatedAt = getLatestCreatedAt(dataStateRef.current.pastClosures);
       const hasExistingDashboardData =
         (Array.isArray(dataStateRef.current.dailyLogs) && dataStateRef.current.dailyLogs.length > 0) ||
         (Array.isArray(dataStateRef.current.expenses) && dataStateRef.current.expenses.length > 0) ||
@@ -4394,13 +4620,18 @@ export default function PartySupplyApp() {
       });
       const useProgressiveBootstrap = !full && !useRecentSync;
       const shouldMergeDashboard = useRecentSync || useProgressiveBootstrap;
+      const latestDashboardLogCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.dailyLogs) : null;
+      const latestExpenseCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.expenses) : null;
+      const latestClosureCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.pastClosures) : null;
 
       try {
+        const expensesPromise = loadDashboardExpensesCloudData({ force, requireCloud, full, day });
         const transactionsPromise = includeTransactions
           ? loadTransactionsCloudData({
               force,
               requireCloud,
               full,
+              day,
               progressive: !full,
             })
           : Promise.resolve(true);
@@ -4411,12 +4642,12 @@ export default function PartySupplyApp() {
                   logsAfter: latestDashboardLogCreatedAt,
                   expensesAfter: latestExpenseCreatedAt,
                   closuresAfter: latestClosureCreatedAt,
-                  signal,
+                  signal, includeExpenses: false,
                 })
-              : fetchRecentDashboardCloudPayload({ signal })
+              : fetchRecentDashboardCloudPayload({ signal, includeExpenses: false })
             : useProgressiveBootstrap
-              ? fetchRecentDashboardCloudPayload({ signal })
-              : fetchDashboardCloudPayload({ signal })
+              ? fetchRecentDashboardCloudPayload({ signal, includeExpenses: false })
+              : fetchDashboardCloudPayload({ signal, includeExpenses: false })
         );
         const fetchReliablePayload = () => fetchModuleCloudPayloadWithRetries({
           fetchPayload,
@@ -4427,15 +4658,16 @@ export default function PartySupplyApp() {
           : fetchCloudPayloadWithMutationGuard({
               fetchPayload: fetchReliablePayload,
               getMutationVersions: () => cloudSourceMutationVersionsRef.current,
-              sources: ['logs', 'expenses', 'closures'],
+              sources: ['logs', 'closures'],
               retryCount: 1,
             });
-        const [transactionsLoaded, payload] = await Promise.all([
+        const [transactionsLoaded, payload, expensesLoaded] = await Promise.all([
           transactionsPromise,
           dashboardPayloadPromise,
+          expensesPromise,
         ]);
         if (!isCurrentModuleLoadRequest('dashboard', requestId)) return true;
-        if (includeTransactions && !transactionsLoaded) {
+        if ((includeTransactions && !transactionsLoaded) || !expensesLoaded) {
           setModuleState('dashboard', {
             status: 'error',
             dirty: true,
@@ -4458,7 +4690,7 @@ export default function PartySupplyApp() {
 
         if (!payload?.hasCloudConnection) {
           const cachedSnapshot = loadOfflineDashboardSnapshot() || loadOfflineSnapshot();
-          if (applyDashboardSnapshot(cachedSnapshot)) {
+          if (applyDashboardSnapshot(cachedSnapshot, { preserveExpenses: true })) {
             setModuleState('dashboard', {
               status: 'loaded',
               dirty: true,
@@ -4509,6 +4741,7 @@ export default function PartySupplyApp() {
         const nextSnapshot = {
           savedAt: new Date().toISOString(),
           dashboardScope: dashboardSnapshotScopeRef.current,
+          expensesScope: expensesSnapshotScopeRef.current,
           dailyLogs: nextDailyLogs,
           expenses: nextExpenses,
           pastClosures: nextClosures,
@@ -4525,7 +4758,7 @@ export default function PartySupplyApp() {
         if (!isCurrentModuleLoadRequest('dashboard', requestId)) return true;
         console.error('Error general de conexión (metrics):', error);
         const cachedSnapshot = loadOfflineDashboardSnapshot() || loadOfflineSnapshot();
-        if (applyDashboardSnapshot(cachedSnapshot)) {
+        if (applyDashboardSnapshot(cachedSnapshot, { preserveExpenses: true })) {
           setModuleState('dashboard', {
             status: 'loaded',
             dirty: true,
@@ -4574,12 +4807,12 @@ export default function PartySupplyApp() {
 
     const run = async () => {
       setModuleState('history', { status: 'loading', dirty: false });
-      const latestHistoryLogCreatedAt = getLatestCreatedAt(dataStateRef.current.historyLogs);
       const useRecentSync =
         !force &&
         currentState.status === 'loaded' &&
         Array.isArray(dataStateRef.current.historyLogs) &&
         dataStateRef.current.historyLogs.length > 0;
+      const latestHistoryLogCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.historyLogs) : null;
 
       try {
         const payload = useRecentSync
@@ -4649,8 +4882,6 @@ export default function PartySupplyApp() {
 
     const run = async () => {
       setModuleState('orders', { status: 'loading', dirty: false });
-      const latestBudgetCreatedAt = getLatestCreatedAt(dataStateRef.current.budgets);
-      const latestOrderCreatedAt = getLatestCreatedAt(dataStateRef.current.orders);
       const useRecentSync =
         !force &&
         currentState.status === 'loaded' &&
@@ -4658,6 +4889,8 @@ export default function PartySupplyApp() {
           (Array.isArray(dataStateRef.current.budgets) && dataStateRef.current.budgets.length > 0) ||
           (Array.isArray(dataStateRef.current.orders) && dataStateRef.current.orders.length > 0)
         );
+      const latestBudgetCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.budgets) : null;
+      const latestOrderCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.orders) : null;
 
       try {
         const payload = useRecentSync
@@ -4742,12 +4975,12 @@ export default function PartySupplyApp() {
 
     const run = async () => {
       setModuleState('reports', { status: 'loading', dirty: false });
-      const latestReportClosureCreatedAt = getLatestCreatedAt(dataStateRef.current.pastClosures);
       const useRecentSync =
         !force &&
         currentState.status === 'loaded' &&
         Array.isArray(dataStateRef.current.pastClosures) &&
         dataStateRef.current.pastClosures.length > 0;
+      const latestReportClosureCreatedAt = useRecentSync ? getLatestCreatedAt(dataStateRef.current.pastClosures) : null;
 
       try {
         const payload = useRecentSync
@@ -4824,12 +5057,6 @@ export default function PartySupplyApp() {
     const run = async () => {
       const requestId = beginModuleLoadRequest('metrics');
       setModuleState('metrics', { status: 'loading', dirty: false });
-      const latestTransactionCreatedAt = getLatestCreatedAt(dataStateRef.current.transactions);
-      const latestDashboardLogCreatedAt = getLatestCreatedAt(dataStateRef.current.dailyLogs);
-      const latestExpenseCreatedAt = getLatestCreatedAt(dataStateRef.current.expenses);
-      const latestClosureCreatedAt = getLatestCreatedAt(dataStateRef.current.pastClosures);
-      const latestBudgetCreatedAt = getLatestCreatedAt(dataStateRef.current.budgets);
-      const latestOrderCreatedAt = getLatestCreatedAt(dataStateRef.current.orders);
       const hasExistingTransactions =
         Array.isArray(dataStateRef.current.transactions) && dataStateRef.current.transactions.length > 0;
       const hasExistingMetricsData =
@@ -4856,12 +5083,12 @@ export default function PartySupplyApp() {
         const payload = useRecentSync
           ? await fetchMetricsCloudPayloadSince({
               includeTransactions,
-              transactionsAfter: latestTransactionCreatedAt,
-              logsAfter: latestDashboardLogCreatedAt,
-              expensesAfter: latestExpenseCreatedAt,
-              closuresAfter: latestClosureCreatedAt,
-              budgetsAfter: latestBudgetCreatedAt,
-              ordersAfter: latestOrderCreatedAt,
+              transactionsAfter: includeTransactions ? getLatestCreatedAt(dataStateRef.current.transactions) : null,
+              logsAfter: getLatestCreatedAt(dataStateRef.current.dailyLogs),
+              expensesAfter: getLatestCreatedAt(dataStateRef.current.expenses),
+              closuresAfter: getLatestCreatedAt(dataStateRef.current.pastClosures),
+              budgetsAfter: getLatestCreatedAt(dataStateRef.current.budgets),
+              ordersAfter: getLatestCreatedAt(dataStateRef.current.orders),
             })
           : await fetchMetricsCloudPayload({ includeTransactions });
 
@@ -4936,6 +5163,7 @@ export default function PartySupplyApp() {
         saveOfflineDashboardSnapshot({
           savedAt: nextSnapshot.savedAt,
           dashboardScope: dashboardSnapshotScopeRef.current,
+          expensesScope: expensesSnapshotScopeRef.current,
           dailyLogs: snapshotPayload.dailyLogs ?? dataStateRef.current.dailyLogs ?? [],
           expenses: snapshotPayload.expenses ?? dataStateRef.current.expenses ?? [],
           pastClosures: snapshotPayload.pastClosures ?? dataStateRef.current.pastClosures ?? [],
@@ -5280,6 +5508,45 @@ export default function PartySupplyApp() {
         console.error(errorMessage, error);
       });
     };
+    const canRecoverCloud = () => !disposed
+      && !isBrowserOffline()
+      && offlineReadOnlyRef.current
+      && Boolean(currentUserRef.current)
+      && !cloudRecoveryBusyRef.current
+      && !moduleLoadPromisesRef.current.core;
+    const cloudRecovery = createCloudRecoveryLoop({
+      shouldAttempt: canRecoverCloud,
+      recover: async () => {
+        const userId = currentUserRef.current.id;
+        const authUserId = getExpectedAuthUserId(currentUserRef.current, currentSessionMetaRef.current);
+        if (ENABLE_LOGIN_AUTH_SESSION && !authUserId) return false;
+        const isSameUser = () => String(currentUserRef.current?.id) === String(userId)
+          && getExpectedAuthUserId(currentUserRef.current, currentSessionMetaRef.current) === authUserId;
+        // Missing credentials still require the existing manual reconnect flow.
+        // Never open a password dialog from a background recovery attempt.
+        const assessment = await withTimeout(
+          checkSecureSession({ source: 'cloud:auto-reconnect' }),
+          CLOUD_RECONNECT_TIMEOUT_MS,
+          'Verificación de sesión',
+        );
+        if (!assessment.isUsable || !isSameUser() || !canRecoverCloud()) return false;
+
+        const loaded = await loadCoreCloudData({
+          force: true,
+          requireCloud: true,
+          notifyFallback: false,
+          shouldApply: () => !disposed && isSameUser(),
+        });
+        if (!loaded || disposed || !isSameUser() || isBrowserOffline()) return false;
+        // The core read itself exits offline mode. Continue the visible-module
+        // catch-up without replaying any business actions saved during the cut.
+        await loadModuleForTab(activeTabRef.current, { force: true, requireCloud: true });
+        return true;
+      },
+      onError: (error) => recordDiagnosticError('cloud:auto-reconnect', error, {
+        browserOnline: !isBrowserOffline(),
+      }),
+    });
     const markModulesDirty = (moduleKeys = []) => {
       moduleKeys.forEach((moduleKey) => {
         setModuleState(moduleKey, (prev) => ({ ...prev, dirty: true }));
@@ -5320,6 +5587,7 @@ export default function PartySupplyApp() {
           saveOfflineDashboardSnapshot({
             savedAt,
             dashboardScope: dashboardSnapshotScopeRef.current,
+            expensesScope: expensesSnapshotScopeRef.current,
             dailyLogs: snapshotState.dailyLogs || [],
             expenses: snapshotState.expenses || [],
             pastClosures: snapshotState.pastClosures || [],
@@ -5450,7 +5718,7 @@ export default function PartySupplyApp() {
         degradedSource: 'channel',
         lastError: error?.message || String(error || ''),
       });
-      markModulesDirty(['core', 'transactions', 'dashboard', 'history', 'orders', 'reports', 'metrics']);
+      markModulesDirty(['core', 'transactions', 'dashboard', 'expenses', 'history', 'orders', 'reports', 'metrics']);
     };
 
     const syncSaleIds = async (saleIds) => {
@@ -5788,7 +6056,7 @@ export default function PartySupplyApp() {
           });
         }
         setRealtimeConnection((prev) => reconcileRealtimeHeartbeatState(prev, heartbeat));
-        markModulesDirty(['core', 'transactions', 'dashboard', 'history', 'orders', 'reports', 'metrics']);
+        markModulesDirty(['core', 'transactions', 'dashboard', 'expenses', 'history', 'orders', 'reports', 'metrics']);
         // Realtime owns its reconnect backoff; do not start another connection per heartbeat.
       }
     });
@@ -5854,6 +6122,7 @@ export default function PartySupplyApp() {
 
     return () => {
       disposed = true;
+      cloudRecovery.dispose();
       if (sharedUsersCache.retryTimer) {
         window.clearTimeout(sharedUsersCache.retryTimer);
         sharedUsersCache.retryTimer = null;
@@ -6182,6 +6451,14 @@ export default function PartySupplyApp() {
     () => userCatalog.byId[String(selectedUserIdForLogin || '')] || null,
     [selectedUserIdForLogin, userCatalog],
   );
+  // Cargar solo el módulo mientras se ingresa la clave. La sesión y los
+  // datos siguen pasando por la validación normal antes de montar Caja.
+  useEffect(() => {
+    if (currentUser || loginStep !== 'password' || !selectedLoginUser || cart.length) return;
+    if (getDefaultTabForUser(selectedLoginUser) === 'dashboard') {
+      void loadDashboardView().catch(() => {});
+    }
+  }, [cart.length, currentUser, loginStep, selectedLoginUser]);
   const canUseAdminArea = hasOwnerAccess(currentUser);
   const canManageRegister = hasPermission(currentUser, 'register.manage');
   const canViewDashboard = canAccessTab(currentUser, 'dashboard');
@@ -6219,6 +6496,8 @@ export default function PartySupplyApp() {
         return;
       }
 
+      const initialTab = getDefaultTabForUser(rememberedUser);
+      if (initialTab === 'dashboard') void loadDashboardView().catch(() => {});
       if (authMode === 'supabase' && !isLocalDemoMode()) {
         // El usuario recordado no es prueba de identidad. Solo restauramos la
         // pantalla cuando Auth confirma al mismo operador en este equipo.
@@ -6258,7 +6537,7 @@ export default function PartySupplyApp() {
       currentSessionMetaRef.current = restoredSession;
       setCurrentUser(rememberedUser);
       setCurrentSessionMeta(restoredSession);
-      setActiveTab(getDefaultTabForUser(rememberedUser));
+      setActiveTab(initialTab);
       saveRememberedSession(rememberedUser, restoredSession);
     };
 
@@ -6472,7 +6751,7 @@ export default function PartySupplyApp() {
   const [isUploadingImage, setIsUploadingImage] = useState(false);
 
   const [editingTransaction, setEditingTransaction] = useState(null);
-  const [transactionSearch, setTransactionSearch] = useState('');
+  const [isTestTransactionSearch, setIsTestTransactionSearch] = useState(false);
   const [transactionToRefund, setTransactionToRefund] = useState(null);
   const [refundReason, setRefundReason] = useState('');
 
@@ -6487,6 +6766,16 @@ export default function PartySupplyApp() {
   const [expenseToEdit, setExpenseToEdit] = useState(null);
 
   const [detailsModalTx, setDetailsModalTx] = useState(null);
+  const [documentationTx, setDocumentationTx] = useState(null);
+  const [documentationRevision, setDocumentationRevision] = useState(0);
+  const [documentedSaleId, setDocumentedSaleId] = useState(null);
+  const openSaleDocumentation = !isLocalDemoMode() && hasPermission(currentUser, 'history.view')
+    ? setDocumentationTx : undefined;
+  useEffect(() => {
+    if (!documentedSaleId) return;
+    const timer = setTimeout(() => setDocumentedSaleId(null), 3000);
+    return () => clearTimeout(timer);
+  }, [documentedSaleId, documentationRevision]);
 
   const [newItem, setNewItem] = useState({
     title: '', brand: '', price: '', purchasePrice: '', stock: '',
@@ -6500,10 +6789,14 @@ export default function PartySupplyApp() {
 
   const [inventoryViewMode, setInventoryViewMode] = useState('grid');
   const [inventoryCategoryFilter, setInventoryCategoryFilter] = useState('Todas');
-  const [inventorySearch, setInventorySearch] = useState('');
+  const [inventoryQuery] = useState(createCatalogQuery);
+  const setInventorySearch = inventoryQuery.set;
   const [inventoryNavigationRequest, setInventoryNavigationRequest] = useState(null);
   const [historyNavigationRequest, setHistoryNavigationRequest] = useState(null);
-  const [posSearch, setPosSearch] = useState('');
+  const [clientsNavigationRequest, setClientsNavigationRequest] = useState(null);
+  const [posQuery] = useState(createCatalogQuery);
+  const setPosSearch = posQuery.set;
+  const isPosTestSearch = useSyncExternalStore(posQuery.subscribe, () => isTestRecord(posQuery.get()));
   
   const [posSelectedCategory, setPosSelectedCategory] = useState('Todas');
   const [posViewMode, setPosViewMode] = useState('grid');
@@ -6553,7 +6846,7 @@ export default function PartySupplyApp() {
       selectedClient: posSelectedClient || null,
       selectedPayment: selectedPayment || 'Efectivo',
       installments: Number(installments || 1) || 1,
-      posSearch: posSearch || '',
+      posSearch: posQuery.get(),
       selectedCategory: posSelectedCategory || 'Todas',
       posViewMode: posViewMode || 'grid',
     };
@@ -6572,6 +6865,27 @@ export default function PartySupplyApp() {
         }
       } catch (error) { console.warn('Se conserva el registro de cobros para recuperarlo:', error); }
     }
+    // Solo diferimos el texto. Cada cambio del carrito ya se guardó arriba.
+    let timer;
+    const flushSearch = () => {
+      if (!timer) return;
+      window.clearTimeout(timer);
+      timer = null;
+      const cached = loadOfflinePosSnapshot();
+      if (cached?.savedAt === nextPosSnapshot.savedAt && cached.posSearch !== posQuery.get()) {
+        saveOfflinePosSnapshot({ ...cached, posSearch: posQuery.get() });
+      }
+    };
+    const unsubscribe = posQuery.subscribe(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(flushSearch, 250);
+    });
+    window.addEventListener('pagehide', flushSearch);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('pagehide', flushSearch);
+      window.clearTimeout(timer);
+    };
   }, [
     activePosCartId,
     cart,
@@ -6579,7 +6893,7 @@ export default function PartySupplyApp() {
     isPosSnapshotHydrated,
     posCartTabs,
     posCartWorkspace.nextSequence,
-    posSearch,
+    posQuery,
     posSelectedCategory,
     posSelectedClient,
     posViewMode,
@@ -6762,6 +7076,7 @@ export default function PartySupplyApp() {
         checkedAt: Date.now(),
       };
       if (event === 'SIGNED_OUT' && currentUserRef.current) {
+        setDocumentationTx(null);
         clearRememberedSession();
         currentUserRef.current = null;
         currentSessionMetaRef.current = null;
@@ -7080,12 +7395,12 @@ export default function PartySupplyApp() {
 
   const isTestActive = useMemo(() => {
     return isTestRecord(posCartTabs) ||
-           isTestRecord(posSearch) ||
+           isPosTestSearch ||
            isTestRecord(newItem) ||
            isTestRecord(editingProduct) ||
            isTestRecord(editingTransaction) ||
-           isTestRecord(transactionSearch);
-  }, [posCartTabs, posSearch, newItem, editingProduct, editingTransaction, transactionSearch]);
+           isTestTransactionSearch;
+  }, [posCartTabs, isPosTestSearch, newItem, editingProduct, editingTransaction, isTestTransactionSearch]);
 
   const writeLogEntry = async ({ action, details, reason = '', userName, skipCloud = false, actorOverride }) => {
     const now = new Date();
@@ -7197,6 +7512,7 @@ export default function PartySupplyApp() {
   };
 
   const clearAuthenticatedState = ({ preserveCart = false, loginMessage = '' } = {}) => {
+    setDocumentationTx(null);
     const signOutPromise = supabase.auth.signOut({ scope: 'local' }).catch(() => {});
     clearRememberedSession();
     secureSessionHealthRef.current = assessSecureSession();
@@ -7686,6 +8002,9 @@ export default function PartySupplyApp() {
       if (!previousOrder) {
         throw new Error('No se encontró el pedido a actualizar.');
       }
+      const nextPickupDate = isProductDeposit(previousOrder) ? orderData.pickupDate : previousOrder.pickupDate;
+      const pickupDateError = getOrderPickupDateError(nextPickupDate);
+      if (pickupDateError) throw new Error(pickupDateError);
 
       if (transactions.some((tx) => String(tx.orderId || '') === String(id))) {
         showNotification(
@@ -7719,9 +8038,11 @@ export default function PartySupplyApp() {
         customerNote: orderData.customerNote || '',
         documentTitle: orderData.documentTitle || 'PEDIDO',
         eventLabel: orderData.eventLabel || '',
-        itemsSnapshot: wasStockReserved
-          ? (orderData.itemsSnapshot || [])
-          : markOrderItemsForDeferredStock(orderData.itemsSnapshot || []),
+        itemsSnapshot: isProductDeposit(previousOrder)
+          ? markProductDepositItems(orderData.itemsSnapshot || [])
+          : wasStockReserved ? (orderData.itemsSnapshot || [])
+            : markOrderItemsForDeferredStock(orderData.itemsSnapshot || []),
+        pickupDate: normalizeOrderPickupDate(nextPickupDate) || null,
         totalAmount: nextTotalAmount,
         depositAmount: nextDepositAmount,
         paidTotal: nextPaidTotal,
@@ -7742,7 +8063,7 @@ export default function PartySupplyApp() {
       }
 
       let reservationChanges = [];
-      if (wasStockReserved) {
+      if (wasStockReserved && (!isProductDeposit(previousOrder) || isLocalDemoMode())) {
         const { stockIssues, stockChanges } = await syncReservedOrderStock(previousOrder, orderPreview);
         if (stockIssues.length > 0) {
           showNotification('error', 'Stock Insuficiente', `No se puede guardar el pedido: ${stockIssues.join(', ')}`);
@@ -7774,6 +8095,7 @@ export default function PartySupplyApp() {
         orderPayload: payload,
         expectedVersion: previousOrder.version || 1,
       });
+      if (isProductDeposit(previousOrder) && rpcOrder) reservationChanges = rpcOrder._stock_changes || [];
       const data = rpcOrder || (
         await updateWithSchemaFallback('orders', id, payload, CLOUD_SELECTS.orders)
       ).data;
@@ -7841,7 +8163,7 @@ export default function PartySupplyApp() {
       markCloudSourceMutation('sales');
       setModuleState('transactions', (prev) => ({ ...prev, dirty: true }));
       if (orderLog) upsertLocalHistoryLog(orderLog);
-      showNotification('success', 'Pedido Actualizado', 'Los cambios del pedido se guardaron.');
+      showNotification('success', isProductDeposit(updatedOrder) ? 'Reserva actualizada' : 'Pedido Actualizado', 'Los cambios se guardaron.');
       return updatedOrder;
     } catch (error) {
       if (offlineActionReplayRef.current) throw error;
@@ -8133,7 +8455,9 @@ export default function PartySupplyApp() {
       throw createTransactionRpcRequiredError('guardar pedidos y puntos');
     }
 
-    const { data, error } = await supabase.rpc('save_order_with_points_once', {
+    const isDeposit = isProductDeposit(orderPayload) || isProductDeposit(orders.find((order) => String(order.id) === String(orderId)));
+    const rpcName = isDeposit ? 'save_product_deposit_once' : 'save_order_with_points_once';
+    const { data, error } = await supabase.rpc(rpcName, {
       p_operation_key: operationKey,
       p_action: action,
       p_order_id: orderId,
@@ -8142,13 +8466,21 @@ export default function PartySupplyApp() {
       p_stock_deltas: stockDeltaByProduct || {},
     });
     if (error) {
-      if (isIncrementalPointsRpcMissing(error, 'save_order_with_points_once')) {
+      if (isIncrementalPointsRpcMissing(error, rpcName)) {
         throw createTransactionRpcRequiredError('guardar pedidos y puntos', error);
       }
       throw error;
     }
     const savedOrder = Array.isArray(data) ? data[0] : data;
     if (!savedOrder) throw createTransactionRpcRequiredError('guardar pedidos y puntos');
+    if (isDeposit) {
+      if (savedOrder._duplicate) await loadCoreCloudData({ force: true });
+      else {
+        const levels = savedOrder._stock_levels || {};
+        setInventory((prev) => prev.map((product) => Object.hasOwn(levels, String(product.id))
+          ? { ...product, stock: Number(levels[String(product.id)]) } : product));
+      }
+    }
     return savedOrder;
   };
 
@@ -8274,7 +8606,18 @@ export default function PartySupplyApp() {
     stockDeltaByProduct,
     clientPointUpdates = [],
   }) => {
-    if (isLocalDemoMode()) return null;
+    if (isLocalDemoMode()) {
+      // Completar la edición en memoria sin entrar al guardado remoto por tablas.
+      const store = getLocalDemoStore();
+      localDemoUpdateRow('sales', saleId, salePatch);
+      store.sale_items = store.sale_items.filter((row) => String(row.sale_id) !== String(saleId));
+      localDemoInsertRows('sale_items', itemsPayload);
+      await applyStockEntriesCloudWithRollback(Object.entries(stockDeltaByProduct));
+      for (const update of clientPointUpdates) {
+        localDemoUpdateRow('clients', update.client_id, { points: update.points });
+      }
+      return { id: saleId };
+    }
     if (!ENABLE_TRANSACTION_RPCS) return null;
     if (!(await canUseTransactionRpcs())) {
       throw createTransactionRpcRequiredError('editar ventas');
@@ -9149,12 +9492,70 @@ export default function PartySupplyApp() {
     return tx;
   };
 
+  const handleCreateProductDeposit = async (record, depositPayment) => {
+    if (await blockIfOfflineReadonly('registrar productos señados', { type: "handleCreateProductDeposit", args: [record, depositPayment] })) return null;
+    if (!hasPermission(currentUser, 'orders.createOrder')) throw new Error('No tenés permiso para registrar señas.');
+    try {
+      const pickupDateError = getOrderPickupDateError(record.pickupDate);
+      if (pickupDateError) throw new Error(pickupDateError);
+      const payment = buildOrderPaymentRecord(depositPayment);
+      const validation = getProductDepositValidationError({ memberId: record.memberId, items: hydrateBudgetSnapshot(record.itemsSnapshot), depositAmount: payment.amount });
+      if (validation) throw new Error(validation);
+      const { stockIssues } = getOrderStockIssues(record);
+      // Cloud stock is checked atomically by the RPC. A retry must reach its
+      // operation key even if the first response was lost after reserving stock.
+      if (isLocalDemoMode() && stockIssues.length) throw new Error(`No se pueden apartar los productos: ${stockIssues.join(', ')}`);
+      const paymentHistory = [createOrderPaymentEntry({ entryType: 'deposit', amount: payment.amount, lines: payment.paymentBreakdown })];
+      const totalAmount = roundOrderPaymentValue(record.totalAmount);
+      const payload = {
+        budget_id: null, member_id: toOptionalDbId(record.memberId),
+        customer_name: record.customerName, customer_phone: record.customerPhone || '',
+        customer_note: record.customerNote || '', document_title: 'PRODUCTOS SEÑADOS', event_label: '',
+        payment_method: payment.paymentMethod, payment_breakdown: paymentHistory, installments: payment.installments || 0,
+        items_snapshot: markProductDepositItems(record.itemsSnapshot), total_amount: totalAmount,
+        deposit_amount: payment.amount, paid_total: payment.amount,
+        remaining_amount: roundOrderPaymentValue(totalAmount - payment.amount),
+        pickup_date: normalizeOrderPickupDate(record.pickupDate) || null,
+        status: deriveOrderStatus({ paidTotal: payment.amount, totalAmount }), is_active: true,
+      };
+      const rpcOrder = await saveOrderWithPointsCloud({
+        operationKey: buildOrderOperationKey('create-deposit', record.operationKey), action: 'create', orderPayload: payload,
+      });
+      const data = rpcOrder || (await insertWithSchemaFallback('orders', payload, CLOUD_SELECTS.orders)).data;
+      const saved = mapOrderRecords([data])[0];
+      if (isLocalDemoMode()) await reserveOrderStock(saved);
+      setOrders((previous) => [saved, ...previous.filter((order) => String(order.id) !== String(saved.id))]);
+      if (rpcOrder) await syncMemberPointBalancesCloud(saved.memberId);
+      if (saved.remainingAmount <= 0) await handleFinalizePaidOrder(saved, { skipStockDeduction: true });
+      await addLog('Pedido Creado', {
+        id: saved.id, sharedRecordId: saved.id, memberId: saved.memberId,
+        customerName: saved.customerName, customerPhone: saved.customerPhone,
+        customerNote: saved.customerNote, documentTitle: saved.documentTitle,
+        itemsSnapshot: buildOrderLogItems(saved.itemsSnapshot), itemCount: saved.itemsSnapshot.length,
+        totalAmount: saved.totalAmount, depositAmount: saved.depositAmount,
+        paidTotal: saved.paidTotal, remainingAmount: saved.remainingAmount,
+        paymentHistory: saved.paymentHistory, paymentBreakdown: saved.paymentBreakdown,
+        paymentMethod: saved.paymentMethod, pickupDate: saved.pickupDate,
+        stockReserved: true, pointsCredited: saved.pointsCredited,
+        stockChanges: rpcOrder?._stock_changes || [],
+      }, 'Productos señados');
+      showNotification('success', 'Seña registrada', 'Los productos quedaron apartados para el socio.');
+      return saved;
+    } catch (error) {
+      if (offlineActionReplayRef.current) throw error;
+      showNotification('error', 'No se pudo registrar la seña', getCloudErrorMessage(error));
+      throw error;
+    }
+  };
+
   const handleConvertBudgetToOrder = async (budgetRecord, { pickupDate, depositPayment }) => {
     if (await blockIfOfflineReadonly('convertir presupuestos a pedidos', { type: "handleConvertBudgetToOrder", args: [budgetRecord, {
   pickupDate,
   depositPayment
 }] })) return;
     try {
+      const pickupDateError = getOrderPickupDateError(pickupDate);
+      if (pickupDateError) throw new Error(pickupDateError);
       const existingLinkedOrder = orders.find(
         (order) => String(order.budgetId) === String(budgetRecord.id) && order.isActive !== false
       );
@@ -9207,7 +9608,7 @@ export default function PartySupplyApp() {
         deposit_amount: initialPayment,
         paid_total: initialPayment,
         remaining_amount: remainingAmount,
-        pickup_date: pickupDate,
+        pickup_date: normalizeOrderPickupDate(pickupDate) || null,
         status,
         is_active: true,
       };
@@ -9366,6 +9767,10 @@ export default function PartySupplyApp() {
         }
       }
 
+      if (isProductDeposit(orderRecord) && nextDeposit <= 0) {
+        showNotification('warning', 'Seña inválida', 'Para devolver la seña y liberar los productos, cancelá el apartado.');
+        return null;
+      }
       if (wasStockReserved && !shouldCommitStock) {
         const restorationResult = await restoreOrderStock(orderRecord);
         if (restorationResult.stockIssues.length > 0) {
@@ -9595,7 +10000,7 @@ export default function PartySupplyApp() {
         },
         'Cobro manual en Pedidos'
       );
-      showNotification('success', 'Pago Registrado', 'El pedido fue actualizado.');
+      showNotification('success', 'Pago registrado', isProductDeposit(updatedOrder) ? 'El abono quedó registrado en la reserva.' : 'El pedido fue actualizado.');
       return updatedOrder;
     } catch (error) {
       if (offlineActionReplayRef.current) throw error;
@@ -9673,7 +10078,7 @@ export default function PartySupplyApp() {
         },
         'Entrega finalizada'
       );
-      showNotification('success', 'Pedido Retirado', 'El pedido quedó marcado como entregado.');
+      showNotification('success', isProductDeposit(retiredOrder) ? 'Retiro confirmado' : 'Pedido Retirado', 'Los productos quedaron marcados como entregados.');
       return retiredOrder;
     } catch (error) {
       if (offlineActionReplayRef.current) throw error;
@@ -9703,7 +10108,7 @@ export default function PartySupplyApp() {
           return;
         }
         restoredStockChanges = stockPreview.stockChanges;
-      } else if (isOrderStockReserved(orderRecord)) {
+      } else if (isOrderStockReserved(orderRecord) && (!isProductDeposit(orderRecord) || isLocalDemoMode())) {
         const { stockIssues, stockChanges } = await restoreOrderStock(orderRecord);
         if (stockIssues.length > 0) {
           showNotification('error', 'Stock', `No se pudo restaurar el stock del pedido: ${stockIssues.join(', ')}`);
@@ -9795,9 +10200,10 @@ export default function PartySupplyApp() {
       }
 
       const cancelledOrder = mapOrderRecords([data])[0];
+      if (isProductDeposit(orderRecord) && rpcOrder) restoredStockChanges = rpcOrder._stock_changes || [];
       if (rpcOrder) await syncMemberPointBalancesCloud(orderRecord.memberId, cancelledOrder.memberId);
       if (rpcOrder && linkedOrderSale) {
-        setInventory((prev) => prev.map((product) => {
+        if (!isProductDeposit(orderRecord)) setInventory((prev) => prev.map((product) => {
           const delta = linkedSaleStockDelta[String(product.id)];
           return delta ? { ...product, stock: Number(product.stock || 0) + Number(delta || 0) } : product;
         }));
@@ -9839,7 +10245,7 @@ export default function PartySupplyApp() {
       );
       showNotification(
         'success',
-        'Pedido Cancelado',
+        isProductDeposit(cancelledOrder) ? 'Reserva cancelada' : 'Pedido Cancelado',
         keepDeposit ? 'El pedido fue cancelado y la seña quedó retenida.' : 'El pedido fue cancelado y la seña fue devuelta.'
       );
       return cancelledOrder;
@@ -9869,7 +10275,7 @@ export default function PartySupplyApp() {
           return;
         }
         restoredStockChanges = stockPreview.stockChanges;
-      } else if (isOrderStockReserved(orderRecord)) {
+      } else if (isOrderStockReserved(orderRecord) && (!isProductDeposit(orderRecord) || isLocalDemoMode())) {
         const { stockIssues, stockChanges } = await restoreOrderStock(orderRecord);
         if (stockIssues.length > 0) {
           showNotification('error', 'Stock', `No se pudo restaurar el stock del pedido: ${stockIssues.join(', ')}`);
@@ -9910,9 +10316,10 @@ export default function PartySupplyApp() {
       }
 
       const deletedOrder = mapOrderRecords([data])[0];
+      if (isProductDeposit(orderRecord) && rpcOrder) restoredStockChanges = rpcOrder._stock_changes || [];
       if (rpcOrder) await syncMemberPointBalancesCloud(orderRecord.memberId, deletedOrder.memberId);
       if (rpcOrder && linkedOrderSale) {
-        setInventory((prev) => prev.map((product) => {
+        if (!isProductDeposit(orderRecord)) setInventory((prev) => prev.map((product) => {
           const delta = linkedSaleStockDelta[String(product.id)];
           return delta ? { ...product, stock: Number(product.stock || 0) + Number(delta || 0) } : product;
         }));
@@ -10428,6 +10835,7 @@ export default function PartySupplyApp() {
          dni: sanitizeMemberDniValue(data?.dni),
          phone: sanitizeMemberPhoneValue(data?.phone),
          email: sanitizeMemberEmailValue(data?.email),
+         birthDate: normalizeMemberBirthDate(data?.birthDate),
          extraInfo: data?.extraInfo?.trim() || '',
          points: Number(data?.points) || 0,
          instagramHandle: normalizeInstagramHandle(data?.instagramHandle || data?.instagram_handle || ''),
@@ -10440,6 +10848,8 @@ export default function PartySupplyApp() {
          return null;
        }
 
+       const birthDateError = getMemberBirthDateError(data?.birthDate);
+       if (birthDateError) throw new Error(birthDateError);
        creationRequestKey = buildMemberCreationRequestKey(normalizedData);
        if (memberCreationRequestsRef.current.has(creationRequestKey)) return null;
        memberCreationRequestsRef.current.add(creationRequestKey);
@@ -10593,6 +11003,7 @@ export default function PartySupplyApp() {
            dni: normalizedData.dni,
            phone: normalizedData.phone,
            email: normalizedData.email,
+           birth_date: normalizedData.birthDate,
            extraInfo: normalizedData.extraInfo,
            social_connections: socialConnections,
            points: 0,
@@ -10638,6 +11049,7 @@ export default function PartySupplyApp() {
        }
        
        const clientFormatted = formatClientRecordAsMember(newClient, {
+         birthDate: normalizedData.birthDate,
          extraInfo: normalizedData.extraInfo,
          socialConnections,
        });
@@ -10692,6 +11104,7 @@ export default function PartySupplyApp() {
         dni: updates.dni !== undefined ? sanitizeMemberDniValue(updates.dni) : updates.dni,
         phone: updates.phone !== undefined ? sanitizeMemberPhoneValue(updates.phone) : updates.phone,
         email: updates.email !== undefined ? sanitizeMemberEmailValue(updates.email) : updates.email,
+        ...(updates.birthDate !== undefined ? { birthDate: normalizeMemberBirthDate(updates.birthDate) } : {}),
         extraInfo: updates.extraInfo !== undefined ? updates.extraInfo?.trim() || '' : updates.extraInfo,
         points: updates.points !== undefined ? Number(updates.points) || 0 : updates.points,
         instagramHandle:
@@ -10714,6 +11127,8 @@ export default function PartySupplyApp() {
       }
 
       const oldMember = members.find(m => m.id === id) || {};
+      const birthDateError = getMemberBirthDateError(updates.birthDate);
+      if (birthDateError) throw new Error(birthDateError);
       const effectiveName = normalizedInput.name !== undefined ? normalizedInput.name : oldMember.name;
       const effectiveDni = normalizedInput.dni !== undefined ? normalizedInput.dni : oldMember.dni;
       const duplicatedName = members.some((member) =>
@@ -10732,6 +11147,7 @@ export default function PartySupplyApp() {
       if (normalizedInput.dni !== undefined) dbUpdates.dni = normalizedInput.dni;
       if (normalizedInput.phone !== undefined) dbUpdates.phone = normalizedInput.phone;
       if (normalizedInput.email !== undefined) dbUpdates.email = normalizedInput.email;
+      if (normalizedInput.birthDate !== undefined) dbUpdates.birth_date = normalizedInput.birthDate;
       if (normalizedInput.extraInfo !== undefined) dbUpdates.extraInfo = normalizedInput.extraInfo;
       
       if (normalizedInput.memberNumber !== undefined) dbUpdates.member_number = normalizedInput.memberNumber;
@@ -10812,6 +11228,7 @@ export default function PartySupplyApp() {
           const updatedMember = {
             ...member,
             ...normalizedUpdates,
+            ...(normalizedUpdates.birthDate !== undefined ? { birth_date: normalizedUpdates.birthDate } : {}),
             memberNumber:
               normalizedUpdates.memberNumber !== undefined
                 ? normalizedUpdates.memberNumber
@@ -10841,6 +11258,9 @@ export default function PartySupplyApp() {
       }
       if (normalizedUpdates.email !== undefined && normalizedUpdates.email !== oldMember.email) {
         changes.push({ field: 'Email', old: oldMember.email || '--', new: normalizedUpdates.email || '--' });
+      }
+      if (normalizedUpdates.birthDate !== undefined && normalizedUpdates.birthDate !== oldMember.birthDate) {
+        changes.push({ field: 'Fecha de nacimiento', old: formatMemberBirthDate(oldMember.birthDate), new: formatMemberBirthDate(normalizedUpdates.birthDate) });
       }
       if (hasInstagramUpdate) {
         const nextInstagram = getInstagramConnection({ socialConnections: nextSocialConnections });
@@ -11231,92 +11651,7 @@ export default function PartySupplyApp() {
     return subtotal;
   };
 
-  const safeTransactions = Array.isArray(transactions) ? transactions : [];
-  
-  const validTransactions = safeTransactions.filter(
-    (t) => t && !['voided', 'deleted'].includes(t.status) && !t.isTest
-  );
-
-  const totalSales = validTransactions.reduce(
-    (acc, tx) => acc + (Number(tx.total) || 0),
-    0
-  );
-  const salesCount = validTransactions.length;
-
-  const parseTxDate = (tx) => {
-    try {
-      if (tx.date && tx.time) {
-        const [day, month, year] = tx.date.split('/');
-        let fullYear = parseInt(year, 10);
-        if (fullYear < 100) fullYear += 2000;
-        const timeClean = tx.time.split(' ')[0];
-        return new Date(fullYear, parseInt(month, 10) - 1, parseInt(day, 10),
-          ...timeClean.split(':').map(Number));
-      }
-      const rawDate = tx.createdAt || tx.created_at || null;
-      if (rawDate) {
-        const parsedDate = new Date(rawDate);
-        return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
-      }
-      return null;
-    } catch { return null; }
-  };
-
-  const parseExpDate = (exp) => {
-    try {
-      if (exp.date && exp.time) {
-        const [day, month, year] = exp.date.split('/');
-        let fullYear = parseInt(year, 10);
-        if (fullYear < 100) fullYear += 2000;
-        const timeClean = exp.time.split(' ')[0];
-        return new Date(fullYear, parseInt(month, 10) - 1, parseInt(day, 10),
-          ...timeClean.split(':').map(Number));
-      }
-      const rawDate = exp.createdAt || exp.created_at || null;
-      if (rawDate) {
-        const parsedDate = new Date(rawDate);
-        return Number.isNaN(parsedDate.getTime()) ? null : parsedDate;
-      }
-      return null;
-    } catch { return null; }
-  };
-
-  const cycleTransactions = useMemo(() => {
-    if (!registerOpenedAt) return validTransactions;
-    const cycleStart = new Date(registerOpenedAt);
-    return validTransactions.filter(tx => {
-      const txDate = parseTxDate(tx);
-      return txDate && txDate >= cycleStart;
-    });
-  }, [validTransactions, registerOpenedAt]);
-
-  const cycleExpenses = useMemo(() => {
-    const realExpenses = expenses.filter(e => !e.isTest);
-    if (!registerOpenedAt) return realExpenses;
-    const cycleStart = new Date(registerOpenedAt);
-    return realExpenses.filter(exp => {
-      const expDate = parseExpDate(exp);
-      return expDate && expDate >= cycleStart;
-    });
-  }, [expenses, registerOpenedAt]);
-
-  const cycleTotalSales = cycleTransactions.reduce(
-    (acc, tx) => acc + (Number(tx.total) || 0), 0
-  );
-  const cycleSalesCount = cycleTransactions.length;
-  const cycleTotalExpenses = cycleExpenses.reduce(
-    (acc, exp) => acc + (Number(exp.amount) || 0), 0
-  );
-  const cycleCashExpenses = cycleExpenses.reduce((acc, exp) => acc + getExpenseCashAmount(exp), 0);
-  const getTransactionPaymentTotals = useCallback((tx) =>
-    getPaymentMethodTotals(
-      tx?.paymentBreakdown,
-      tx?.primaryPaymentMethod || tx?.payment,
-      tx?.installments,
-      tx?.cashReceived,
-      tx?.cashChange,
-      tx?.total,
-    ), []);
+  const safeTransactions = useMemo(() => Array.isArray(transactions) ? transactions : [], [transactions]);
   const getReportLineSubtotal = (item = {}) => {
     const explicitSubtotal = Number(item.subtotal ?? item.lineSubtotal ?? item.line_total ?? item.lineTotal);
     if (Number.isFinite(explicitSubtotal) && explicitSubtotal !== 0) return explicitSubtotal;
@@ -11348,21 +11683,7 @@ export default function PartySupplyApp() {
     const subtotal = getSaleItemsSubtotal(items);
     return payment === 'Credito' ? subtotal * 1.1 : subtotal;
   };
-  const roundSaleCurrency = (value = 0) =>
-    Math.round((Number(value) || 0) * 100) / 100;
-  const buildEditedPaymentLine = (line = {}, amount = 0) => {
-    const method = line.method || line.payment_method || 'Efectivo';
-    return {
-      id: line.id,
-      method,
-      amount: roundSaleCurrency(amount),
-      installments: method === 'Credito' ? Number(line.installments || 1) || 1 : 0,
-      cashReceived: method === 'Efectivo' ? undefined : 0,
-      cashChange: 0,
-    };
-  };
   const buildEditedTransactionPaymentBreakdown = (tx = {}, baseTotal = 0) => {
-    const safeBaseTotal = roundSaleCurrency(baseTotal);
     const legacyChargedTotal = getEditedTransactionTotal(tx.items || [], tx.payment);
     const sourceLines = normalizePaymentBreakdown(
       tx.paymentBreakdown,
@@ -11372,30 +11693,7 @@ export default function PartySupplyApp() {
       tx.cashChange,
       legacyChargedTotal,
     );
-    const lineCount = sourceLines.length > 1 ? 2 : 1;
-    const primarySource = sourceLines[0] || { method: tx.payment || 'Efectivo' };
-    const primaryAmount = lineCount > 1
-      ? Math.min(Math.max(roundSaleCurrency(primarySource.amount || 0), 0), safeBaseTotal)
-      : safeBaseTotal;
-
-    const baseLines = lineCount > 1
-      ? [
-          buildEditedPaymentLine(primarySource, primaryAmount),
-          buildEditedPaymentLine(
-            sourceLines[1] || { method: primarySource.method === 'Efectivo' ? 'Debito' : 'Efectivo' },
-            Math.max(roundSaleCurrency(safeBaseTotal - primaryAmount), 0),
-          ),
-        ]
-      : [buildEditedPaymentLine(primarySource, safeBaseTotal)];
-
-    return normalizePaymentBreakdown(
-      baseLines,
-      primarySource.method || tx.payment || 'Efectivo',
-      primarySource.installments || tx.installments || 0,
-      0,
-      0,
-      safeBaseTotal,
-    );
+    return rebuildEditedSalePayments(sourceLines, baseTotal);
   };
   const getReportStockChangeId = (change = {}) => change.productId || change.product_id || change.id || null;
   const getReportStockChangeQty = (change = {}) =>
@@ -11522,20 +11820,24 @@ export default function PartySupplyApp() {
         };
       })
       .filter(Boolean);
-  const cyclePaymentMethodsSummary = useMemo(() => cycleTransactions.reduce((totals, tx) => {
-    Object.entries(getTransactionPaymentTotals(tx)).forEach(([method, amount]) => {
-      totals[method] = (totals[method] || 0) + (Number(amount) || 0);
-    });
-    return totals;
-  }, {}), [cycleTransactions, getTransactionPaymentTotals]);
-  const cycleCashSales = Number(cyclePaymentMethodsSummary.Efectivo || 0);
+  // Esta vista previa solo alimenta el diálogo. Al confirmar, el cierre
+  // vuelve a obtener sus propios datos actualizados.
+  const registerPreview = useMemo(
+    () => isClosingCashModalOpen ? getRegisterPreview(safeTransactions, expenses, registerOpenedAt) : null,
+    [isClosingCashModalOpen, safeTransactions, expenses, registerOpenedAt],
+  );
 
+  const showSeconds = isOfflineReadOnly || activeTab === 'whatsapp';
   useEffect(() => {
     const timer = setInterval(() => {
-      setCurrentTime(new Date());
+      const now = new Date();
+      // El cierre y sus reintentos conservan la comprobación por segundo.
+      const closingDue = shouldAutoCloseRegister({ isRegisterClosed, closingTime, registerOpenedAt, now });
+      setCurrentTime(previous => showSeconds || closingDue || Math.floor(previous.getTime() / 60000) !== Math.floor(now.getTime() / 60000)
+        ? now : previous);
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [showSeconds, closingTime, isRegisterClosed, registerOpenedAt]);
 
   useEffect(() => {
     if (isOfflineReadOnly) {
@@ -11609,6 +11911,15 @@ export default function PartySupplyApp() {
       category: category || '',
     });
     setActiveTab('history');
+  };
+
+  const navigateToClientsFromDashboard = ({ memberId = null } = {}) => {
+    if (!canAccessTab(currentUser, 'clients')) return;
+    setClientsNavigationRequest((previous) => ({
+      token: (previous?.token || 0) + 1,
+      memberId,
+    }));
+    setActiveTab('clients');
   };
 
   const handleDashboardAlertClick = (alertPayload) => {
@@ -12613,7 +12924,7 @@ export default function PartySupplyApp() {
   };
 
   useEffect(() => {
-    if (!canUseAdminArea) return;
+    if (isLocalDemoMode() || !canUseAdminArea) return;
     if (isOfflineReadOnly) return;
     if (moduleLoadState.core.status !== 'loaded') return;
     if (productThumbBackfillDisabledRef.current) return;
@@ -12681,6 +12992,12 @@ export default function PartySupplyApp() {
 
   const handleEditTransactionRequest = (tx) => {
     const safeTx = JSON.parse(JSON.stringify(tx));
+    // El historial puede mostrar solo el nombre que figura en el registro de
+    // cambios. En demo la copia de la sesión conserva la ficha y su ID.
+    if (isLocalDemoMode() && typeof safeTx.client === 'string') {
+      const client = transactions.find((sale) => String(sale.id) === String(tx.id))?.client;
+      if (client?.id) safeTx.client = client;
+    }
     safeTx.items = safeTx.items.map((i) => ({
       ...i,
       qty: Number(i.qty || i.quantity) || 0,
@@ -12704,9 +13021,8 @@ export default function PartySupplyApp() {
     safeTx.cashReceived = paymentInfo.cashReceived;
     safeTx.cashChange = paymentInfo.cashChange;
     safeTx.installments = paymentInfo.installments;
-    safeTx.saleDateInput = toDateTimeLocalValue(parseTxDate(tx));
+    safeTx.saleDateInput = toDateTimeLocalValue(parseRegisterDate(tx));
     setEditingTransaction(safeTx);
-    setTransactionSearch('');
     setEditReason('');
   };
 
@@ -12807,7 +13123,7 @@ export default function PartySupplyApp() {
     const cycleTransactions = cycleStart
       ? sourceTransactions.filter(tx => {
           if (!tx || ['voided', 'deleted'].includes(tx.status) || tx.isTest) return false;
-          const txDate = parseTxDate(tx);
+          const txDate = parseRegisterDate(tx);
           return txDate && txDate >= cycleStart && txDate <= closeDate;
         })
       : sourceTransactions.filter(tx => tx && !['voided', 'deleted'].includes(tx.status) && !tx.isTest);
@@ -12815,7 +13131,7 @@ export default function PartySupplyApp() {
     const cycleExpenses = cycleStart
       ? sourceExpenses.filter(exp => {
           if (exp?.isTest) return false;
-          const expDate = parseExpDate(exp);
+          const expDate = parseRegisterDate(exp);
           return expDate && expDate >= cycleStart && expDate <= closeDate;
         })
       : sourceExpenses.filter(exp => !exp?.isTest);
@@ -12874,10 +13190,8 @@ export default function PartySupplyApp() {
 
     const cycleNewClients = (members || [])
       .filter((member) => {
-        const createdAt = member?.createdAt || member?.created_at;
-        if (!createdAt) return false;
-        const createdDate = new Date(createdAt);
-        if (Number.isNaN(createdDate.getTime())) return false;
+        const createdDate = getMemberCreatedDate(member);
+        if (!createdDate) return false;
 
         if (cycleStart) {
           return createdDate >= cycleStart && createdDate <= closeDate;
@@ -12891,7 +13205,7 @@ export default function PartySupplyApp() {
         phone: member.phone || member.contact || member.contactNumber || '',
         email: member.email || '',
         contact: member.phone || member.email || member.contact || member.contactNumber || '',
-        time: formatTimeFullAR(member.createdAt || member.created_at),
+        time: formatTimeFullAR(getMemberCreatedDate(member)),
       }));
 
     let shouldSaveReport = true;
@@ -13365,6 +13679,11 @@ export default function PartySupplyApp() {
     e?.preventDefault?.();
     if (await blockIfOfflineReadonly('agregar productos al inventario', { type: "handleAddItem", args: [null, (overrideData || newItem)] })) return;
     const itemData = overrideData || newItem;
+    const expirationError = getProductExpirationDateError(itemData.expiration_date);
+    if (expirationError) {
+      showNotification('warning', 'Fecha inválida', expirationError);
+      return;
+    }
     
     if (itemData.categories.length === 0) {
       showNotification('warning', 'Faltan datos', 'Por favor selecciona al menos una categoría.');
@@ -13386,7 +13705,7 @@ export default function PartySupplyApp() {
         image: itemData.image || '',
         image_thumb: itemData.image_thumb || itemData.imageThumb || '',
         product_type: itemData.product_type || 'quantity',
-        expiration_date: itemData.expiration_date || null
+        expiration_date: normalizeProductExpirationDate(itemData.expiration_date) || null
       };
       
       const { data } = await insertWithSchemaFallback('products', payload, CLOUD_SELECTS.products);
@@ -13422,6 +13741,11 @@ export default function PartySupplyApp() {
     if (await blockIfOfflineReadonly('editar productos', { type: "saveEditProduct", args: [null, (overrideData || editingProduct), queuedReason] })) return;
     const productData = overrideData || editingProduct;
     if (!productData) return;
+    const expirationError = getProductExpirationDateError(productData.expiration_date);
+    if (expirationError) {
+      showNotification('warning', 'Fecha inválida', expirationError);
+      return;
+    }
     
     try {
       const originalProduct = inventory.find(p => p.id === productData.id);
@@ -13470,7 +13794,7 @@ export default function PartySupplyApp() {
         image: nextImage,
         image_thumb: nextImageThumb,
         product_type: productData.product_type || 'quantity',
-        expiration_date: productData.expiration_date || null,
+        expiration_date: normalizeProductExpirationDate(productData.expiration_date) || null,
         is_active: requestedActive,
         supplier_links: nextSupplierLinks,
       };
@@ -13907,7 +14231,8 @@ export default function PartySupplyApp() {
         title: 'Aplicando importacion...',
         text: `Actualizando ${safeRows.length} producto(s).`,
         allowOutsideClick: false,
-        didOpen: () => Swal.showLoading()
+        // didOpen se difiere y puede reabrir un diálogo vacío tras un cierre rápido.
+        willOpen: () => Swal.showLoading()
       });
 
       const batchResult = await runExcelImportBatch(safeRows, async (row) => {
@@ -14235,7 +14560,7 @@ export default function PartySupplyApp() {
         title: 'Deshaciendo cambios...',
         text: `Restaurando ${safeItems.length} producto(s).`,
         allowOutsideClick: false,
-        didOpen: () => Swal.showLoading(),
+        willOpen: () => Swal.showLoading(),
       });
 
       const batchResult = await runExcelImportBatch(safeItems, async (item) => {
@@ -14342,9 +14667,7 @@ export default function PartySupplyApp() {
     }
   };
 
-  const handleSearchInactiveInventoryProducts = async (query = '') => {
-    const search = String(query || '').trim().toLowerCase();
-    const words = search.split(/\s+/).filter(Boolean);
+  const handleSearchInactiveInventoryProducts = async () => {
     if (isLocalDemoMode()) return [];
 
     try {
@@ -14365,16 +14688,11 @@ export default function PartySupplyApp() {
         throw result.error;
       }
 
-      return mapInventoryRecords(result.data || []).filter((product) => {
-        if (words.length === 0) return true;
-        const haystack = `${product.id} ${product.title || ''} ${product.barcode || ''} ${product.category || ''}`.toLowerCase();
-        return words.every((word) => haystack.includes(word));
-      });
+      return mapInventoryRecords(result.data || []);
     } catch (error) {
       const missingColumn = getSchemaMissingColumnName(extractSchemaMissingColumn(error));
       if (missingColumn === 'is_active') return [];
-      console.warn('No se pudieron buscar productos inhabilitados:', error);
-      return [];
+      throw error;
     }
   };
 
@@ -15435,7 +15753,7 @@ export default function PartySupplyApp() {
   const handleBulkSaveMasive = async (bulkData) => {
     if (await blockIfOfflineReadonly('guardar cambios masivos', { type: "handleBulkSaveMasive", args: [bulkData] })) return;
     try {
-      showOfflineAwareActionDialog({ title: 'Guardando masivamente...', text: `Actualizando ${bulkData.length} productos. Por favor espera.`, allowOutsideClick: false, didOpen: () => Swal.showLoading() });
+      showOfflineAwareActionDialog({ title: 'Guardando masivamente...', text: `Actualizando ${bulkData.length} productos. Por favor espera.`, allowOutsideClick: false, willOpen: () => Swal.showLoading() });
       
       const promises = bulkData.map(async (item) => {
         const { product, edits } = item;
@@ -16736,7 +17054,6 @@ export default function PartySupplyApp() {
     }
     const newTotal = getEditedTransactionTotal(updatedItems, editingTransaction.payment);
     setEditingTransaction({ ...editingTransaction, items: updatedItems, total: newTotal });
-    setTransactionSearch('');
   };
 
   const removeTxItem = (itemIndex) => {
@@ -16785,7 +17102,7 @@ export default function PartySupplyApp() {
   // Editar venta. Antes esto estaba bloqueado y la única salida era borrar el
   // pedido, que anula la venta y le saca los puntos al cliente.
   const handleSaveOrderSaleDate = async (originalTx) => {
-    const saleDateChange = getSaleDateChange(parseTxDate(originalTx), editingTransaction.saleDateInput);
+    const saleDateChange = getSaleDateChange(parseRegisterDate(originalTx), editingTransaction.saleDateInput);
     if (saleDateChange.error) {
       showNotification('warning', 'Fecha de la venta', saleDateChange.error);
       return;
@@ -16895,7 +17212,7 @@ export default function PartySupplyApp() {
       return;
     }
 
-    const saleDateChange = getSaleDateChange(parseTxDate(originalTx), queuedTransaction.saleDateInput);
+    const saleDateChange = getSaleDateChange(parseRegisterDate(originalTx), queuedTransaction.saleDateInput);
     if (saleDateChange.error) {
       showNotification('warning', 'Fecha de la venta', saleDateChange.error);
       return;
@@ -16957,7 +17274,9 @@ export default function PartySupplyApp() {
 
       // [Cálculo de puntos]
       let pointsChange = null;
-      let clientObj = queuedTransaction.client || null;
+      const clientObj = isLocalDemoMode() && queuedTransaction.client?.id === 'guest'
+        ? null
+        : queuedTransaction.client || null;
       let cName = null; let cNum = null;
       const getMemberIdFromTx = (tx) => {
         if (tx?.client && typeof tx.client === 'object' && tx.client.id) return tx.client.id;
@@ -17002,7 +17321,7 @@ export default function PartySupplyApp() {
         payment_method: queuedTransaction.payment,
         payment_breakdown: editedPaymentBreakdown || null,
         installments: queuedTransaction.installments || 0,
-        client_id: toOptionalDbId(nextClientId),
+        client_id: isLocalDemoMode() ? nextClientId : toOptionalDbId(nextClientId),
         points_earned: nextPointsEarned,
         points_spent: nextPointsSpent,
         cash_received: safeCashReceived,
@@ -17380,6 +17699,7 @@ export default function PartySupplyApp() {
     ['pending', 'syncing'].includes(realtimeSourceState[source]);
   const dashboardSourceState = {
     transactions: {
+      ready: moduleLoadState.transactions.status === 'loaded',
       loading:
         moduleLoadState.transactions.status === 'loading' ||
         isRealtimeSourceBusy('sales'),
@@ -17392,14 +17712,15 @@ export default function PartySupplyApp() {
       }),
     },
     expenses: {
+      ready: moduleLoadState.expenses.status === 'loaded',
       loading:
-        moduleLoadState.dashboard.status === 'loading' ||
+        moduleLoadState.expenses.status === 'loading' ||
         isRealtimeSourceBusy('expenses'),
       stale: isDashboardSourceStale({
-        status: moduleLoadState.dashboard.status,
-        dirty: moduleLoadState.dashboard.dirty,
-        cloudRefreshFailed: moduleLoadState.dashboard.cloudRefreshFailed,
-        snapshotComplete: dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL,
+        status: moduleLoadState.expenses.status,
+        dirty: moduleLoadState.expenses.dirty,
+        cloudRefreshFailed: moduleLoadState.expenses.cloudRefreshFailed,
+        snapshotComplete: expensesSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL || dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL,
         offline: isOfflineReadOnly,
       }),
     },
@@ -17420,33 +17741,23 @@ export default function PartySupplyApp() {
   };
   const isDashboardProfitSyncing =
     dashboardSourceState.transactions.loading || dashboardSourceState.expenses.loading;
-  const refreshDashboardWidget = async (widgetKey, { filter = 'day' } = {}) => {
-    const full = filter !== 'day';
-
+  const dashboardPeriodLoadersRef = useRef(null);
+  dashboardPeriodLoadersRef.current = { transactions: loadTransactionsCloudData, expenses: loadDashboardExpensesCloudData };
+  const ensureDashboardPeriodSource = useCallback((source, { filter, date, force = false }) => {
+    const day = filter === 'day' ? getDashboardDayReadRange(`${date}T00:00:00`) : null;
+    const options = { requireCloud: true, full: !day, force, day, progressive: Boolean(day) };
+    return dashboardPeriodLoadersRef.current[source](options);
+  }, []);
+  const refreshDashboardWidget = async (widgetKey, period) => {
+    const options = { ...period, force: true };
     if (widgetKey === 'opening') return true;
-    if (widgetKey === 'expenses') {
-      return loadDashboardCloudData({
-        force: true,
-        requireCloud: true,
-        full,
-        includeTransactions: false,
-      });
-    }
-    if (widgetKey === 'net') {
-      return loadDashboardCloudData({
-        force: true,
-        requireCloud: true,
-        full,
-        includeTransactions: true,
-      });
-    }
-
-    return loadTransactionsCloudData({
-      force: true,
-      requireCloud: true,
-      full,
-      progressive: !full,
-    });
+    if (widgetKey === 'expenses') return ensureDashboardPeriodSource('expenses', options);
+    if (widgetKey !== 'net') return ensureDashboardPeriodSource('transactions', options);
+    const results = await Promise.all([
+      ensureDashboardPeriodSource('transactions', options),
+      ensureDashboardPeriodSource('expenses', options),
+    ]);
+    return results.every(Boolean);
   };
   const isMetricsProfitSyncing =
     isProfitBaseDataPending ||
@@ -17609,6 +17920,7 @@ export default function PartySupplyApp() {
       handleCreateBudget,
       handleUpdateBudget,
       handleDeleteBudget,
+      handleCreateProductDeposit,
       handleConvertBudgetToOrder,
       handleUpdateOrder,
       handleUpdateOrderDeposit,
@@ -17652,7 +17964,7 @@ export default function PartySupplyApp() {
         });
         if (result.status === 'applied') {
           void addLog('Acción sin conexión confirmada', { offlineActionId: result.id, action: result.label, savedAt: result.createdAt, originalActor: result.actor, confirmedBy: getActorContext() }, result.summary).catch((error) => console.warn('La acción fue aplicada; falta guardar su confirmación en el registro:', error));
-          ['core', 'transactions', 'dashboard', 'history', 'orders', 'reports', 'metrics'].forEach((moduleKey) => setModuleState(moduleKey, { dirty: true }));
+          ['core', 'transactions', 'dashboard', 'expenses', 'history', 'orders', 'reports', 'metrics'].forEach((moduleKey) => setModuleState(moduleKey, { dirty: true }));
           // Refresh failure cannot turn a confirmed write back into a retry.
           void loadModuleForTab(activeTabRef.current, { force: true }).catch((error) => console.warn('El cambio fue aplicado; falta actualizar la vista:', error));
         }
@@ -17699,6 +18011,7 @@ export default function PartySupplyApp() {
       moduleLoadState.core.status === 'loading' ||
       moduleLoadState.transactions.status === 'loading' ||
       moduleLoadState.dashboard.status === 'loading' ||
+      moduleLoadState.expenses.status === 'loading' ||
       moduleLoadState.history.status === 'loading' ||
       moduleLoadState.orders.status === 'loading' ||
       moduleLoadState.reports.status === 'loading' ||
@@ -18275,13 +18588,38 @@ export default function PartySupplyApp() {
                 </div>
               </div>
             ) : (
-              <Suspense fallback={<TabLoadingFallback />}>
+              <>
+            {/* Montar siempre primero este panel cuando se visita. Insertar otras
+                vistas por delante invalida el estilo de miles de opciones de filtro. */}
+            {canViewMetrics && (
+              <PersistentTabPanel tab="metrics" activeTab={activeTab} className="h-full min-h-0">
+                <MetricsView
+                  transactions={transactions}
+                  expenses={expenses}
+                  pastClosures={pastClosures}
+                  inventory={inventory}
+                  members={members}
+                  budgets={budgets}
+                  orders={orders}
+                  dailyLogs={dailyLogs}
+                  currentUser={currentUser}
+                  userCatalog={userCatalog}
+                  isLoading={isMetricsModuleLoading && transactions.length === 0 && expenses.length === 0 && pastClosures.length === 0}
+                  isHistoryLoading={isMetricsModuleLoading}
+                  isProfitSyncing={isMetricsProfitSyncing}
+                  emptyStateMessage={metricsOfflineEmptyMessage}
+                  onRefresh={async () => {
+                    await loadCoreCloudData({ force: false });
+                    return loadMetricsCloudData({ force: true, includeTransactions: true, full: true });
+                  }}
+                  isActive={activeTab === 'metrics'}
+                />
+              </PersistentTabPanel>
+            )}
             {canViewDashboard && (
               <PersistentTabPanel tab="dashboard" activeTab={activeTab} className="h-full min-h-0">
                 <DashboardView 
                   openingBalance={openingBalance} 
-                  totalSales={totalSales} 
-                  salesCount={salesCount}
                   currentUser={currentUser}
                   setTempOpeningBalance={setTempOpeningBalance}
                   setIsOpeningBalanceModalOpen={setIsOpeningBalanceModalOpen}
@@ -18289,12 +18627,14 @@ export default function PartySupplyApp() {
                   dailyLogs={dailyLogs}
                   inventory={inventory}
                   expenses={expenses}
+                  members={members}
                   isLoading={isDashboardModuleLoading && transactions.length === 0 && dailyLogs.length === 0}
                   isProfitSyncing={isDashboardProfitSyncing}
                   sourceState={dashboardSourceState}
                   periodCoverage={{
+                    day: dashboardDayCoverageRef.current,
                     transactions: transactionSnapshotScopeRef.current === TRANSACTION_SNAPSHOT_SCOPE_FULL,
-                    expenses: dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL,
+                    expenses: expensesSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL || dashboardSnapshotScopeRef.current === DASHBOARD_SNAPSHOT_SCOPE_FULL,
                   }}
                   emptyStateMessage={dashboardOfflineEmptyMessage}
                   onOpenExpenseModal={() => {
@@ -18311,6 +18651,10 @@ export default function PartySupplyApp() {
                       navigateToHistoryFromDashboard(payload);
                       return;
                     }
+                    if (tab === 'clients') {
+                      navigateToClientsFromDashboard(payload);
+                      return;
+                    }
                     setActiveTab(tab);
                   }}
                   onViewTransaction={(tx) => setDetailsModalTx(tx)}
@@ -18319,11 +18663,14 @@ export default function PartySupplyApp() {
                     setIsExpenseModalOpen(true);
                   }}
                   onRefreshWidget={refreshDashboardWidget}
+                  onEnsurePeriodSource={!isOfflineReadOnly && !isBrowserOffline()
+                    ? ensureDashboardPeriodSource
+                    : undefined}
                 />
               </PersistentTabPanel>
             )}
-            {canAccessTab(currentUser, 'inventory') && <PersistentTabPanel tab="inventory" activeTab={activeTab} className="h-full min-h-0"><InventoryView inventory={inventory} categories={categories} currentUser={currentUser} inventoryViewMode={inventoryViewMode} setInventoryViewMode={setInventoryViewMode} gridColumns={inventoryGridColumns} setGridColumns={setInventoryGridColumns} inventorySearch={inventorySearch} setInventorySearch={setInventorySearch} inventoryCategoryFilter={inventoryCategoryFilter} setInventoryCategoryFilter={setInventoryCategoryFilter} setIsModalOpen={setIsModalOpen} setEditingProduct={handleEditProductRequest} handleDeleteProduct={handleDeleteProductRequest} setSelectedImage={setSelectedImage} setIsImageModalOpen={setIsImageModalOpen} closeDetailsToken={inventoryPanelCloseToken} navigationRequest={inventoryNavigationRequest} onProductDetailRequest={handleProductDetailRequest} onSearchInactiveProducts={handleSearchInactiveInventoryProducts} /></PersistentTabPanel>}
-            <PersistentTabPanel tab="pos" activeTab={activeTab} className="h-full min-h-0">{isRegisterClosed && !pendingPosCheckout ? (<div className="h-full flex flex-col items-center justify-center text-slate-400"><Lock size={64} className="mb-4 text-slate-300" /><h3 className="text-xl font-bold text-slate-600">Caja Cerrada</h3>{canManageRegister ? (<><p className="mb-6">Debes abrir la caja para realizar ventas.</p><button onClick={toggleRegisterStatus} className="bg-green-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-green-700">Abrir Caja</button></>) : (<p className="mb-6 text-center">Necesitas permiso para abrir la caja y realizar ventas.</p>)}</div>) : (<POSView key={activePosCartId} inventory={inventory} categories={categories} addToCart={addToCart} cart={cart} cartTabs={posCartTabs} activeCartId={activePosCartId} onAddCart={handleAddPosCart} onSelectCart={handleSelectPosCart} onCloseCart={handleClosePosCart} removeFromCart={removeFromCart} updateCartItemQty={updateCartItemQty} selectedPayment={selectedPayment} setSelectedPayment={setSelectedPayment} installments={installments} setInstallments={setInstallments} calculateTotal={calculateTotal} handleCheckout={handleCheckout} posSearch={posSearch} setPosSearch={setPosSearch} selectedCategory={posSelectedCategory} setSelectedCategory={setPosSelectedCategory} posViewMode={posViewMode} setPosViewMode={setPosViewMode} gridColumns={posGridColumns} setGridColumns={setPosGridColumns} selectedClient={posSelectedClient} setSelectedClient={setPosSelectedClient} selectedUserId={posSelectedUserId} setSelectedUserId={setPosSelectedUserId} checkoutDraft={activePosCart.checkoutDraft} onCheckoutDraftChange={setPosCheckoutDraft} pendingCheckout={pendingPosCheckout} onOpenClientModal={() => setIsClientModalOpen(true)} onOpenRedemptionModal={() => setIsRedemptionModalOpen(true)} onUpdateClient={handleUpdateMemberWithLog} offers={offers} currentUser={currentUser} userCatalog={userCatalog} />)}</PersistentTabPanel>
+            {canAccessTab(currentUser, 'inventory') && <PersistentTabPanel tab="inventory" activeTab={activeTab} className="h-full min-h-0"><InventoryView inventory={inventory} categories={categories} currentUser={currentUser} inventoryViewMode={inventoryViewMode} setInventoryViewMode={setInventoryViewMode} gridColumns={inventoryGridColumns} setGridColumns={setInventoryGridColumns} searchStore={inventoryQuery} inventoryCategoryFilter={inventoryCategoryFilter} setInventoryCategoryFilter={setInventoryCategoryFilter} setIsModalOpen={setIsModalOpen} setEditingProduct={handleEditProductRequest} handleDeleteProduct={handleDeleteProductRequest} setSelectedImage={setSelectedImage} setIsImageModalOpen={setIsImageModalOpen} closeDetailsToken={inventoryPanelCloseToken} navigationRequest={inventoryNavigationRequest} onProductDetailRequest={handleProductDetailRequest} onSearchInactiveProducts={handleSearchInactiveInventoryProducts} /></PersistentTabPanel>}
+            <PersistentTabPanel tab="pos" activeTab={activeTab} className="h-full min-h-0">{isRegisterClosed && !pendingPosCheckout ? (<div className="h-full flex flex-col items-center justify-center text-slate-400"><Lock size={64} className="mb-4 text-slate-300" /><h3 className="text-xl font-bold text-slate-600">Caja Cerrada</h3>{canManageRegister ? (<><p className="mb-6">Debes abrir la caja para realizar ventas.</p><button onClick={toggleRegisterStatus} className="bg-green-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-green-700">Abrir Caja</button></>) : (<p className="mb-6 text-center">Necesitas permiso para abrir la caja y realizar ventas.</p>)}</div>) : (<POSView key={activePosCartId} inventory={inventory} categories={categories} addToCart={addToCart} cart={cart} cartTabs={posCartTabs} activeCartId={activePosCartId} onAddCart={handleAddPosCart} onSelectCart={handleSelectPosCart} onCloseCart={handleClosePosCart} removeFromCart={removeFromCart} updateCartItemQty={updateCartItemQty} selectedPayment={selectedPayment} setSelectedPayment={setSelectedPayment} installments={installments} setInstallments={setInstallments} calculateTotal={calculateTotal} handleCheckout={handleCheckout} searchStore={posQuery} selectedCategory={posSelectedCategory} setSelectedCategory={setPosSelectedCategory} posViewMode={posViewMode} setPosViewMode={setPosViewMode} gridColumns={posGridColumns} setGridColumns={setPosGridColumns} selectedClient={posSelectedClient} setSelectedClient={setPosSelectedClient} selectedUserId={posSelectedUserId} setSelectedUserId={setPosSelectedUserId} checkoutDraft={activePosCart.checkoutDraft} onCheckoutDraftChange={setPosCheckoutDraft} pendingCheckout={pendingPosCheckout} onOpenClientModal={() => setIsClientModalOpen(true)} onOpenRedemptionModal={() => setIsRedemptionModalOpen(true)} onUpdateClient={handleUpdateMemberWithLog} offers={offers} currentUser={currentUser} userCatalog={userCatalog} />)}</PersistentTabPanel>
             {canViewWhatsApp && (
               <PersistentTabPanel tab="whatsapp" activeTab={activeTab} className="h-full min-h-0">
                 <WhatsAppInboxView
@@ -18338,7 +18685,7 @@ export default function PartySupplyApp() {
                 />
               </PersistentTabPanel>
             )}
-            <PersistentTabPanel tab="clients" activeTab={activeTab} className="h-full min-h-0"><ClientsView members={members} addMember={handleAddMemberWithLog} updateMember={handleUpdateMemberWithLog} deleteMember={handleDeleteMemberWithLog} currentUser={currentUser} userCatalog={userCatalog} onViewTicket={handleViewTicket} onEditTransaction={handleEditTransactionRequest} onDeleteTransaction={handleDeleteTransaction} transactions={transactions} dailyLogs={dailyLogs} checkExpirations={handleCheckMemberPointExpirations} /></PersistentTabPanel>
+            <PersistentTabPanel tab="clients" activeTab={activeTab} className="h-full min-h-0"><ClientsView members={members} navigationRequest={clientsNavigationRequest} addMember={handleAddMemberWithLog} updateMember={handleUpdateMemberWithLog} deleteMember={handleDeleteMemberWithLog} currentUser={currentUser} userCatalog={userCatalog} onViewTicket={handleViewTicket} onEditTransaction={handleEditTransactionRequest} onDeleteTransaction={handleDeleteTransaction} transactions={transactions} dailyLogs={dailyLogs} checkExpirations={handleCheckMemberPointExpirations} /></PersistentTabPanel>
             {canViewAgenda && (
               <PersistentTabPanel tab="agenda" activeTab={activeTab} className="h-full min-h-0">
                 <AgendaView
@@ -18352,7 +18699,7 @@ export default function PartySupplyApp() {
                 />
               </PersistentTabPanel>
             )}
-            <PersistentTabPanel tab="orders" activeTab={activeTab} className="h-full min-h-0"><OrdersView budgets={budgets} orders={orders} members={members} inventory={inventory} categories={categories} offers={offers} currentUser={currentUser} userCatalog={userCatalog} isLoading={isOrdersModuleLoading && budgets.length === 0 && orders.length === 0} emptyStateMessage={ordersOfflineEmptyMessage} onCreateBudget={handleCreateBudget} onUpdateBudget={handleUpdateBudget} onUpdateOrder={handleUpdateOrder} onUpdateOrderDeposit={handleUpdateOrderDeposit} onDeleteBudget={handleDeleteBudget} onDeleteOrder={handleDeleteOrder} onConvertBudgetToOrder={handleConvertBudgetToOrder} onRegisterOrderPayment={handleRegisterOrderPayment} onCancelOrder={handleCancelOrder} onMarkOrderRetired={handleMarkOrderRetired} onPrintRecord={handlePrintOrderRecord} /></PersistentTabPanel>
+            <PersistentTabPanel tab="orders" activeTab={activeTab} className="h-full min-h-0"><OrdersView budgets={budgets} orders={orders} members={members} inventory={inventory} categories={categories} offers={offers} currentUser={currentUser} userCatalog={userCatalog} isLoading={isOrdersModuleLoading && budgets.length === 0 && orders.length === 0} emptyStateMessage={ordersOfflineEmptyMessage} onCreateBudget={handleCreateBudget} onCreateProductDeposit={handleCreateProductDeposit} onUpdateBudget={handleUpdateBudget} onUpdateOrder={handleUpdateOrder} onUpdateOrderDeposit={handleUpdateOrderDeposit} onDeleteBudget={handleDeleteBudget} onDeleteOrder={handleDeleteOrder} onConvertBudgetToOrder={handleConvertBudgetToOrder} onRegisterOrderPayment={handleRegisterOrderPayment} onCancelOrder={handleCancelOrder} onMarkOrderRetired={handleMarkOrderRetired} onPrintRecord={handlePrintOrderRecord} /></PersistentTabPanel>
             <PersistentTabPanel tab="history" activeTab={activeTab} className="h-full min-h-0">
               <HistoryView
                 transactions={transactions}
@@ -18368,6 +18715,8 @@ export default function PartySupplyApp() {
                 onViewTicket={handleViewTicket}
                 onDeleteTransaction={handleDeleteTransaction}
                 onEditTransaction={handleEditTransactionRequest}
+                onOpenSaleDocumentation={openSaleDocumentation}
+                documentationRevision={documentationRevision}
                 onRestoreTransaction={handleRestoreTransaction}
                 onOpenExpenseModal={() => {
                   setExpenseToEdit(null);
@@ -18385,8 +18734,7 @@ export default function PartySupplyApp() {
                 enableCloudFeed={!isLocalDemoMode() && !isOfflineReadOnly}
               />
             </PersistentTabPanel>
-            {canViewReports && (<PersistentTabPanel tab="reports" activeTab={activeTab} className="h-full min-h-0"><ReportsHistoryView pastClosures={pastClosures} members={members} isLoading={isReportsModuleLoading && pastClosures.length === 0} emptyStateMessage={reportsOfflineEmptyMessage} onLoadReportDetail={fetchCashClosureDetailById} /></PersistentTabPanel>)}
-            {canViewMetrics && (<PersistentTabPanel tab="metrics" activeTab={activeTab} className="h-full min-h-0"><MetricsView transactions={transactions} expenses={expenses} pastClosures={pastClosures} inventory={inventory} members={members} budgets={budgets} orders={orders} dailyLogs={dailyLogs} currentUser={currentUser} userCatalog={userCatalog} isLoading={isMetricsModuleLoading && transactions.length === 0 && expenses.length === 0 && pastClosures.length === 0} isHistoryLoading={isMetricsModuleLoading} isProfitSyncing={isMetricsProfitSyncing} emptyStateMessage={metricsOfflineEmptyMessage} onRefresh={async () => { await loadCoreCloudData({ force: false }); return loadMetricsCloudData({ force: true, includeTransactions: true, full: true }); }} isActive={activeTab === 'metrics'} /></PersistentTabPanel>)}
+            {canViewReports && (<PersistentTabPanel tab="reports" activeTab={activeTab} className="h-full min-h-0"><ReportsHistoryView isActive={activeTab === 'reports'} pastClosures={pastClosures} members={members} isLoading={isReportsModuleLoading && pastClosures.length === 0} emptyStateMessage={reportsOfflineEmptyMessage} onLoadReportDetail={fetchCashClosureDetailById} /></PersistentTabPanel>)}
             {canViewLogs && (<PersistentTabPanel tab="logs" activeTab={activeTab} className="h-full min-h-0"><LogsView initialLogs={dailyLogs} onUpdateLogNote={handleUpdateLogNote} onReprintPdf={handleReprintPdf} userCatalog={userCatalog} inventory={inventory} isActive={activeTab === 'logs'} /></PersistentTabPanel>)}
             {canViewSessions && (<PersistentTabPanel tab="sessions" activeTab={activeTab} className="h-full min-h-0"><SessionsView initialLogs={dailyLogs} currentSessionMeta={currentSessionMeta} userCatalog={userCatalog} /></PersistentTabPanel>)}
             <PersistentTabPanel tab="ticket-test" activeTab={activeTab} className="h-full min-h-0">
@@ -18481,7 +18829,7 @@ export default function PartySupplyApp() {
                 <AiImageStudioView currentUser={currentUser} />
               </PersistentTabPanel>
             )}
-              </Suspense>
+              </>
             )}
           </main>
         </div>
@@ -18512,10 +18860,11 @@ export default function PartySupplyApp() {
           {isClosingTimeModalOpen && <ClosingTimeModal isOpen onClose={() => setIsClosingTimeModalOpen(false)} closingTime={closingTime} setClosingTime={setClosingTime} onSave={handleSaveClosingTime} />}
           {isModalOpen && <AddProductModal isOpen onClose={() => { setIsModalOpen(false); }} newItem={newItem} setNewItem={setNewItem} categories={categories} onImageUpload={handleImageUpload} onAdd={handleAddItem} inventory={inventory} onDuplicateBarcode={handleDuplicateBarcodeDetected} isUploadingImage={isUploadingImage} />}
           {editingProduct && <EditProductModal product={editingProduct} onClose={() => setEditingProduct(null)} setEditingProduct={setEditingProduct} categories={categories} onImageUpload={handleImageUpload} editReason={editReason} setEditReason={setEditReason} onSave={saveEditProduct} inventory={inventory} onDuplicateBarcode={handleDuplicateBarcodeDetected} isUploadingImage={isUploadingImage} onDuplicate={handleDuplicateProduct} onDeleteProduct={(product) => { setEditingProduct(null); handleDeleteProductRequest(product); }} onRetireDeletedProduct={handleRetireDeletedProduct} currentUser={currentUser} />}
-          {editingTransaction && <EditTransactionModal transaction={editingTransaction} onClose={() => setEditingTransaction(null)} inventory={inventory} members={members} offers={offers} setEditingTransaction={setEditingTransaction} transactionSearch={transactionSearch} setTransactionSearch={setTransactionSearch} addTxItem={addTxItem} removeTxItem={removeTxItem} setTxItemQty={setTxItemQty} handlePaymentChange={handleEditTxPaymentChange} editReason={editReason} setEditReason={setEditReason} onSave={handleSaveEditedTransaction} canChangeSaleDate={canManageRegister} registerOpenedAt={isRegisterClosed ? null : registerOpenedAt} />}
+          {editingTransaction && <EditTransactionModal transaction={editingTransaction} onClose={() => setEditingTransaction(null)} inventory={inventory} members={members} offers={offers} setEditingTransaction={setEditingTransaction} onTestSearchChange={setIsTestTransactionSearch} addTxItem={addTxItem} removeTxItem={removeTxItem} setTxItemQty={setTxItemQty} handlePaymentChange={handleEditTxPaymentChange} editReason={editReason} setEditReason={setEditReason} onSave={handleSaveEditedTransaction} canChangeSaleDate={canManageRegister} registerOpenedAt={isRegisterClosed ? null : registerOpenedAt}
+            onOpenSaleDocumentation={openSaleDocumentation} documentationOpen={Boolean(documentationTx)} />}
           {isImageModalOpen && <ImageModal isOpen image={selectedImage} onClose={() => setIsImageModalOpen(false)} />}
           {transactionToRefund && <RefundModal transaction={transactionToRefund} onClose={() => { setTransactionToRefund(null); setRefundReason(''); }} refundReason={refundReason} setRefundReason={setRefundReason} onConfirm={handleConfirmRefund} />}
-          {isClosingCashModalOpen && <CloseCashModal isOpen onClose={() => setIsClosingCashModalOpen(false)} salesCount={cycleSalesCount} totalSales={cycleTotalSales} totalExpenses={cycleTotalExpenses} cashExpenses={cycleCashExpenses} cashSales={cycleCashSales} paymentMethodsSummary={cyclePaymentMethodsSummary} openingBalance={openingBalance} onConfirm={handleConfirmCloseCash} />}
+          {isClosingCashModalOpen && <CloseCashModal isOpen onClose={() => setIsClosingCashModalOpen(false)} {...registerPreview} openingBalance={openingBalance} onConfirm={handleConfirmCloseCash} />}
           {saleSuccessModal && (
             <SaleSuccessModal
               transaction={saleSuccessModal}
@@ -18568,6 +18917,7 @@ export default function PartySupplyApp() {
           {detailsModalTx && (
             <TransactionDetailModal
               transaction={detailsModalTx}
+              onOpenSaleDocumentation={openSaleDocumentation}
               onClose={() => setDetailsModalTx(null)}
               currentUser={currentUser}
               userCatalog={userCatalog}
@@ -18584,6 +18934,25 @@ export default function PartySupplyApp() {
             />
           )}
         </Suspense>
+        {documentedSaleId && openSaleDocumentation && !documentationTx && (
+          <p className="sale-docs-saved" role="status">Notas y adjuntos guardados · Venta #{String(documentedSaleId).padStart(6, '0')}</p>
+        )}
+        {documentationTx && openSaleDocumentation && (
+          <Suspense fallback={null}>
+            <SaleDocumentationDialog
+              key={documentationTx.id}
+              transaction={documentationTx}
+              currentUser={currentUser}
+              offline={isOfflineReadOnly}
+              ensureSession={requireSecureSessionForCloudWrite}
+              onClose={() => setDocumentationTx(null)}
+              onSaved={() => {
+                setDocumentedSaleId(documentationTx.id);
+                setDocumentationRevision(value => value + 1);
+              }}
+            />
+          </Suspense>
+        )}
       </div>
     </>
   );

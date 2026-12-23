@@ -1,15 +1,23 @@
 import { useMemo } from 'react';
-import { formatCurrency, formatNumber, isTestRecord, isVentaLog } from '../utils/helpers';
+import useCalendarDay from './useCalendarDay';
+import { formatCurrency, formatNumber, isTestRecord } from '../utils/helpers';
 import { getPaymentMethodLabel, normalizePaymentBreakdown } from '../utils/paymentBreakdown';
 import { getExpensePaymentTotals } from '../utils/expensePayments';
+import { getCashClosureDate } from '../utils/cashClosureDates';
+import { getOrderCreatedDate } from '../utils/orderDates';
+import { formatMemberCreatedDate, getMemberCreatedDate } from '../utils/memberDates';
+import { getProductExpirationInfo } from '../utils/productExpirationDates';
 import {
+  buildInventoryLookups,
   buildSalesDataset,
   getCostBasisStatus,
   getItemCategories,
   getItemCostInfo,
   getItemProductType,
   getMetricProductKey,
+  getRecordDate,
   getTransactionDate,
+  mergeTransactionsWithLogSales,
   parseMetricDate,
 } from '../utils/salesMetricsCore';
 import {
@@ -24,10 +32,12 @@ import {
   LOW_STOCK_UNITS,
 } from '../utils/metricQuantities';
 import { buildBusinessResult } from '../utils/expenseTypes';
-import { buildStockInsights, getRangeDays } from '../utils/stockInsights';
+import { buildStockInsights, getActiveStockProducts, getRangeDays } from '../utils/stockInsights';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOW_MARGIN_RATE = 20;
+const EMPTY_ROWS = [];
+const EMPTY_FILTERS = {};
 
 const toNumber = (value) => Number(value) || 0;
 
@@ -47,12 +57,14 @@ const parseAnyDate = parseMetricDate;
 
 const formatDateKey = (date) => {
   if (!date) return 'sin-fecha';
-  const d = startOfDay(date);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 };
 
-const formatShortDate = (date) =>
-  date ? date.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' }) : '--/--';
+// Reutilizar los formatos locales al agrupar todo el historial por día.
+const shortDateFormat = new Intl.DateTimeFormat('es-AR', { day: '2-digit', month: '2-digit' });
+const weekdayFormat = new Intl.DateTimeFormat('es-AR', { weekday: 'short' });
+const clientDateFormat = new Intl.DateTimeFormat('es-AR');
+const formatShortDate = (date) => date ? shortDateFormat.format(date) : '--/--';
 
 const getHourKey = (date) => String(date ? date.getHours() : 0).padStart(2, '0');
 
@@ -72,16 +84,17 @@ const normalizeText = (value) =>
     .trim()
     .toLowerCase();
 
-const makeRange = (filters = {}) => {
-  const now = new Date();
+const makeRange = (filters, now) => {
   const todayStart = startOfDay(now);
   const todayEnd = endOfDay(now);
 
   if (filters.preset === 'all') return { start: null, end: null, label: 'Todo el historial' };
 
   if (filters.preset === 'custom') {
-    const start = filters.startDate ? startOfDay(new Date(`${filters.startDate}T00:00:00`)) : null;
-    const end = filters.endDate ? endOfDay(new Date(`${filters.endDate}T00:00:00`)) : todayEnd;
+    const startDate = parseAnyDate(filters.startDate);
+    const endDate = parseAnyDate(filters.endDate);
+    const start = startDate ? startOfDay(startDate) : null;
+    const end = endDate ? endOfDay(endDate) : todayEnd;
     return {
       start: start && !Number.isNaN(start.getTime()) ? start : null,
       end: end && !Number.isNaN(end.getTime()) ? end : todayEnd,
@@ -120,18 +133,6 @@ const isInRange = (date, range) => {
   if (range.end && date > range.end) return false;
   return true;
 };
-
-const getRecordDate = (record) =>
-  parseAnyDate(
-    record?.metricDate ||
-      record?.expenseDate ||
-      record?.expense_date ||
-      record?.createdAt ||
-      record?.created_at ||
-      record?.date ||
-      record?.pickupDate ||
-      record?.pickup_date,
-  );
 
 const getClientName = (tx) => {
   if (!tx?.client) return 'Consumidor Final';
@@ -186,17 +187,6 @@ const shouldSkipCostItem = (item = {}) =>
 const getProductId = (item = {}) => item.productId || item.product_id || item.id || null;
 
 const getItemQty = (item = {}) => toNumber(item.qty ?? item.quantity ?? 0);
-
-const buildInventoryLookups = (inventory = []) => {
-  const byId = new Map();
-  const byTitle = new Map();
-  inventory.forEach((product) => {
-    if (product?.id !== undefined && product?.id !== null) byId.set(String(product.id), product);
-    const title = normalizeText(product?.title);
-    if (title) byTitle.set(title, product);
-  });
-  return { byId, byTitle };
-};
 
 const getLiveProduct = (item, lookups) => {
   if (isTemporaryCustomItem(item)) return null;
@@ -285,68 +275,29 @@ const calculateChange = (current, previous) => {
 const sortBy = (items, key, limit = 12) =>
   [...items].sort((a, b) => toNumber(b[key]) - toNumber(a[key])).slice(0, limit);
 
-const getSaleStatus = (tx = {}) => String(tx.status || 'completed').toLowerCase();
+const byLabel = (a, b) => a.label.localeCompare(b.label);
+const sortedOptions = map => Array.from(map, ([value, label]) => ({ value, label })).sort(byLabel);
 
-const mergeTransactionsWithLogSales = (transactions = [], dailyLogs = []) => {
-  const merged = Array.isArray(transactions) ? [...transactions] : [];
-  const knownTransactionIds = new Set(
-    merged
-      .map((tx) => tx?.id)
-      .filter((id) => id !== undefined && id !== null)
-      .map((id) => String(id)),
-  );
-
-  (Array.isArray(dailyLogs) ? dailyLogs : []).forEach((log) => {
-    if (!isVentaLog(log) || !log?.details || typeof log.details !== 'object') return;
-
-    const details = log.details;
-    const transactionId = details.transactionId ?? details.transaction_id ?? details.id ?? null;
-    if (transactionId !== null && transactionId !== undefined && knownTransactionIds.has(String(transactionId))) return;
-
-    const id = transactionId ?? `log_${log.id}`;
-    if (id !== undefined && id !== null) knownTransactionIds.add(String(id));
-
-    merged.push({
-      id,
-      source: 'log',
-      date: log.date || log.createdAt || log.created_at,
-      time: log.timestamp || log.time || '00:00',
-      createdAt: log.createdAt || log.created_at || null,
-      total: toNumber(details.total),
-      payment: details.payment || details.paymentMethod || 'Efectivo',
-      paymentBreakdown: details.paymentBreakdown || null,
-      installments: details.installments || 0,
-      cashReceived: details.cashReceived || 0,
-      cashChange: details.cashChange || 0,
-      client: details.client,
-      items: Array.isArray(details.items) ? details.items : [],
-      stockChanges: Array.isArray(details.stockChanges) ? details.stockChanges : [],
-      user: details.user || log.user,
-      userId: details.userId || details.user_id || log.userId || log.user_id,
-      status: details.status || 'completed',
-      isTest: Boolean(log.isTest || details.isTest || isTestRecord(log)),
-    });
-  });
-
-  return merged;
-};
-
-const makeFilterOptions = ({ transactions, inventory, members, orders, budgets }) => {
+// Ventas e inventario establecen el catálogo. Un nuevo socio o pedido solo
+// modifica los nombres disponibles en los selectores de personas.
+function* makeCatalogOptions({ transactions, inventory, lookups }) {
+  let count = 0;
   const users = new Map();
   const payments = new Map();
   const clients = new Map();
   const products = new Map();
   const categories = new Map();
-  const lookups = buildInventoryLookups(inventory);
   const upsertProductOption = (key, label, product = null, item = null) => {
+    const itemCategories = getItemCategories(item || {}, product);
+    itemCategories.forEach(category => categories.set(category, category));
     if (!key) return;
     const current = products.get(key) || { label: label || 'Producto', categories: new Set(), types: new Set() };
-    getItemCategories(item || {}, product).forEach((category) => current.categories.add(category));
+    itemCategories.forEach(category => current.categories.add(category));
     current.types.add(getItemProductType(item || {}, product));
     products.set(key, current);
   };
 
-  transactions.forEach((tx) => {
+  for (const tx of transactions) {
     users.set(getUserKey(tx), getUserLabel(tx));
     normalizePaymentBreakdown(tx.paymentBreakdown, tx.payment, tx.installments, tx.cashReceived, tx.cashChange, tx.total)
       .forEach((line) => payments.set(line.method, getPaymentMethodLabel(line.method)));
@@ -356,73 +307,70 @@ const makeFilterOptions = ({ transactions, inventory, members, orders, budgets }
       const product = getLiveProduct(item, lookups);
       const productKey = getMetricProductKey(item, product);
       upsertProductOption(productKey, item.title || item.product_title || product?.title || 'Producto', product, item);
-      getItemCategories(item, product).forEach((category) => categories.set(category, category));
     });
-  });
+    if (++count % 64 === 0) yield;
+  }
 
-  inventory.forEach((product) => {
+  for (const product of inventory) {
     const productKey = product.id !== undefined && product.id !== null ? String(product.id) : normalizeText(product.title);
     upsertProductOption(productKey, product.title || 'Producto', product, {});
-    getItemCategories({}, product).forEach((category) => categories.set(category, category));
-  });
+    if (++count % 64 === 0) yield;
+  }
 
-  [...orders, ...budgets].forEach((record) => {
+  const productOptions = [];
+  for (const [value, option] of products) {
+    productOptions.push({
+      value, label: option.label, categories: [...option.categories], types: [...option.types],
+    });
+    if (++count % 64 === 0) yield;
+  }
+  return {
+    users, clients, payments: sortedOptions(payments),
+    products: productOptions.sort(byLabel), categories: sortedOptions(categories),
+  };
+}
+
+function* makeFilterOptions({ catalog, members, orders, budgets }) {
+  while (catalog.prepareBatch()) yield;
+  const base = catalog.value;
+  // Cada versión conserva sus mapas originales, incluso al quitar un registro.
+  const users = new Map(base.users);
+  const clients = new Map(base.clients);
+  let count = 0;
+  for (const record of [...orders, ...budgets]) {
     if (record.user || record.userId) users.set(getUserKey(record), getUserLabel(record));
-  });
-
-  members.forEach((member) => {
+    if (++count % 64 === 0) yield;
+  }
+  for (const member of members) {
     const key = `${normalizeText(member.name)}|${member.memberNumber || ''}`;
     clients.set(key, member.name || 'Socio');
-  });
-
+    if (++count % 64 === 0) yield;
+  }
+  const clientOptions = sortedOptions(clients);
+  yield;
   return {
-    users: [...users.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
-    payments: [...payments.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
-    clients: [...clients.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
-    products: [...products.entries()]
-      .map(([value, option]) => ({
-        value,
-        label: option.label,
-        categories: [...option.categories],
-        types: [...option.types],
-      }))
-      .sort((a, b) => a.label.localeCompare(b.label)),
-    categories: [...categories.entries()].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)),
+    users: sortedOptions(users), payments: base.payments,
+    clients: clientOptions, products: base.products, categories: base.categories,
+  };
+}
+
+// Abrir los filtros de inmediato completa el trabajo iniciado en tiempo libre.
+const prepareOptions = (batches) => {
+  let options;
+  const prepareBatch = () => {
+    if (options) return false;
+    const step = batches.next();
+    if (step.done) options = step.value;
+    return !step.done;
+  };
+  return {
+    prepareBatch,
+    get value() {
+      while (!options) prepareBatch();
+      return options;
+    },
   };
 };
-
-const _filterTransactions = ({ transactions, range, filters, lookups }) =>
-  transactions
-    .map((tx) => ({ ...tx, metricDate: getTransactionDate(tx) }))
-    .filter((tx) => {
-      if (!isInRange(tx.metricDate, range)) return false;
-      if (!filters.includeTest && (tx.isTest || isTestRecord(tx))) return false;
-      const status = getSaleStatus(tx);
-      if (!filters.includeVoided && ['voided', 'deleted'].includes(status)) return false;
-      if (filters.status !== 'all') {
-        if (filters.status === 'restored' && !tx.isRestored) return false;
-        if (filters.status !== 'restored' && status !== filters.status) return false;
-      }
-      if (filters.user && getUserKey(tx) !== filters.user) return false;
-      if (filters.payment) {
-        const hasPayment = normalizePaymentBreakdown(tx.paymentBreakdown, tx.payment, tx.installments, tx.cashReceived, tx.cashChange, tx.total)
-          .some((line) => line.method === filters.payment);
-        if (!hasPayment) return false;
-      }
-      if (filters.client && getClientKey(tx) !== filters.client) return false;
-      if (filters.product || filters.category || filters.productType !== 'all') {
-        const hasItem = (tx.items || []).some((item) => {
-          const product = getLiveProduct(item, lookups);
-          const productKey = getMetricProductKey(item, product);
-          const matchesProduct = !filters.product || productKey === filters.product;
-          const matchesCategory = !filters.category || getItemCategories(item, product).includes(filters.category);
-          const matchesType = filters.productType === 'all' || getItemProductType(item, product) === filters.productType;
-          return matchesProduct && matchesCategory && matchesType;
-        });
-        if (!hasItem) return false;
-      }
-      return true;
-    });
 
 const _filterExpenses = ({ expenses, range, filters }) =>
   expenses
@@ -493,9 +441,9 @@ const recordMatchesItemFilters = (record = {}, filters = {}, lookups) => {
   });
 };
 
-const filterRecordsByDate = (records, range, filters) =>
+const filterRecordsByDate = (records, range, filters, resolveDate = getRecordDate) =>
   (records || [])
-    .map((record) => ({ ...record, metricDate: getRecordDate(record) }))
+    .map((record) => ({ ...record, metricDate: resolveDate(record) }))
     .filter((record) => {
       if (!isInRange(record.metricDate, range)) return false;
       if (!filters.includeTest && (record.isTest || isTestRecord(record))) return false;
@@ -503,7 +451,7 @@ const filterRecordsByDate = (records, range, filters) =>
     });
 
 const filterBusinessRecords = (records, range, filters, lookups) =>
-  filterRecordsByDate(records, range, filters).filter((record) => {
+  filterRecordsByDate(records, range, filters, getOrderCreatedDate).filter((record) => {
     if (filters.user && getUserKey(record) !== filters.user) return false;
     if (!recordMatchesPaymentFilter(record, filters)) return false;
     if (!recordMatchesClientFilter(record, filters)) return false;
@@ -512,7 +460,7 @@ const filterBusinessRecords = (records, range, filters, lookups) =>
   });
 
 const filterClosureRecords = (records, range, filters) =>
-  filterRecordsByDate(records, range, filters).filter((record) => {
+  filterRecordsByDate(records, range, filters, getCashClosureDate).filter((record) => {
     if (filters.user && getUserKey(record) !== filters.user) return false;
     return true;
   });
@@ -520,52 +468,70 @@ const filterClosureRecords = (records, range, filters) =>
 const getMemberKey = (member = {}) =>
   `${normalizeText(member.name)}|${member.memberNumber || member.member_number || ''}`;
 
-const filterMemberCreationRecords = (members = [], range, filters = {}) =>
-  (members || [])
-    .map((member) => ({ ...member, metricDate: parseAnyDate(member.createdAt || member.created_at) }))
-    .filter((member) => {
-      if (!isInRange(member.metricDate, range)) return false;
-      if (!filters.includeTest && (member.isTest || isTestRecord(member))) return false;
-      if (filters.client && getMemberKey(member) !== filters.client) return false;
-      return true;
-    });
-
-const buildMemberCreationStats = (members = [], range, filters = {}) => {
-  const createdMembers = filterMemberCreationRecords(members, range, filters);
+const buildMemberCreationStats = (members, range, filters) => {
+  const createdMembers = [];
+  for (const member of members || []) {
+    const metricDate = getMemberCreatedDate(member);
+    if (!isInRange(metricDate, range)) continue;
+    if (!filters.includeTest && (member.isTest || isTestRecord(member))) continue;
+    if (filters.client && getMemberKey(member) !== filters.client) continue;
+    createdMembers.push({ ...member, metricDate });
+  }
+  let rows;
   return {
     newCount: createdMembers.length,
-    newMembers: createdMembers
-      .map((member) => ({
-        ...member,
-        createdAtLabel: member.metricDate ? member.metricDate.toLocaleDateString('es-AR') : '-',
-      }))
-      .sort((a, b) => (b.metricDate?.getTime?.() || 0) - (a.metricDate?.getTime?.() || 0)),
+    get newMembers() {
+      return rows ??= createdMembers
+        .map(member => ({ ...member, createdAtLabel: formatMemberCreatedDate(member) }))
+        .sort((a, b) => b.metricDate.getTime() - a.metricDate.getTime());
+    },
   };
 };
 
-const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, members, range, filters, lookups }) => {
-  const isHourlyRange = ['today', 'yesterday', '3d'].includes(filters.preset);
-  const salesDataset = buildSalesDataset({ transactions, expenses, range, filters, lookups });
-  const filteredTransactions = salesDataset.filteredTransactions;
-  const filteredExpenses = salesDataset.filteredExpenses;
-  const filteredBudgets = filterBusinessRecords(budgets, range, filters, lookups);
-  const filteredOrders = filterBusinessRecords(orders, range, filters, lookups);
-  const filteredClosures = filterClosureRecords(closures, range, filters);
-  const memberCreationStats = buildMemberCreationStats(members, range, filters);
+const buildPeriodClients = (transactions) => {
+  const clientMap = new Map();
+  const finalConsumerStats = { name: 'CONSUMIDOR FINAL', revenue: 0, salesCount: 0, averageTicket: 0 };
+  for (const tx of transactions) {
+    const txRevenue = toNumber(tx.total);
+    const clientName = getClientName(tx);
+    if (isFinalConsumerName(clientName)) {
+      finalConsumerStats.revenue += txRevenue;
+      finalConsumerStats.salesCount += 1;
+    } else {
+      addToMap(clientMap, getClientKey(tx), { name: clientName, revenue: 0, salesCount: 0, lastDate: tx.metricDate }, (current) => ({
+        revenue: current.revenue + txRevenue,
+        salesCount: current.salesCount + 1,
+        lastDate: !current.lastDate || tx.metricDate > current.lastDate ? tx.metricDate : current.lastDate,
+      }));
+    }
+  }
+  return {
+    clientStats: [...clientMap.values()].map((item) => ({
+      ...item,
+      averageTicket: item.salesCount ? item.revenue / item.salesCount : 0,
+      lastDateLabel: item.lastDate ? clientDateFormat.format(item.lastDate) : '-',
+    })).sort((a, b) => toNumber(b.revenue) - toNumber(a.revenue)),
+    finalConsumerStats: {
+      ...finalConsumerStats,
+      averageTicket: finalConsumerStats.salesCount ? finalConsumerStats.revenue / finalConsumerStats.salesCount : 0,
+    },
+  };
+};
 
+const buildPeriodDetails = (filteredTransactions, filteredExpenses, lookups, isHourlyRange) => {
   const periodMap = new Map();
+  const periodFor = (date) => getOrCreate(periodMap, isHourlyRange ? getHourKey(date) : formatDateKey(date), () => ({
+    label: isHourlyRange ? getHourLabel(date) : formatShortDate(date),
+    revenue: 0, cost: 0, profit: 0, expenses: 0, expenseCount: 0, salesCount: 0,
+  }));
   const productMap = new Map();
   const categoryMap = new Map();
   const paymentMap = new Map();
   const userMap = new Map();
-  const clientMap = new Map();
   const hourMap = new Map();
   const weekdayMap = new Map();
   const typeMap = new Map();
-  const finalConsumerStats = { name: 'CONSUMIDOR FINAL', revenue: 0, salesCount: 0, averageTicket: 0 };
 
-  let revenue = 0;
-  let cost = 0;
   let quantitySold = emptyQuantity();
   let posBagCount = 0;
   let posBagRevenue = 0;
@@ -589,32 +555,28 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
       (total, detail) => addQuantity(total, detail.qty, detail.productType),
       emptyQuantity(),
     );
-    revenue += txRevenue;
-    cost += txCost;
     posBagCount += txPosBagSummary.count;
     posBagRevenue += txPosBagSummary.revenue;
     if (txPosBagSummary.count > 0) posBagSalesCount += 1;
 
-    const periodKey = isHourlyRange ? getHourKey(tx.metricDate) : formatDateKey(tx.metricDate);
-    const periodLabel = isHourlyRange ? getHourLabel(tx.metricDate) : formatShortDate(tx.metricDate);
-    addToMap(periodMap, periodKey, { label: periodLabel, revenue: 0, cost: 0, profit: 0, expenses: 0, expenseCount: 0, salesCount: 0 }, (current) => ({
-      revenue: current.revenue + txRevenue,
-      cost: current.cost + txCost,
-      profit: current.profit + txProfit,
-      salesCount: current.salesCount + 1,
-    }));
+    const period = periodFor(tx.metricDate);
+    period.revenue += txRevenue;
+    period.cost += txCost;
+    period.profit += txProfit;
+    period.salesCount++;
 
-    const hour = tx.metricDate ? tx.metricDate.getHours() : 0;
-    addToMap(hourMap, getHourKey(tx.metricDate), { label: getHourLabel(hour), revenue: 0, salesCount: 0 }, (current) => ({
-      revenue: current.revenue + txRevenue,
-      salesCount: current.salesCount + 1,
+    const hour = getOrCreate(hourMap, getHourKey(tx.metricDate), () => ({
+      label: getHourLabel(tx.metricDate), revenue: 0, salesCount: 0,
     }));
+    hour.revenue += txRevenue;
+    hour.salesCount++;
 
-    const weekday = tx.metricDate ? tx.metricDate.toLocaleDateString('es-AR', { weekday: 'short' }) : 's/d';
-    addToMap(weekdayMap, weekday, { label: weekday, revenue: 0, salesCount: 0 }, (current) => ({
-      revenue: current.revenue + txRevenue,
-      salesCount: current.salesCount + 1,
-    }));
+    const weekday = getOrCreate(weekdayMap, tx.metricDate?.getDay(), () => {
+      const label = tx.metricDate ? weekdayFormat.format(tx.metricDate) : 's/d';
+      return { key: label, label, revenue: 0, salesCount: 0 };
+    });
+    weekday.revenue += txRevenue;
+    weekday.salesCount++;
 
     const hasPaymentBreakdown = Array.isArray(tx.paymentBreakdown) && tx.paymentBreakdown.length > 0;
     const paymentScopeRatio = hasPaymentBreakdown && Number.isFinite(tx.metricScopeRatio) ? tx.metricScopeRatio : 1;
@@ -634,7 +596,7 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
       const amount = toNumber(line.chargedAmount) * paymentScopeRatio;
       const paymentEntry = getOrCreate(paymentMap, method, () => ({ name: method, value: 0, salesCount: 0, history: [] }));
       paymentEntry.history.push({
-        key: `${tx.id || periodKey}-${line.id || lineIndex}-${paymentEntry.salesCount}`,
+        key: `${tx.id || period.key}-${line.id || lineIndex}-${paymentEntry.salesCount}`,
         transactionId: tx.id,
         method,
         rawMethod: line.method,
@@ -657,18 +619,6 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
     userEntry.revenue += txRevenue;
     userEntry.cost += txCost;
     userEntry.salesCount += 1;
-
-    const clientName = getClientName(tx);
-    if (isFinalConsumerName(clientName)) {
-      finalConsumerStats.revenue += txRevenue;
-      finalConsumerStats.salesCount += 1;
-    } else {
-      addToMap(clientMap, getClientKey(tx), { name: clientName, revenue: 0, salesCount: 0, lastDate: tx.metricDate }, (current) => ({
-        revenue: current.revenue + txRevenue,
-        salesCount: current.salesCount + 1,
-        lastDate: !current.lastDate || tx.metricDate > current.lastDate ? tx.metricDate : current.lastDate,
-      }));
-    }
 
     txItemDetails.forEach(({ item, product, qty, productType }) => {
       const title = item.title || item.product_title || product?.title || 'Producto';
@@ -714,42 +664,17 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
     });
   });
 
-  const totalExpenses = filteredExpenses.reduce((sum, expense) => sum + toNumber(expense.amount), 0);
   filteredExpenses.forEach((expense) => {
-    const periodKey = isHourlyRange ? getHourKey(expense.metricDate) : formatDateKey(expense.metricDate);
-    const periodLabel = isHourlyRange ? getHourLabel(expense.metricDate) : formatShortDate(expense.metricDate);
-    addToMap(periodMap, periodKey, { label: periodLabel, revenue: 0, cost: 0, profit: 0, expenses: 0, expenseCount: 0, salesCount: 0 }, (current) => ({
-      expenses: current.expenses + toNumber(expense.amount),
-      expenseCount: current.expenseCount + 1,
-      profit: current.profit - toNumber(expense.amount),
-    }));
+    const period = periodFor(expense.metricDate);
+    period.expenses += toNumber(expense.amount);
+    period.expenseCount++;
+    period.profit -= toNumber(expense.amount);
   });
 
   const periodCostBasis = [...productMap.values()].reduce(
     (basis, item) => mergeCostBasis(basis, item.costBasis),
     emptyCostBasis(),
   );
-
-  const discountImpact = filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.discountImpact), 0);
-  const stats = {
-    revenue,
-    cost,
-    business: buildBusinessResult({ revenue, cost, discountImpact, expenses: filteredExpenses }),
-    costBasis: periodCostBasis,
-    costStatus: getCostBasisStatus(periodCostBasis, cost),
-    discounts: filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.itemDiscountImpact ?? tx.discountImpact), 0),
-    discountImpact,
-    theoreticalProfit: filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.theoreticalProfit), 0),
-    theoreticalNet: filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.theoreticalProfit), 0) - totalExpenses,
-    expenses: totalExpenses,
-    profit: filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.profit), 0) - totalExpenses,
-    salesCount: filteredTransactions.length,
-    averageTicket: filteredTransactions.length ? revenue / filteredTransactions.length : 0,
-    quantitySold,
-    posBagCount,
-    posBagRevenue,
-    posBagSalesCount,
-  };
 
   const periodSeries = [...periodMap.values()]
     .sort((a, b) => a.key.localeCompare(b.key))
@@ -762,33 +687,21 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
   })), 'revenue', Number.MAX_SAFE_INTEGER);
 
   return {
-    stats,
-    posBagStats: {
-      count: posBagCount,
-      revenue: posBagRevenue,
-      salesCount: posBagSalesCount,
-    },
-    filteredTransactions,
-    filteredExpenses,
-    filteredBudgets,
-    filteredOrders,
-    filteredClosures,
-    dailySeries: periodSeries,
+    periodCostBasis,
+    quantitySold,
+    posBagStats: { count: posBagCount, revenue: posBagRevenue, salesCount: posBagSalesCount },
     periodSeries,
-    periodMode: isHourlyRange ? 'hour' : 'day',
-    periodLabel: isHourlyRange ? 'horario' : 'día',
-    periodLabelPlural: isHourlyRange ? 'horarios' : 'días',
     allProductStats,
     productStats: allProductStats.slice(0, 20),
     categoryStats: sortBy([...categoryMap.values()].map((item) => {
       const products = [...(item.products || new Map()).values()]
+        .sort((a, b) => toNumber(b.revenue) - toNumber(a.revenue))
+        .slice(0, 12)
         .map((product) => withCostStatus({
           ...product,
           total: product.revenue + product.profit,
           marginRate: product.revenue ? (product.profit / product.revenue) * 100 : 0,
-        }))
-        .sort((a, b) => toNumber(b.revenue) - toNumber(a.revenue))
-        .slice(0, 12);
+        }));
 
       return withCostStatus({
         ...item,
@@ -809,36 +722,98 @@ const analyzePeriod = ({ transactions, expenses, budgets, orders, closures, memb
       margin: item.revenue - item.cost,
       averageTicket: item.salesCount ? item.revenue / item.salesCount : 0,
     })), 'revenue', 12),
-    clientStats: [...clientMap.values()].map((item) => ({
-      ...item,
-      averageTicket: item.salesCount ? item.revenue / item.salesCount : 0,
-      lastDateLabel: item.lastDate ? item.lastDate.toLocaleDateString('es-AR') : '-',
-    })).sort((a, b) => toNumber(b.revenue) - toNumber(a.revenue)),
-    finalConsumerStats: {
-      ...finalConsumerStats,
-      averageTicket: finalConsumerStats.salesCount ? finalConsumerStats.revenue / finalConsumerStats.salesCount : 0,
-    },
-    memberStats: memberCreationStats,
     hourStats: [...hourMap.values()].sort((a, b) => a.key.localeCompare(b.key)),
     weekdayStats: [...weekdayMap.values()],
     typeStats: sortBy([...typeMap.values()], 'revenue', 4),
   };
 };
 
-const buildStockStats = (inventory = []) => {
-  const activeProducts = inventory.filter((product) => product.is_active !== false && !product.isTest && !isTestRecord(product));
+// Cada período conserva las mismas ventas filtradas. La comparación solo necesita
+// los totales del anterior. Abrir Socios tampoco requiere rehacer sus rankings.
+const analyzeSalesPeriod = ({ transactions, expenses, range, filters, lookups, resolveTransactionDate }) => {
+  const isHourlyRange = ['today', 'yesterday', '3d'].includes(filters.preset);
+  const { filteredTransactions, filteredExpenses, stats } = buildSalesDataset({
+    transactions, expenses, range, filters, lookups, resolveTransactionDate,
+  });
+  let detail, clients;
+  const getDetail = () => detail ??= buildPeriodDetails(filteredTransactions, filteredExpenses, lookups, isHourlyRange);
+  const getClients = () => clients ??= buildPeriodClients(filteredTransactions);
+  const { revenue, cost, discountImpact, expenses: totalExpenses, salesCount, averageTicket } = stats;
+  // Sumar lo cobrado por venta conserva el redondeo de los descuentos proporcionales.
+  const theoreticalProfit = filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.theoreticalProfit), 0);
+  const profit = filteredTransactions.reduce((sum, tx) => sum + toNumber(tx.profit), 0) - totalExpenses;
+  return {
+    stats: {
+      revenue,
+      cost,
+      business: buildBusinessResult({ revenue, cost, discountImpact, expenses: filteredExpenses }),
+      get costBasis() { return getDetail().periodCostBasis; },
+      get costStatus() { return getCostBasisStatus(getDetail().periodCostBasis, cost); },
+      discounts: stats.itemDiscountImpact,
+      discountImpact,
+      theoreticalProfit,
+      theoreticalNet: theoreticalProfit - totalExpenses,
+      expenses: totalExpenses,
+      profit,
+      salesCount,
+      averageTicket,
+      get quantitySold() { return getDetail().quantitySold; },
+      get posBagCount() { return getDetail().posBagStats.count; },
+      get posBagRevenue() { return getDetail().posBagStats.revenue; },
+      get posBagSalesCount() { return getDetail().posBagStats.salesCount; },
+    },
+    getDetail,
+    getClients,
+    isHourlyRange,
+    filteredTransactions,
+    filteredExpenses,
+  };
+};
+
+// Adjuntar las demás fuentes sin evaluar los getters del período anterior.
+const composePeriod = (sales, range, { budgets, orders, closures, members, filters, lookups }) => {
+  const { stats, getDetail, getClients, isHourlyRange, filteredTransactions, filteredExpenses } = sales;
+  let memberStats, filteredBudgets, filteredOrders, filteredClosures;
+  return {
+    stats,
+    get posBagStats() { return getDetail().posBagStats; },
+    filteredTransactions,
+    filteredExpenses,
+    get filteredBudgets() { return filteredBudgets ??= filterBusinessRecords(budgets, range, filters, lookups); },
+    get filteredOrders() { return filteredOrders ??= filterBusinessRecords(orders, range, filters, lookups); },
+    get filteredClosures() { return filteredClosures ??= filterClosureRecords(closures, range, filters); },
+    get dailySeries() { return getDetail().periodSeries; },
+    get periodSeries() { return getDetail().periodSeries; },
+    periodMode: isHourlyRange ? 'hour' : 'day',
+    periodLabel: isHourlyRange ? 'horario' : 'día',
+    periodLabelPlural: isHourlyRange ? 'horarios' : 'días',
+    get allProductStats() { return getDetail().allProductStats; },
+    get productStats() { return getDetail().productStats; },
+    get categoryStats() { return getDetail().categoryStats; },
+    get paymentStats() { return getDetail().paymentStats; },
+    get userStats() { return getDetail().userStats; },
+    get clientStats() { return getClients().clientStats; },
+    get finalConsumerStats() { return getClients().finalConsumerStats; },
+    get memberStats() { return memberStats ??= buildMemberCreationStats(members, range, filters); },
+    get hourStats() { return getDetail().hourStats; },
+    get weekdayStats() { return getDetail().weekdayStats; },
+    get typeStats() { return getDetail().typeStats; },
+  };
+};
+
+const buildStockStats = (activeProducts, now = new Date()) => {
   const totalCost = activeProducts.reduce((sum, product) => sum + toNumber(product.purchasePrice) * toNumber(product.stock), 0);
   const totalRetail = activeProducts.reduce((sum, product) => sum + toNumber(product.price) * toNumber(product.stock), 0);
   const lowStock = activeProducts.filter(isLowStockProduct).sort((a, b) => toNumber(a.stock) - toNumber(b.stock));
   const outOfStock = activeProducts.filter((product) => toNumber(product.stock) <= 0);
-  const today = startOfDay(new Date());
+  const today = startOfDay(now);
   const expiring = activeProducts
     .filter((product) => product.expiration_date)
     .map((product) => {
-      const expirationDate = parseAnyDate(product.expiration_date);
+      const expirationInfo = getProductExpirationInfo(product.expiration_date, today);
       return {
         ...product,
-        daysUntil: expirationDate ? Math.ceil((startOfDay(expirationDate).getTime() - today.getTime()) / DAY_MS) : null,
+        daysUntil: expirationInfo?.daysUntil ?? null,
       };
     })
     .filter((product) => product.daysUntil !== null && product.daysUntil <= 14)
@@ -855,9 +830,7 @@ const buildStockStats = (inventory = []) => {
   };
 };
 
-const buildOrderStats = (orders = [], budgets = [], range, filters, lookups) => {
-  const filteredOrders = filterBusinessRecords(orders, range, filters, lookups);
-  const filteredBudgets = filterBusinessRecords(budgets, range, filters, lookups);
+const buildOrderStats = ({ filteredOrders, filteredBudgets }) => {
   const byStatus = new Map();
 
   filteredOrders.forEach((order) => {
@@ -884,8 +857,7 @@ const buildOrderStats = (orders = [], budgets = [], range, filters, lookups) => 
   };
 };
 
-const buildClosureStats = (closures = [], range, filters) => {
-  const filteredClosures = filterClosureRecords(closures, range, filters);
+const buildClosureStats = ({ filteredClosures }) => {
   const manual = filteredClosures.filter((closure) => !String(closure.type || '').toLowerCase().includes('autom')).length;
   const automatic = filteredClosures.length - manual;
   return {
@@ -1025,76 +997,55 @@ const buildRecommendations = ({ current, previous, stockStats, stockInsights, ra
 };
 
 export default function useMetricsData({
-  transactions = [],
-  dailyLogs = [],
-  expenses = [],
-  pastClosures = [],
-  inventory = [],
-  members = [],
-  budgets = [],
-  orders = [],
-  filters = {},
+  transactions = EMPTY_ROWS,
+  dailyLogs = EMPTY_ROWS,
+  expenses = EMPTY_ROWS,
+  pastClosures = EMPTY_ROWS,
+  inventory = EMPTY_ROWS,
+  members = EMPTY_ROWS,
+  budgets = EMPTY_ROWS,
+  orders = EMPTY_ROWS,
+  filters = EMPTY_FILTERS,
 }) {
+  const calendarDay = useCalendarDay();
   // Lo que no depende de los filtros se arma una sola vez por cambio de datos.
-  const metricTransactions = useMemo(
-    () => mergeTransactionsWithLogSales(transactions, dailyLogs),
-    [transactions, dailyLogs],
-  );
+  const { metricTransactions, resolveTransactionDate } = useMemo(() => {
+    // Las ventas de ambos períodos y las consultas posteriores comparten fechas.
+    const dates = new Map();
+    return {
+      metricTransactions: mergeTransactionsWithLogSales(transactions, dailyLogs),
+      resolveTransactionDate(tx) {
+        if (!dates.has(tx)) dates.set(tx, getTransactionDate(tx));
+        return dates.get(tx);
+      },
+    };
+  }, [transactions, dailyLogs]);
   const lookups = useMemo(() => buildInventoryLookups(inventory), [inventory]);
-  const filterOptions = useMemo(
-    () => makeFilterOptions({ transactions: metricTransactions, inventory, members, orders, budgets }),
-    [metricTransactions, inventory, members, orders, budgets],
+  // El resumen no usa los selectores. Ordenarlos una sola vez por cambio de
+  // datos, cuando haya tiempo libre o cuando el usuario los necesite.
+  const catalog = useMemo(
+    () => prepareOptions(makeCatalogOptions({ transactions: metricTransactions, inventory, lookups })),
+    [metricTransactions, inventory, lookups],
   );
-  const stockStats = useMemo(() => buildStockStats(inventory), [inventory]);
+  const filterOptions = useMemo(
+    () => prepareOptions(makeFilterOptions({ catalog, members, orders, budgets })),
+    [catalog, members, orders, budgets],
+  );
+  const activeProducts = useMemo(() => getActiveStockProducts(inventory), [inventory]);
+  const stockStats = useMemo(() => buildStockStats(activeProducts, parseAnyDate(calendarDay)), [activeProducts, calendarDay]);
 
-  return useMemo(() => {
-    const range = makeRange(filters);
+  const sales = useMemo(() => {
+    const range = makeRange(filters, parseAnyDate(calendarDay));
     const previousRange = makePreviousRange(range);
-    const current = analyzePeriod({
-      transactions: metricTransactions,
-      expenses,
-      budgets,
-      orders,
-      closures: pastClosures,
-      members,
-      range,
-      filters,
-      lookups,
-    });
-    // Sin período comparable ("Todo el historial") el rango anterior es otra vez todo:
-    // se analiza vacío en lugar de recorrer el historial completo por segunda vez.
-    const previous = analyzePeriod(previousRange.isComparable
-      ? {
-          transactions: metricTransactions,
-          expenses,
-          budgets,
-          orders,
-          closures: pastClosures,
-          members,
-          range: previousRange,
-          filters,
-          lookups,
-        }
-      : {
-          transactions: [],
-          expenses: [],
-          budgets: [],
-          orders: [],
-          closures: [],
-          members: [],
-          range: previousRange,
-          filters,
-          lookups,
-        });
-    const orderStats = buildOrderStats(orders, budgets, range, filters, lookups);
-    const closureStats = buildClosureStats(pastClosures, range, filters);
+    const data = { transactions: metricTransactions, expenses, filters, lookups, resolveTransactionDate };
+    const current = analyzeSalesPeriod({ ...data, range });
+    const previous = analyzeSalesPeriod(previousRange.isComparable
+      ? { ...data, range: previousRange }
+      : { transactions: EMPTY_ROWS, expenses: EMPTY_ROWS, range: previousRange, filters, lookups });
     const firstSaleDate = current.filteredTransactions.reduce(
       (first, tx) => (tx.metricDate && (!first || tx.metricDate < first) ? tx.metricDate : first),
       null,
     );
-    const rangeDays = getRangeDays(range, firstSaleDate);
-    const stockInsights = buildStockInsights({ inventory, productStats: current.allProductStats, rangeDays });
-    const recommendations = buildRecommendations({ current, previous, stockStats, stockInsights, rangeDays, orderStats, members });
     const canComparePreviousRange = Boolean(previousRange.isComparable);
     const getComparableChange = (currentValue, previousValue) =>
       canComparePreviousRange ? calculateChange(currentValue, previousValue) : null;
@@ -1103,15 +1054,9 @@ export default function useMetricsData({
       range,
       previousRange,
       canComparePreviousRange,
-      filterOptions,
+      firstSaleDate,
       current,
       previous,
-      stockStats,
-      stockInsights,
-      rangeDays,
-      orderStats,
-      closureStats,
-      recommendations,
       changes: {
         revenue: getComparableChange(current.stats.revenue, previous.stats.revenue),
         grossProfit: getComparableChange(
@@ -1125,5 +1070,42 @@ export default function useMetricsData({
         expenses: getComparableChange(current.stats.expenses, previous.stats.expenses),
       },
     };
-  }, [metricTransactions, lookups, filterOptions, stockStats, inventory, expenses, pastClosures, members, budgets, orders, filters]);
+  }, [metricTransactions, resolveTransactionDate, lookups, expenses, filters, calendarDay]);
+
+  const rangeDays = getRangeDays(sales.range, sales.firstSaleDate);
+  const stockInsights = useMemo(() => buildStockInsights({
+    activeProducts, productStats: sales.current.getDetail().allProductStats, rangeDays,
+  }), [activeProducts, sales, rangeDays]);
+
+  return useMemo(() => {
+    const { range, previousRange, canComparePreviousRange, changes } = sales;
+    const records = { budgets, orders, closures: pastClosures, members, filters, lookups };
+    const current = composePeriod(sales.current, range, records);
+    const previous = composePeriod(sales.previous, previousRange, canComparePreviousRange
+      ? records
+      : { budgets: EMPTY_ROWS, orders: EMPTY_ROWS, closures: EMPTY_ROWS, members: EMPTY_ROWS, filters, lookups });
+    let orderStats, closureStats, recommendations;
+    const getOrderStats = () => orderStats ??= buildOrderStats(current);
+    return {
+      range,
+      previousRange,
+      canComparePreviousRange,
+      inventoryLookups: lookups,
+      get filterOptions() { return filterOptions.value; },
+      prepareFilterBatch: filterOptions.prepareBatch,
+      current,
+      previous,
+      stockStats,
+      stockInsights,
+      rangeDays,
+      get orderStats() { return getOrderStats(); },
+      get closureStats() { return closureStats ??= buildClosureStats(current); },
+      get recommendations() {
+        return recommendations ??= buildRecommendations({
+          current, previous, stockStats, stockInsights, rangeDays, orderStats: getOrderStats(), members,
+        });
+      },
+      changes,
+    };
+  }, [sales, lookups, filterOptions, stockStats, stockInsights, rangeDays, pastClosures, members, budgets, orders, filters]);
 }

@@ -39,6 +39,7 @@ export const CLOUD_SELECTS = {
     'id',
     'name',
     'member_number',
+    'birth_date',
     'dni',
     'phone',
     'email',

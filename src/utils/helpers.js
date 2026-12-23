@@ -1,9 +1,15 @@
 // src/utils/helpers.js
 // ♻️ REFACTOR v2: Helpers centralizados + Formateo de fechas estandarizado
 // Formato: DD/MM/YY 24h — Timezone: America/Argentina/Buenos_Aires
+import { parseDateValue } from './dateParsing.js';
+
+const priceFormatter = new Intl.NumberFormat('de-DE', {
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 0,
+});
 
 /**
- * Formatea un precio sin decimales, redondeando hacia arriba.
+ * Formatea un precio redondeado al entero más cercano.
  * Utiliza formato alemán (de-DE) para forzar puntos de miles (1.000).
  * @param {number|string} amount - El monto a formatear
  * @returns {string} - El precio formateado
@@ -14,11 +20,13 @@ export const formatPrice = (amount) => {
   const number = Number(amount);
   if (isNaN(number)) return '0';
 
-  return new Intl.NumberFormat('de-DE', {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0, 
-  }).format(number);
+  return priceFormatter.format(number);
 };
+
+const currencyFormatter = new Intl.NumberFormat('es-AR', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 
 /**
  * 💰 Formatea un monto como moneda argentina (Ej: $1.234,56 o $1.234,00)
@@ -30,11 +38,10 @@ export const formatCurrency = (amount) => {
   const number = Number(amount);
   if (isNaN(number)) return '$0,00';
 
-  return '$' + new Intl.NumberFormat('es-AR', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2, 
-  }).format(number);
+  return '$' + currencyFormatter.format(number);
 };
+
+const numberFormatters = new Map();
 
 /**
  * 📦 Formatea un número regular (cantidades, stock, gramos) (Ej: 1.234,56 o 1.234)
@@ -46,15 +53,34 @@ export const formatNumber = (amount, decimals = 0) => {
   const number = Number(amount);
   if (isNaN(number)) return '0';
 
-  return new Intl.NumberFormat('es-AR', {
-    minimumFractionDigits: decimals,
-    maximumFractionDigits: decimals, 
-  }).format(number);
+  if (!numberFormatters.has(decimals)) {
+    numberFormatters.set(decimals, new Intl.NumberFormat('es-AR', {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+    }));
+  }
+  return numberFormatters.get(decimals).format(number);
 };
 
 // ==========================================
 // FORMATEO DE FECHAS Y HORAS (ESTANDARIZADO)
 // ==========================================
+
+const argentinaTimeZone = 'America/Argentina/Buenos_Aires';
+const dateFormatter = new Intl.DateTimeFormat('en-GB', {
+  day: '2-digit',
+  month: '2-digit',
+  year: '2-digit',
+  timeZone: argentinaTimeZone,
+});
+const timeOptions = {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+  timeZone: argentinaTimeZone,
+};
+const timeFormatter = new Intl.DateTimeFormat('en-GB', timeOptions);
+const fullTimeFormatter = new Intl.DateTimeFormat('en-GB', { ...timeOptions, second: '2-digit' });
 
 /**
  * Formatea una fecha al estándar DD/MM/YY con zero-padding.
@@ -66,12 +92,7 @@ export const formatDateAR = (date) => {
   if (!date) return '--/--/--';
   const d = date instanceof Date ? date : new Date(date);
   if (isNaN(d.getTime())) return '--/--/--';
-  return new Intl.DateTimeFormat('en-GB', {
-    day: '2-digit',
-    month: '2-digit',
-    year: '2-digit',
-    timeZone: 'America/Argentina/Buenos_Aires',
-  }).format(d);
+  return dateFormatter.format(d);
 };
 
 /**
@@ -83,12 +104,7 @@ export const formatTimeAR = (date) => {
   if (!date) return '--:--';
   const d = date instanceof Date ? date : new Date(date);
   if (isNaN(d.getTime())) return '--:--';
-  return d.toLocaleTimeString('en-GB', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone: 'America/Argentina/Buenos_Aires',
-  });
+  return timeFormatter.format(d);
 };
 
 /**
@@ -100,13 +116,7 @@ export const formatTimeFullAR = (date) => {
   if (!date) return '--:--:--';
   const d = date instanceof Date ? date : new Date(date);
   if (isNaN(d.getTime())) return '--:--:--';
-  return d.toLocaleTimeString('en-GB', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-    timeZone: 'America/Argentina/Buenos_Aires',
-  });
+  return fullTimeFormatter.format(d);
 };
 
 /**
@@ -195,33 +205,11 @@ export const getVentaTotal = (details) => {
 };
 
 /**
- * Normaliza una fecha en formato argentino (DD/MM/YY o DD/MM/YYYY) a un objeto Date.
- * Soporta año de 2 y 4 dígitos.
+ * Normaliza fechas argentinas, ISO y timestamps sin intercambiar día y año.
  * @param {string} dateStr - La fecha a normalizar (ej: "19/02/26" o "19/02/2026")
  * @returns {Date|null} - Objeto Date o null si es inválido
  */
-export const normalizeDate = (dateStr) => {
-  if (!dateStr) return null;
-  const cleanDate = dateStr.toString().split(',')[0].trim();
-  
-  const separator = cleanDate.includes('/') ? '/' : '-';
-  const parts = cleanDate.split(separator);
-  
-  if (parts.length >= 3) {
-    const day = parseInt(parts[0], 10);
-    const month = parseInt(parts[1], 10);
-    let year = parseInt(parts[2], 10);
-    
-    if (!day || !month || isNaN(year)) return null;
-    
-    // Soportar año de 2 dígitos (26 → 2026)
-    if (year < 100) year += 2000;
-    
-    return new Date(year, month - 1, day);
-  }
-  
-  return null;
-};
+export const normalizeDate = parseDateValue;
 
 /**
  * Interpreta una fecha de calendario YYYY-MM-DD en horario local.
@@ -288,11 +276,10 @@ export const getPricePerKg = (pricePerGram) => {
 // ==========================================
 // ✨ DETECTOR GLOBAL DE MODO PRUEBA
 // ==========================================
+const testMarker = /test/i;
 export const isTestRecord = (obj) => {
-  if (!obj) return false;
-  if (typeof obj === 'string') return /test/i.test(obj);
-  if (typeof obj === 'number' || typeof obj === 'boolean') return false;
+  if (typeof obj === 'string') return testMarker.test(obj);
+  if (!obj || typeof obj !== 'object') return false;
   if (Array.isArray(obj)) return obj.some(isTestRecord);
-  if (typeof obj === 'object') return Object.values(obj).some(isTestRecord);
-  return false;
+  return Object.values(obj).some(isTestRecord);
 };

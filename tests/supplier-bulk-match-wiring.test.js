@@ -59,6 +59,10 @@ test('el aviso de variacion del proveedor sale formateado, no crudo', async () =
   // Se veia "Proveedor 6.470588235294119" en pantalla: el numero iba directo al
   // JSX sin pasar por formatDiffPercent, que es el que deja "+6,47%".
   const source = await readSource('../src/views/BulkEditorView.jsx');
-  assert.match(source, /Proveedor \{formatDiffPercent\(priceDeltaLabel\)\}/);
+  // El resumen muestra la variación junto al precio en el campo helper.
+  const summary = source.slice(source.indexOf('const renderSupplierPriceSummary ='), source.indexOf('const renderSupplierPriceControls ='));
+  assert.match(summary, /label: 'Proveedor',\s*value: [^\r\n]+,\s*helper: formatChange\(group\.previousSupplierPrice, math\.supplierPrice\)/);
+  assert.match(summary, /const diff = calculateDiffPercent\(previous, current\);\s*return diff == null \? '' : formatDiffPercent\(diff\);/);
+  assert.match(summary, />\{item\.helper\}<\/p>/);
   assert.doesNotMatch(source, /Proveedor \{priceDeltaLabel\}/);
 });

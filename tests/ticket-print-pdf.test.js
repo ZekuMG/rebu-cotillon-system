@@ -12,7 +12,8 @@ test('El estilo de impresión del ticket no esconde los PDF exportados', async (
   // "Prueba de tickets" queda montada en segundo plano: si su CSS oculta "body *"
   // sin condición, la lista de precios y los presupuestos salen en blanco.
   assert.doesNotMatch(ticket, /^\s*body \* \{/m);
-  assert.match(ticket, /body:not\(\[data-pdf-capture='true'\]\) \*/);
+  // El reporte de cierre se imprime desde el portal, también si ya se abrió Prueba de tickets.
+  assert.match(ticket, /body:not\(\[data-pdf-capture='true'\]\):not\(:has\(> \.report-overlay\)\) \*/);
   assert.match(ticket, /body:not\(\[data-pdf-capture='true'\]\) #printable-area \*/);
 
   // La exportación marca el body con esa bandera antes de imprimir.

@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   clearHostResolverCache: () => ipcRenderer.invoke('clear-host-resolver-cache'),
   openExternalUrl: (targetUrl) => ipcRenderer.invoke('open-external-url', targetUrl),
   supplierOpenUrl: (targetUrl) => ipcRenderer.invoke('supplier-open-url', targetUrl),
+  supplierCartRead: () => ipcRenderer.invoke('supplier-cart-read'),
   supplierImageOpenLogin: () => ipcRenderer.invoke('supplier-image-open-login'),
   supplierCredentialsSave: (credentials) => ipcRenderer.invoke('supplier-credentials-save', credentials),
   supplierSessionConnect: () => ipcRenderer.invoke('supplier-session-connect'),

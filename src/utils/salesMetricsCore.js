@@ -1,4 +1,6 @@
-import { isTestRecord, isVentaLog, normalizeDate } from './helpers';
+import { isTestRecord, isVentaLog } from './helpers';
+import { applyDateClock, parseDateTimeValue, parseDateValue } from './dateParsing.js';
+import { getExpenseHistoryDate } from './expenseDates';
 import { normalizePaymentBreakdown } from './paymentBreakdown';
 import { getExpensePaymentTotals } from './expensePayments';
 import { isPosBagItem } from './posSaleExtras';
@@ -40,28 +42,7 @@ export const normalizeText = (value) =>
     .trim()
     .toLowerCase();
 
-export const parseMetricDate = (value) => {
-  if (!value) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-
-  const raw = String(value).trim();
-  if (!raw) return null;
-
-  const dateOnlyMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (dateOnlyMatch) {
-    const [, year, month, day] = dateOnlyMatch;
-    const date = new Date(Number(year), Number(month) - 1, Number(day));
-    return Number.isNaN(date.getTime()) ? null : date;
-  }
-
-  if (/^\d{4}-\d{2}-\d{2}/.test(raw) || raw.includes('T')) {
-    const date = new Date(raw);
-    return Number.isNaN(date.getTime()) ? null : date;
-  }
-
-  const normalized = normalizeDate(raw);
-  return normalized && !Number.isNaN(normalized.getTime()) ? normalized : null;
-};
+export const parseMetricDate = parseDateValue;
 
 export const formatDateKey = (date) => {
   if (!date) return 'sin-fecha';
@@ -91,8 +72,10 @@ export const makeMetricsRange = (filters = {}) => {
   if (filters.preset === 'all') return { start: null, end: null, label: 'Todo el historial' };
 
   if (filters.preset === 'custom') {
-    const start = filters.startDate ? startOfDay(new Date(`${filters.startDate}T00:00:00`)) : null;
-    const end = filters.endDate ? endOfDay(new Date(`${filters.endDate}T00:00:00`)) : todayEnd;
+    const startDate = parseMetricDate(filters.startDate);
+    const endDate = parseMetricDate(filters.endDate);
+    const start = startDate ? startOfDay(startDate) : null;
+    const end = endDate ? endOfDay(endDate) : todayEnd;
     return {
       start: start && !Number.isNaN(start.getTime()) ? start : null,
       end: end && !Number.isNaN(end.getTime()) ? end : todayEnd,
@@ -108,11 +91,21 @@ export const makeMetricsRange = (filters = {}) => {
   return { start: startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS)), end: todayEnd, label: 'Ultimos 30 dias' };
 };
 
-export const normalizeDashboardRangeMode = (value) => value === 'calendar' ? 'calendar' : 'rolling';
+export const DASHBOARD_RANGE_MODES = Object.freeze({
+  ROLLING: 'rolling',
+  CALENDAR: 'calendar',
+});
+
+export const normalizeDashboardRangeMode = (value) => (
+  value === DASHBOARD_RANGE_MODES.CALENDAR
+    ? DASHBOARD_RANGE_MODES.CALENDAR
+    : DASHBOARD_RANGE_MODES.ROLLING
+);
 
 const startOfCalendarWeek = (date) => {
   const start = startOfDay(date);
-  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  const daysSinceMonday = (start.getDay() + 6) % 7;
+  start.setDate(start.getDate() - daysSinceMonday);
   return start;
 };
 
@@ -120,57 +113,66 @@ const formatDashboardRangeDate = (date, options) => (
   new Intl.DateTimeFormat('es-AR', options).format(date).replace(/\./g, '')
 );
 
-const formatDashboardRangeLabel = (start, end) => {
+export const formatDashboardRangeLabel = (range) => {
+  const start = range?.start;
+  const end = range?.end;
+  if (!start || !end) return '';
+
+  const sameDay = start.getFullYear() === end.getFullYear()
+    && start.getMonth() === end.getMonth()
+    && start.getDate() === end.getDate();
+  if (sameDay) {
+    return formatDashboardRangeDate(end, { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+
   const sameYear = start.getFullYear() === end.getFullYear();
   const sameMonth = sameYear && start.getMonth() === end.getMonth();
-  const endLabel = formatDashboardRangeDate(end, { day: 'numeric', month: 'short', year: 'numeric' });
-  if (sameMonth && start.getDate() === end.getDate()) return endLabel;
-
   const startOptions = sameMonth
     ? { day: 'numeric' }
     : sameYear
       ? { day: 'numeric', month: 'short' }
       : { day: 'numeric', month: 'short', year: 'numeric' };
-  return `${formatDashboardRangeDate(start, startOptions)} al ${endLabel}`;
+
+  return `${formatDashboardRangeDate(start, startOptions)} al ${formatDashboardRangeDate(end, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })}`;
 };
 
-export const makeDashboardRange = (globalFilter = 'day', now = new Date(), rangeMode = 'rolling') => {
+export const makeDashboardRange = (globalFilter = 'day', now = new Date(), rangeMode = DASHBOARD_RANGE_MODES.ROLLING) => {
   const todayStart = startOfDay(now);
-  const end = endOfDay(now);
+  const todayEnd = endOfDay(now);
   const mode = normalizeDashboardRangeMode(rangeMode);
-  let start = todayStart;
-  let label = 'Hoy';
-  let shortLabel = label;
 
-  if (globalFilter !== 'day') {
-    if (mode === 'calendar') {
-      if (globalFilter === 'week') {
-        start = startOfCalendarWeek(now);
-        label = 'Semana calendario';
-        shortLabel = 'Semana actual';
-      } else if (globalFilter === 'month') {
-        start = new Date(now.getFullYear(), now.getMonth(), 1);
-        label = 'Mes calendario';
-        shortLabel = 'Mes actual';
-      } else {
-        start = new Date(now.getFullYear(), 0, 1);
-        label = 'Año calendario';
-        shortLabel = 'Año actual';
-      }
-    } else if (globalFilter === 'week') {
-      start = startOfDay(new Date(todayStart.getTime() - 6 * DAY_MS));
-      shortLabel = '7 días';
+  let range;
+
+  if (globalFilter === 'day') {
+    range = { start: todayStart, end: todayEnd, label: 'Hoy', shortLabel: 'Hoy' };
+  } else if (mode === DASHBOARD_RANGE_MODES.CALENDAR) {
+    if (globalFilter === 'week') {
+      range = { start: startOfCalendarWeek(now), end: todayEnd, label: 'Semana calendario', shortLabel: 'Semana actual' };
     } else if (globalFilter === 'month') {
-      start = startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS));
-      shortLabel = '30 días';
+      range = { start: new Date(now.getFullYear(), now.getMonth(), 1), end: todayEnd, label: 'Mes calendario', shortLabel: 'Mes actual' };
     } else {
-      start = new Date(now.getFullYear(), now.getMonth() - 11, 1);
-      shortLabel = '12 meses';
+      range = { start: new Date(now.getFullYear(), 0, 1), end: todayEnd, label: 'Año calendario', shortLabel: 'Año actual' };
     }
-    if (mode === 'rolling') label = `Últimos ${shortLabel}`;
+  } else if (globalFilter === 'week') {
+    range = { start: startOfDay(new Date(todayStart.getTime() - 6 * DAY_MS)), end: todayEnd, label: 'Últimos 7 días', shortLabel: '7 días' };
+  } else if (globalFilter === 'month') {
+    range = { start: startOfDay(new Date(todayStart.getTime() - 29 * DAY_MS)), end: todayEnd, label: 'Últimos 30 días', shortLabel: '30 días' };
+  } else {
+    const annualStart = new Date(now.getFullYear(), now.getMonth() - 11, 1);
+    annualStart.setHours(0, 0, 0, 0);
+    range = { start: annualStart, end: todayEnd, label: 'Últimos 12 meses', shortLabel: '12 meses' };
   }
 
-  return { start, end, label, shortLabel, mode, rangeLabel: formatDashboardRangeLabel(start, end) };
+  return {
+    ...range,
+    filter: globalFilter,
+    mode,
+    rangeLabel: formatDashboardRangeLabel(range),
+  };
 };
 
 export const makePreviousRange = (range) => {
@@ -191,40 +193,24 @@ export const isDateInRange = (date, range) => {
   return true;
 };
 
-export const applyMetricClock = (date, clockValue) => {
-  if (!date || !clockValue) return date;
-  const match = String(clockValue).trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i);
-  if (!match) return date;
-
-  let hour = Number(match[1]);
-  const minute = Number(match[2]);
-  const second = Number(match[3] || 0);
-  const meridiem = String(match[4] || '').toUpperCase();
-  if (meridiem === 'PM' && hour < 12) hour += 12;
-  if (meridiem === 'AM' && hour === 12) hour = 0;
-  if (hour > 23 || minute > 59 || second > 59) return date;
-
-  const withClock = new Date(date);
-  withClock.setHours(hour, minute, second, 0);
-  return withClock;
-};
+export const applyMetricClock = applyDateClock;
 
 export const getTransactionDate = (tx) => {
-  const date = parseMetricDate(tx?.createdAt || tx?.created_at || tx?.sortDate || tx?.date) || parseMetricDate(tx?.date);
-  return applyMetricClock(date, tx?.time || tx?.timestamp);
+  for (const value of [tx?.createdAt, tx?.created_at, tx?.sortDate, tx?.metricDate, tx?.activityDate, tx?.date]) {
+    const date = parseDateTimeValue(value, tx?.time || tx?.timestamp);
+    if (date) return date;
+  }
+  return null;
 };
 
-export const getRecordDate = (record) =>
-  parseMetricDate(
-    record?.metricDate ||
-      record?.expenseDate ||
-      record?.expense_date ||
-      record?.createdAt ||
-      record?.created_at ||
-      record?.date ||
-      record?.pickupDate ||
-      record?.pickup_date,
-  );
+export const getRecordDate = (record) => {
+  if (record?.expenseDate || record?.expense_date) return getExpenseHistoryDate(record);
+  for (const value of [record?.metricDate, record?.activityDate, record?.createdAt, record?.created_at, record?.date, record?.pickupDate, record?.pickup_date]) {
+    const date = parseDateTimeValue(value, record?.time || record?.timestamp);
+    if (date) return date;
+  }
+  return null;
+};
 
 export const getClientName = (tx) => {
   if (!tx?.client) return 'Consumidor Final';
@@ -352,15 +338,25 @@ export const getItemQty = (item = {}) => toNumber(item.qty ?? item.quantity ?? 0
 
 export const buildInventoryLookups = (inventory = []) => {
   const byId = new Map();
-  const byTitle = new Map();
+  for (const product of inventory) {
+    if (product?.id != null) byId.set(String(product.id), product);
+  }
 
-  inventory.forEach((product) => {
-    if (product?.id !== undefined && product?.id !== null) byId.set(String(product.id), product);
-    const title = normalizeText(product?.title);
-    if (title) byTitle.set(title, product);
-  });
-
-  return { byId, byTitle };
+  // Solo las ventas antiguas o sin ID necesitan el índice por nombre.
+  let byTitle;
+  return {
+    byId,
+    get byTitle() {
+      if (!byTitle) {
+        byTitle = new Map();
+        for (const product of inventory) {
+          const title = normalizeText(product?.title);
+          if (title) byTitle.set(title, product);
+        }
+      }
+      return byTitle;
+    },
+  };
 };
 
 export const getLiveProduct = (item, lookups = { byId: new Map(), byTitle: new Map() }) => {
@@ -457,6 +453,9 @@ export const getItemCost = (item = {}, lookups) => {
 export const getTransactionCost = (tx = {}, lookups) => {
   const stockChanges = Array.isArray(tx.stockChanges) ? tx.stockChanges : [];
   const items = Array.isArray(tx.items) ? tx.items : [];
+  if (!stockChanges.length) {
+    return items.reduce((sum, item) => sum + toNumber(getItemCost(item, lookups)), 0);
+  }
   const itemCostInfos = items.map((item) => getItemCostInfo(item, lookups));
   const itemCost = itemCostInfos.reduce((sum, info) => sum + toNumber(info.totalCost), 0);
   const itemBasis = mergeCostBasis(...itemCostInfos.map((info) => info.basis));
@@ -491,6 +490,7 @@ export const getSaleStatus = (tx = {}) => String(tx.status || 'completed').toLow
 
 export const mergeTransactionsWithLogSales = (transactions = [], dailyLogs = []) => {
   const merged = Array.isArray(transactions) ? [...transactions] : [];
+  if (!Array.isArray(dailyLogs) || !dailyLogs.length) return merged;
   const knownTransactionIds = new Set(
     merged
       .map((tx) => tx?.id)
@@ -498,7 +498,7 @@ export const mergeTransactionsWithLogSales = (transactions = [], dailyLogs = [])
       .map((id) => String(id)),
   );
 
-  (Array.isArray(dailyLogs) ? dailyLogs : []).forEach((log) => {
+  dailyLogs.forEach((log) => {
     if (!isVentaLog(log) || !log?.details || typeof log.details !== 'object') return;
 
     const details = log.details;
@@ -543,44 +543,48 @@ const isTestTransaction = (tx) => {
   return testRecordCache.get(tx);
 };
 
-export const filterTransactionsForSales = ({ transactions, range, filters = {}, lookups }) =>
-  transactions
-    .filter((tx) => filters.includeTest || !isTestTransaction(tx))
-    .map((tx) => ({ ...tx, metricDate: getTransactionDate(tx) }))
-    .filter((tx) => {
-      if (!isDateInRange(tx.metricDate, range)) return false;
+export const filterTransactionsForSales = ({
+  transactions, range, filters = {}, lookups, resolveDate = getTransactionDate,
+}) => {
+  const result = [];
+  for (const tx of transactions) {
+    const metricDate = resolveDate(tx);
+    if (!isDateInRange(metricDate, range)) continue;
+    if (!filters.includeTest && isTestTransaction(tx)) continue;
 
-      const status = getSaleStatus(tx);
-      if (!filters.includeVoided && ['voided', 'deleted'].includes(status)) return false;
+    const status = getSaleStatus(tx);
+    const isVoidedOrDeleted = status === 'voided' || status === 'deleted';
+    if (isVoidedOrDeleted && !filters.includeVoided && filters.status !== status) continue;
 
-      if (filters.status && filters.status !== 'all') {
-        if (filters.status === 'restored' && !tx.isRestored) return false;
-        if (filters.status !== 'restored' && status !== filters.status) return false;
-      }
+    if (filters.status && filters.status !== 'all') {
+      if (filters.status === 'restored' && !tx.isRestored) continue;
+      if (filters.status !== 'restored' && status !== filters.status) continue;
+    }
 
-      if (filters.user && getUserKey(tx) !== filters.user) return false;
+    if (filters.user && getUserKey(tx) !== filters.user) continue;
 
-      if (filters.payment) {
-        const hasPayment = normalizePaymentBreakdown(
-          tx.paymentBreakdown,
-          tx.payment,
-          tx.installments,
-          tx.cashReceived,
-          tx.cashChange,
-          tx.total,
-        ).some((line) => line.method === filters.payment);
-        if (!hasPayment) return false;
-      }
+    if (filters.payment) {
+      const hasPayment = normalizePaymentBreakdown(
+        tx.paymentBreakdown,
+        tx.payment,
+        tx.installments,
+        tx.cashReceived,
+        tx.cashChange,
+        tx.total,
+      ).some((line) => line.method === filters.payment);
+      if (!hasPayment) continue;
+    }
 
-      if (filters.client && getClientKey(tx) !== filters.client) return false;
+    if (filters.client && getClientKey(tx) !== filters.client) continue;
 
-      if (hasScopedItemFilters(filters)) {
-        const hasItem = getTransactionMetricItems(tx, filters, lookups).length > 0;
-        if (!hasItem) return false;
-      }
-
-      return true;
-    });
+    if (hasScopedItemFilters(filters)) {
+      const hasItem = getTransactionMetricItems(tx, filters, lookups).length > 0;
+      if (!hasItem) continue;
+    }
+    result.push({ ...tx, metricDate });
+  }
+  return result;
+};
 
 export const filterExpensesForSales = ({ expenses, range, filters = {} }) =>
   (expenses || [])
@@ -661,6 +665,7 @@ export const buildSalesDataset = ({
   range,
   filters = {},
   lookups: providedLookups,
+  resolveTransactionDate,
 }) => {
   const lookups = providedLookups || buildInventoryLookups(inventory);
   const mergedTransactions = mergeTransactionsWithLogSales(transactions, dailyLogs);
@@ -675,6 +680,7 @@ export const buildSalesDataset = ({
   const scopedItemFilters = hasScopedItemFilters(filterDefaults);
   const filteredTransactions = filterTransactionsForSales({
     transactions: mergedTransactions,
+    resolveDate: resolveTransactionDate,
     range,
     filters: filterDefaults,
     lookups,

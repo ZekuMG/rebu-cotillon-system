@@ -1,5 +1,8 @@
 import { formatDateAR, formatTimeFullAR, isTestRecord } from './helpers';
-import { normalizeExpenseDateValue, parseExpenseDateValue } from './expenseDates';
+import { parseDateValue } from './dateParsing.js';
+import { getMemberCreatedValue } from './memberDates.js';
+import { normalizeMemberBirthDate } from './memberBirthDate.js';
+import { formatLocalDateInputValue, getExpenseHistoryDate } from './expenseDates';
 import { getExpensePaymentBreakdown, getExpensePaymentMethod } from './expensePayments';
 import {
   getOrderPaymentHistorySummary,
@@ -27,11 +30,6 @@ const SALE_ITEM_SNAPSHOT_ACTIONS = new Set([
   'Venta Modificada',
   'Venta Restaurada',
 ]);
-
-const getSafeDate = (value) => {
-  const date = value ? new Date(value) : new Date();
-  return Number.isNaN(date.getTime()) ? new Date() : date;
-};
 
 const isModifiedSaleAction = (actionName) => {
   const normalizedAction = String(actionName || '').toLowerCase();
@@ -95,9 +93,10 @@ export const mapMemberRecords = (clients = []) =>
   clients.map((client) => ({
     ...client,
     memberNumber: client.member_number,
+    birthDate: normalizeMemberBirthDate(client.birth_date ?? client.birthDate),
     extraInfo: client.extraInfo || client.extrainfo || '',
     socialConnections: client.social_connections || client.socialConnections || {},
-    createdAt: client.created_at,
+    createdAt: getMemberCreatedValue(client),
   }));
 
 export const mapAgendaContactRecord = (contact) => ({
@@ -142,8 +141,8 @@ export const mapLogRecords = (logs = []) =>
       searchVerified: Boolean(log.search_verified),
       reason: log.reason,
       created_at: log.created_at || null,
-      date: formatDateAR(getSafeDate(log.created_at)),
-      timestamp: formatTimeFullAR(getSafeDate(log.created_at)),
+      date: formatDateAR(parseDateValue(log.created_at)),
+      timestamp: formatTimeFullAR(parseDateValue(log.created_at)),
     };
 
     mappedLog.isTest = shouldIgnoreNestedTestDetectionForLog(mappedLog.action)
@@ -375,8 +374,8 @@ export const mapSaleRecords = (sales = [], parsedLogs = []) =>
     const mappedSale = {
       id: sale.id,
       createdAt: sale.created_at || null,
-      date: formatDateAR(getSafeDate(sale.created_at)),
-      time: formatTimeFullAR(getSafeDate(sale.created_at)),
+      date: formatDateAR(parseDateValue(sale.created_at)),
+      time: formatTimeFullAR(parseDateValue(sale.created_at)),
       total: sale.total,
       payment: primaryPaymentInfo.payment,
       paymentBreakdown,
@@ -411,19 +410,10 @@ export const mapSaleRecords = (sales = [], parsedLogs = []) =>
 
 export const mapExpenseRecords = (expenses = []) =>
   expenses.map((expense) => {
-    const createdAt = expense.created_at || expense.createdAt || new Date().toISOString();
-    const createdAtDate = getSafeDate(createdAt);
-    const expenseDate = normalizeExpenseDateValue(
-      expense.expense_date || expense.expenseDate || createdAt,
-      createdAt,
-    );
-    const metricDate = parseExpenseDateValue(expenseDate) || createdAtDate;
-    metricDate.setHours(
-      createdAtDate.getHours(),
-      createdAtDate.getMinutes(),
-      createdAtDate.getSeconds(),
-      createdAtDate.getMilliseconds(),
-    );
+    const createdAt = expense.created_at || expense.createdAt || null;
+    const createdAtDate = parseDateValue(createdAt);
+    const metricDate = getExpenseHistoryDate(expense);
+    const expenseDate = metricDate ? formatLocalDateInputValue(metricDate) : '';
     const paymentBreakdown = getExpensePaymentBreakdown(expense);
     const paymentMethod = getExpensePaymentMethod({ paymentBreakdown });
     const mappedExpense = {
@@ -439,7 +429,7 @@ export const mapExpenseRecords = (expenses = []) =>
       paymentMethod,
       paymentBreakdown,
       date: formatDateAR(metricDate),
-      time: formatTimeFullAR(createdAtDate),
+      time: formatTimeFullAR(metricDate || createdAtDate),
       user: expense.user_name || 'Sistema',
       userId: expense.user_id || null,
       userRole: expense.user_role || null,

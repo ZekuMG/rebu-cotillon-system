@@ -17,7 +17,7 @@ test('la carga de KPI conserva la tarjeta y el contraste en tema oscuro', async 
   });
 
   const cards = page.locator('.dashboard-view [aria-busy]');
-  const values = page.locator('.dashboard-view [aria-live="polite"][aria-atomic="true"]');
+  const values = cards.locator('[aria-live="polite"][aria-atomic="true"]');
   await expect(cards).toHaveCount(6);
   await expect(values).toHaveCount(6);
 

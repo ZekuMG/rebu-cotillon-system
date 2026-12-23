@@ -7,9 +7,24 @@ import {
   buildMoneySplit,
   describeChange,
   describeProfitChange,
+  describeSalesScope,
   formatMoneyShort,
+  formatSalesCount,
   getPreviousLabel,
 } from '../src/utils/metricsStory.js';
+
+test('las ventas del resumen distinguen estado, pruebas y singular', () => {
+  assert.equal(formatSalesCount(1), '1 venta');
+  assert.equal(formatSalesCount(4, 'voided'), '4 ventas anuladas');
+  assert.equal(formatSalesCount(1, 'deleted'), '1 venta eliminada');
+  assert.equal(describeSalesScope(), 'las ventas, salvo las anuladas, eliminadas o de prueba');
+  assert.equal(describeSalesScope({ status: 'voided' }), 'las ventas anuladas, excepto las de prueba');
+  assert.equal(describeSalesScope({ status: 'deleted', includeTest: true }), 'las ventas eliminadas, incluidas las de prueba');
+  assert.equal(describeSalesScope({ status: 'all', includeVoided: true }), 'las ventas de todos los estados, excepto las de prueba');
+  assert.equal(describeSalesScope({ status: 'all', includeTest: true }), 'las ventas, incluidas las de prueba, salvo las anuladas o eliminadas');
+  const [peak] = buildHighlights({ hourlyPeak: { label: '09:00', salesCount: 1 } });
+  assert.equal(peak.detail, '1 venta en esa hora');
+});
 
 test('plata corta: millones con 2 decimales y pesos sin centavos', () => {
   assert.equal(formatMoneyShort(8052597.4), '$8,05 M');

@@ -6,29 +6,36 @@ export const AI_IMAGE_SIZES = [
 ];
 
 export const AI_IMAGE_REFERENCE_LIMIT = 4;
+export const AI_IMAGE_PROMPT_LIMIT = 2000;
 export const AI_IMAGE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const AI_IMAGE_MAX_REFERENCE_SIDE = 512;
 
 export const getAiImageSize = (sizeId) =>
   AI_IMAGE_SIZES.find((size) => size.id === sizeId) || AI_IMAGE_SIZES[0];
 
+export const getAiImageRequestError = ({ mode, prompt, references = [] }) => {
+  const length = String(prompt || '').trim().length;
+  if (length < 3) {
+    return { field: 'prompt', message: 'Escribí una indicación de al menos 3 caracteres.' };
+  }
+  if (length > AI_IMAGE_PROMPT_LIMIT) {
+    return { field: 'prompt', message: `La indicación no puede superar los ${AI_IMAGE_PROMPT_LIMIT} caracteres.` };
+  }
+  if (mode === 'edit' && references.length === 0) {
+    return { field: 'references', message: 'Agregá al menos una imagen para editar.' };
+  }
+  if (references.length > AI_IMAGE_REFERENCE_LIMIT) {
+    return { field: 'references', message: `Podés usar hasta ${AI_IMAGE_REFERENCE_LIMIT} imágenes de referencia.` };
+  }
+  return null;
+};
+
 export const buildAiImageRequest = ({ mode, prompt, sizeId, references = [] }) => {
+  const error = getAiImageRequestError({ mode, prompt, references });
+  if (error) throw new Error(error.message);
   const normalizedMode = mode === 'edit' ? 'edit' : 'generate';
   const normalizedPrompt = String(prompt || '').trim();
   const size = getAiImageSize(sizeId);
-
-  if (normalizedPrompt.length < 3) {
-    throw new Error('Escribí una indicación de al menos 3 caracteres.');
-  }
-  if (normalizedPrompt.length > 2000) {
-    throw new Error('La indicación no puede superar los 2000 caracteres.');
-  }
-  if (normalizedMode === 'edit' && references.length === 0) {
-    throw new Error('Agregá al menos una imagen para editar.');
-  }
-  if (references.length > AI_IMAGE_REFERENCE_LIMIT) {
-    throw new Error(`Podés usar hasta ${AI_IMAGE_REFERENCE_LIMIT} imágenes de referencia.`);
-  }
 
   return {
     mode: normalizedMode,

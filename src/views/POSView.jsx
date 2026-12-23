@@ -30,6 +30,13 @@ import {
 import Swal from 'sweetalert2'; // Para las alertas inteligentes
 import { PAYMENT_METHODS } from '../data';
 import { formatWeight } from '../utils/helpers';
+import { getProductExpirationInfo } from '../utils/productExpirationDates';
+import useCalendarDay from '../hooks/useCalendarDay';
+import useCatalogQuery, { createCatalogQuery } from '../hooks/useCatalogQuery';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
+import useProductSearch, { getActiveProductsByTitle } from '../hooks/useProductSearch';
+import { groupProductsByCategory, sortCatalog, matchesProductCategory } from '../utils/productSearch';
+import { normalizeSearchText } from '../utils/searchText';
 import AsyncActionButton from '../components/AsyncActionButton';
 import { FancyPrice } from '../components/FancyPrice';
 import { HintIcon } from '../components/HintIcon';
@@ -68,7 +75,7 @@ import {
   normalizeInstagramHandle,
 } from '../utils/socialConnections';
 
-const POS_BATCH_SIZE = 50;
+const POS_PRODUCT_MIN_WIDTH = { regular: 116, compact: 100 };
 const REBU_WIDE_QUERY = '(min-width: 1920px)';
 const POS_CART_BOUNDS = {
   compact: { min: 352, default: 360, max: 384 },
@@ -109,14 +116,7 @@ const getEditableCashInputValue = (line) => {
   return String(line.cashReceived);
 };
 
-const isProductExpired = (dateString) => {
-  if (!dateString) return false;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const [year, month, day] = dateString.split('-');
-  const expDate = new Date(year, month - 1, day);
-  return expDate.getTime() < today.getTime();
-};
+const isProductExpired = (dateString) => Boolean(getProductExpirationInfo(dateString)?.isExpired);
 
 const WeightInputModal = ({ product, effectiveStock, onConfirm, onClose }) => {
   const [grams, setGrams] = useState('');
@@ -192,13 +192,6 @@ const WeightInputModal = ({ product, effectiveStock, onConfirm, onClose }) => {
   );
 };
 
-const normalizeCustomSearchText = (value = '') =>
-  String(value || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim()
-    .toLowerCase();
-
 const getReferenceProductUnitCost = (product = {}) =>
   Number(
     product.purchasePrice ??
@@ -218,14 +211,16 @@ const CustomProductModal = ({ isOpen, onClose, onConfirm, inventory = [] }) => {
   const [cost, setCost] = useState('');
   const [amount, setAmount] = useState(''); 
 
+  const referenceProducts = useMemo(() => isOpen
+    ? (inventory || []).map(product => ({ product, text: normalizeSearchText(product.title) }))
+    : [], [inventory, isOpen]);
   const similarProducts = useMemo(() => {
-    const normalizedTitle = normalizeCustomSearchText(title.replace(/^\*\s*/, ''));
+    const normalizedTitle = normalizeSearchText(title.replace(/^\*\s*/, ''));
     const tokens = normalizedTitle.split(/\s+/).filter((token) => token.length >= 3);
     if (tokens.length === 0) return [];
 
-    return (inventory || [])
-      .map((product) => {
-        const normalizedProductTitle = normalizeCustomSearchText(product?.title);
+    return referenceProducts
+      .map(({ product, text: normalizedProductTitle }) => {
         if (!normalizedProductTitle) return null;
         const matchedTokens = tokens.filter((token) => normalizedProductTitle.includes(token));
         const startsWithScore = normalizedProductTitle.startsWith(normalizedTitle) ? 2 : 0;
@@ -237,7 +232,7 @@ const CustomProductModal = ({ isOpen, onClose, onConfirm, inventory = [] }) => {
       .filter(Boolean)
       .sort((a, b) => b.score - a.score || b.unitCost - a.unitCost)
       .slice(0, 6);
-  }, [inventory, title]);
+  }, [referenceProducts, title]);
 
   if (!isOpen) return null;
 
@@ -449,13 +444,168 @@ No lo ve el cliente; sirve para calcular margen y costo estimado."
   );
 };
 
+// Mover el puntero sobre una foto solo actualiza la vista previa.
+const ProductHoverPreview = React.forwardRef(function ProductHoverPreview(_, ref) {
+  const [productHoverPreview, setPreview] = useState(null);
+  React.useImperativeHandle(ref, () => setPreview, []);
+  if (!productHoverPreview) return null;
+  return (
+    <div
+      className="pointer-events-none fixed z-[90] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl ring-1 ring-black/5 animate-in fade-in zoom-in-95 duration-100"
+      style={{
+        left: productHoverPreview.x,
+        top: productHoverPreview.y,
+        width: productHoverPreview.size,
+      }}
+    >
+      <div
+        className="bg-slate-100"
+        style={{ width: productHoverPreview.size, height: productHoverPreview.size }}
+      >
+        <img
+          src={productHoverPreview.src}
+          alt={productHoverPreview.title}
+          className="h-full w-full object-cover"
+          decoding="async"
+        />
+      </div>
+      <div className="border-t border-slate-100 bg-white px-2.5 py-2">
+        <p className="truncate text-[11px] font-black leading-tight text-slate-800">
+          {productHoverPreview.title}
+        </p>
+      </div>
+    </div>
+  );
+});
+
+// El lector y los carritos comparten la consulta. Solo el campo y los
+// resultados necesitan actualizarse por cada tecla o dígito del lector.
+function PosCatalogSearch({ searchStore, offers, onApplyOffer }) {
+  const [query, setQuery] = useCatalogQuery(searchStore);
+  const handleKeyDown = (event) => {
+    if (event.key !== 'Enter') return;
+    const search = query.trim().toLowerCase();
+    if (!search) return;
+    const exactMatch = offers.find((offer) =>
+      offer.name.toLowerCase() === search || offer.couponCode.toLowerCase() === search
+    );
+    if (!exactMatch) return;
+    event.preventDefault();
+    onApplyOffer(exactMatch);
+  };
+
+  return (
+    <div className="pos-catalog-search relative min-w-0">
+      <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
+      <input
+        type="text"
+        placeholder="Buscar producto..."
+        aria-label="Buscar producto en punto de venta"
+        className="h-8 min-[1920px]:h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-9 text-xs min-[1920px]:text-sm font-semibold text-slate-700 outline-none transition-all focus:bg-white focus:ring-2 focus:ring-fuchsia-500"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={handleKeyDown}
+        autoFocus
+      />
+      {query.trim() !== '' && (
+        <button
+          type="button"
+          onClick={() => setQuery('')}
+          className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
+          title="Limpiar búsqueda"
+        >
+          <X size={14} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function PosCatalogResults({
+  searchStore, catalog, offers, onApplyOffer, selectedCategory, sortBy, posViewMode, batchSize, hoverPreviewRef, children,
+}) {
+  const [query] = useCatalogQuery(searchStore);
+  const filtered = useProductSearch(catalog, query);
+  const { visibleItems, handleScroll, scrollRef } = useIncrementalFeed(filtered, {
+    batchSize,
+    threshold: 400,
+    resetKey: JSON.stringify([query, selectedCategory, sortBy, posViewMode]),
+  });
+  const matches = useMemo(() => {
+    const search = query.trim().toLowerCase();
+    if (!search) return [];
+    return offers.filter((offer) =>
+      offer.name.toLowerCase().includes(search) || offer.couponCode.toLowerCase().includes(search)
+    );
+  }, [offers, query]);
+
+  useEffect(() => {
+    hoverPreviewRef.current?.(null);
+  }, [query, selectedCategory, posViewMode, sortBy, hoverPreviewRef]);
+
+  return (
+    <div className="flex-1 overflow-y-auto p-2.5 min-[1920px]:p-3 custom-scrollbar bg-slate-100/50" ref={scrollRef} onScroll={handleScroll}>
+      {matches.length > 0 && (
+        <div className="mb-4 space-y-2">
+          <p className="text-[10px] font-black uppercase tracking-[0.18em] text-emerald-600">Coincidencias en ofertas y descuentos</p>
+          <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {matches.map((offer) => (
+              <button
+                key={`match-${offer.id}`}
+                type="button"
+                onClick={() => onApplyOffer(offer)}
+                className={`rounded-xl border px-2.5 py-2.5 text-left shadow-sm transition-all ${
+                  offer.canonical.benefitType === 'combo'
+                    ? 'border-violet-200 bg-violet-50 hover:bg-violet-100'
+                    : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-[13px] font-black text-slate-900">{offer.name}</p>
+                    <p className="mt-1 text-[11px] font-medium text-slate-500">
+                      {offer.canonical.benefitType === 'coupon'
+                        ? `Código: ${offer.couponCode || 'SIN-CODIGO'}`
+                        : offer.canonical.benefitType === 'discount'
+                        ? 'Descuento manual'
+                        : 'Combo disponible'}
+                    </p>
+                  </div>
+                  <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
+                    offer.canonical.benefitType === 'combo'
+                      ? 'bg-violet-100 text-violet-700'
+                      : 'bg-emerald-100 text-emerald-700'
+                  }`}>
+                    {offer.canonical.benefitType === 'combo'
+                      ? 'Combo'
+                      : offer.canonical.discountMode === 'percentage'
+                      ? `${Number(offer.canonical.discountValue || offer.discountValue || 0)}%`
+                      : 'Cupón'}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {children(visibleItems)}
+      {filtered.length === 0 && (
+        <div className="mt-10 flex flex-col items-center justify-center text-slate-400">
+          <Package size={48} className="mb-3 opacity-50" />
+          <p>No se encontraron productos en el inventario</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function POSView({
   inventory, categories, addToCart, cart, removeFromCart, updateCartItemQty,
   cartTabs = [], activeCartId, onAddCart, onSelectCart, onCloseCart,
   selectedPayment, setSelectedPayment, installments, setInstallments,
-  handleCheckout, posSearch, setPosSearch,
+  handleCheckout, searchStore,
   selectedCategory, setSelectedCategory, posViewMode, setPosViewMode,
-  gridColumns, setGridColumns, selectedClient, setSelectedClient,
+  gridColumns: preferredGridColumns, setGridColumns, selectedClient, setSelectedClient,
   selectedUserId = '', setSelectedUserId,
   checkoutDraft, onCheckoutDraftChange, pendingCheckout = null,
   onOpenMemberPanel,
@@ -469,6 +619,7 @@ export default function POSView({
 }) {
   const saleUsers = useMemo(() => getPosSaleUsers(userCatalog), [userCatalog]);
   const selectedSaleUser = resolvePosSaleUser(userCatalog, selectedUserId);
+  useCalendarDay();
   const [isSaleUserDialogOpen, setIsSaleUserDialogOpen] = useState(false);
   const confirmedSaleUserIdRef = useRef(null);
   const [showGridMenu, setShowGridMenu] = useState(false);
@@ -486,7 +637,8 @@ export default function POSView({
 
   const [isDiscountDrawerOpen, setIsDiscountDrawerOpen] = useState(false);
   const [customDiscountPercent, setCustomDiscountPercent] = useState('');
-  const [visibleCount, setVisibleCount] = useState(POS_BATCH_SIZE);
+  const [localQuery] = useState(createCatalogQuery);
+  const posQuery = searchStore ?? localQuery;
   const [localCheckoutDraft, setLocalCheckoutDraft] = useState(() => createPosCheckoutDraft(null, selectedPayment, installments));
   const currentCheckoutDraft = checkoutDraft || localCheckoutDraft;
   const updateCheckoutDraft = onCheckoutDraftChange || setLocalCheckoutDraft;
@@ -499,11 +651,14 @@ export default function POSView({
   const setIsSplitPaymentMode = useCallback((value) => setCheckoutField('isSplitPaymentMode', value), [setCheckoutField]);
   const setActiveSplitLineIndex = useCallback((value) => setCheckoutField('activeSplitLineIndex', value), [setCheckoutField]);
   const [isWideLayout, setIsWideLayout] = useState(isWideResolution);
-  const [productHoverPreview, setProductHoverPreview] = useState(null);
+  const hoverPreviewRef = useRef(null);
   const cartTabsRailRef = useRef(null);
   const { isPending, runAction } = usePendingAction();
   const cartBounds = useMemo(() => getPosCartBounds(isWideLayout), [isWideLayout]);
-  const maxGridColumns = isWideLayout ? 10 : 8;
+  const productGridRef = useRef(null);
+  const [gridCapacity, setGridCapacity] = useState(10);
+  const maxGridColumns = Math.min(isWideLayout ? 10 : 8, gridCapacity);
+  const gridColumns = Math.min(preferredGridColumns, maxGridColumns);
   const [cartPanelWidth, setCartPanelWidth] = useState(() => {
     const initialBounds = getPosCartBounds();
     if (typeof window === 'undefined') return initialBounds.default;
@@ -564,7 +719,7 @@ export default function POSView({
       y = window.innerHeight - previewSize - viewportPadding;
     }
 
-    setProductHoverPreview({
+    hoverPreviewRef.current?.({
       src: imageSrc,
       title: product?.title || 'Producto',
       x: Math.max(viewportPadding, x),
@@ -573,7 +728,7 @@ export default function POSView({
     });
   };
 
-  const clearProductHoverPreview = () => setProductHoverPreview(null);
+  const clearProductHoverPreview = () => hoverPreviewRef.current?.(null);
 
   const openMemberSelectPanel = () => {
     if (onOpenMemberPanel) {
@@ -599,9 +754,6 @@ export default function POSView({
     onOpenClientModal?.();
   };
 
-  useEffect(() => {
-    setVisibleCount(POS_BATCH_SIZE);
-  }, [posSearch, selectedCategory, sortBy]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -617,16 +769,38 @@ export default function POSView({
   }, [cartBounds]);
 
   useEffect(() => {
-    if (gridColumns <= maxGridColumns) return;
-    setGridColumns(maxGridColumns);
-  }, [gridColumns, maxGridColumns, setGridColumns]);
+    const grid = productGridRef.current;
+    if (!grid) return;
+
+    // Match the slider to the space left by the resizable cart, keeping the user's preference.
+    const observer = new ResizeObserver(([entry]) => {
+      const width = entry.contentRect.width;
+      // El panel sigue montado al cambiar de sección. Ocultarlo no debe
+      // convertir la grilla a una columna ni reiniciar los lotes ya cargados.
+      if (width <= 0) return;
+      const gap = parseFloat(getComputedStyle(grid).columnGap);
+      const columnsFor = (minWidth) => Math.floor((width + gap) / (minWidth + gap));
+      const regular = columnsFor(POS_PRODUCT_MIN_WIDTH.regular);
+      // Cards switch to the compact price and title at seven columns.
+      setGridCapacity(regular < 6 ? Math.max(1, regular) : columnsFor(POS_PRODUCT_MIN_WIDTH.compact));
+    });
+    observer.observe(grid);
+    return () => observer.disconnect();
+  }, [posViewMode, pendingCheckout, isWideLayout]);
 
   useEffect(() => {
     if (cart.length === 0) {
       setHasPosBag(false);
       setIsSplitPaymentMode(false);
       setActiveSplitLineIndex(0);
-      setPaymentLines([createPaymentLine({ method: 'Efectivo', installments: 1, cashReceived: '' })]);
+      setPaymentLines((lines) => {
+        const [line] = lines;
+        // Un carrito nuevo ya trae esta línea. Conservar su identidad evita
+        // actualizar y persistir todo el espacio de trabajo al montarlo.
+        if (lines.length === 1 && line?.id === 'primary' && line.method === 'Efectivo'
+          && line.amount === 0 && line.installments === 1 && line.cashReceived === '') return lines;
+        return [createPaymentLine({ method: 'Efectivo', installments: 1, cashReceived: '' })];
+      });
     }
   }, [cart.length, setHasPosBag, setIsSplitPaymentMode, setActiveSplitLineIndex, setPaymentLines]);
 
@@ -832,7 +1006,7 @@ export default function POSView({
       stock: 999999
     }, 1);
 
-    setPosSearch('');
+    posQuery.set('');
     setIsDiscountDrawerOpen(false);
     return { ok: true };
   };
@@ -1455,50 +1629,13 @@ export default function POSView({
     });
   };
 
-  const filteredProducts = useMemo(() => {
-    const searchString = (posSearch || '').toLowerCase().trim();
-    const searchWords = searchString ? searchString.split(/\s+/) : [];
-
-    return (inventory || []).filter((product) => {
-      if (!getProductActiveState(product)) return false;
-      const matchesSearch = searchWords.length === 0 || searchWords.every(word =>
-        (product.title || '').toLowerCase().includes(word) ||
-        String(product.id).toLowerCase().includes(word) ||
-        (product.barcode && String(product.barcode).toLowerCase().includes(word))
-      );
-
-      const matchesCategory =
-        selectedCategory === 'Todas' ||
-        (Array.isArray(product.categories)
-          ? product.categories.includes(selectedCategory)
-          : product.category === selectedCategory);
-
-      return matchesSearch && matchesCategory;
-    });
-  }, [inventory, posSearch, selectedCategory]);
-
-  const sortedProducts = useMemo(() => {
-    return [...filteredProducts].sort((a, b) => {
-      switch (sortBy) {
-        case 'recent': {
-          const dateA = a.created_at ? new Date(a.created_at).getTime() : 0;
-          const dateB = b.created_at ? new Date(b.created_at).getTime() : 0;
-          return dateB - dateA;
-        }
-        case 'price-desc':
-          return (Number(b.price) || 0) - (Number(a.price) || 0);
-        case 'price-asc':
-          return (Number(a.price) || 0) - (Number(b.price) || 0);
-        case 'stock-desc':
-          return (Number(b.stock) || 0) - (Number(a.stock) || 0);
-        case 'stock-asc':
-          return (Number(a.stock) || 0) - (Number(b.stock) || 0);
-        case 'title-asc':
-        default:
-          return (a.title || '').localeCompare(b.title || '');
-      }
-    });
-  }, [filteredProducts, sortBy]);
+  const catalog = useMemo(() => {
+    if (selectedCategory === 'Todas' && sortBy === 'title-asc') return getActiveProductsByTitle(inventory);
+    return sortCatalog(
+      (inventory || []).filter(product => getProductActiveState(product) && matchesProductCategory(product, selectedCategory)),
+      sortBy,
+    );
+  }, [inventory, selectedCategory, sortBy]);
 
   const sortOptions = [
     { value: 'title-asc', label: 'A-Z (Alfabetico)' },
@@ -1516,31 +1653,10 @@ export default function POSView({
     String(category || '').toLowerCase().includes(categoryFilterSearch.trim().toLowerCase())
   );
 
-  const handleScroll = (e) => {
-    const { scrollTop, clientHeight, scrollHeight } = e.target;
-    if (scrollHeight - scrollTop <= clientHeight + 400) {
-      if (visibleCount < sortedProducts.length) {
-        setVisibleCount((prev) => prev + POS_BATCH_SIZE);
-      }
-    }
-  };
-
-  const displayedProducts = useMemo(
-    () => sortedProducts.slice(0, visibleCount),
-    [sortedProducts, visibleCount]
-  );
+  const needsOfferCategories = offers.some(offer => offer.productsIncluded?.length);
   const productsByCategory = useMemo(
-    () =>
-      (categories || []).reduce((acc, categoryName) => {
-        acc[categoryName] = (inventory || []).filter((product) =>
-          getProductActiveState(product) &&
-          (Array.isArray(product.categories)
-            ? product.categories.includes(categoryName)
-            : product.category === categoryName)
-        );
-        return acc;
-      }, {}),
-    [categories, inventory]
+    () => needsOfferCategories ? groupProductsByCategory(inventory, categories, getProductActiveState) : {},
+    [categories, inventory, needsOfferCategories],
   );
   const normalizedPosOffers = useMemo(
     () =>
@@ -1567,36 +1683,10 @@ export default function POSView({
       ),
     [normalizedPosOffers]
   );
-  const matchingPosOffers = useMemo(() => {
-    const search = posSearch.trim().toLowerCase();
-    if (!search) return [];
-
-    return normalizedPosOffers.filter((offer) =>
-      offer.name.toLowerCase().includes(search) ||
-      offer.couponCode.toLowerCase().includes(search)
-    );
-  }, [normalizedPosOffers, posSearch]);
-
-  const handlePosSearchKeyDown = (e) => {
-    if (e.key !== 'Enter') return;
-
-    const search = posSearch.trim().toLowerCase();
-    if (!search) return;
-
-    const exactMatch = normalizedPosOffers.find((offer) =>
-      offer.name.toLowerCase() === search || offer.couponCode.toLowerCase() === search
-    );
-
-    if (!exactMatch) return;
-
-    e.preventDefault();
-    handleApplySearchOffer(exactMatch);
-  };
 
   useEffect(() => {
+    if (cart.length === 0) return;
     setPaymentLines((prev) => {
-      if (cart.length === 0) return prev;
-
       const serializeLines = (items) => JSON.stringify(
         items.map((line) => ({
           id: line.id,
@@ -1682,28 +1772,7 @@ export default function POSView({
             </button>
           </div>
 
-          <div className="pos-catalog-search relative min-w-0">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
-            <input
-              type="text"
-              placeholder="Buscar producto..."
-              className="h-8 min-[1920px]:h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-9 text-xs min-[1920px]:text-sm font-semibold text-slate-700 outline-none transition-all focus:bg-white focus:ring-2 focus:ring-fuchsia-500"
-              value={posSearch}
-              onChange={(e) => setPosSearch(e.target.value)}
-              onKeyDown={handlePosSearchKeyDown}
-              autoFocus
-            />
-            {posSearch.trim() !== '' && (
-              <button
-                type="button"
-                onClick={() => setPosSearch('')}
-                className="absolute right-1.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600"
-                title="Limpiar búsqueda"
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
+          <PosCatalogSearch searchStore={posQuery} offers={normalizedPosOffers} onApplyOffer={handleApplySearchOffer} />
           <div className="pos-catalog-category relative min-w-0">
             <button
               type="button"
@@ -1846,13 +1915,13 @@ export default function POSView({
           <div className="pos-catalog-tools flex items-center gap-1.5 min-[1920px]:gap-2">
             {posViewMode === 'grid' && (
               <div className="relative">
-                <button onClick={() => setShowGridMenu(!showGridMenu)} className={`flex h-8 min-[1920px]:h-9 w-9 items-center justify-center rounded-lg border transition-all ${showGridMenu ? 'bg-slate-100 ring-2 ring-slate-200' : 'bg-white hover:bg-slate-50'}`}><SlidersHorizontal size={17} className="text-slate-600" /></button>
+                <button aria-label="Columnas del catálogo" aria-expanded={showGridMenu} onClick={() => setShowGridMenu(!showGridMenu)} className={`flex h-8 min-[1920px]:h-9 w-9 items-center justify-center rounded-lg border transition-all ${showGridMenu ? 'bg-slate-100 ring-2 ring-slate-200' : 'bg-white hover:bg-slate-50'}`}><SlidersHorizontal size={17} className="text-slate-600" /></button>
                 {showGridMenu && (
                   <>
                     <div className="fixed inset-0 z-40" onClick={() => setShowGridMenu(false)}></div>
                     <div className="absolute top-full right-0 mt-2 w-60 bg-white rounded-xl shadow-2xl border border-slate-200 p-5 z-50 animate-in fade-in zoom-in-95">
-                      <div className="flex justify-between items-center mb-4"><span className="text-xs font-bold text-slate-500 uppercase">Tamaño</span><span className="text-xs font-bold text-fuchsia-600 bg-fuchsia-50 px-2 py-1 rounded-md border border-fuchsia-100">{Math.min(gridColumns, maxGridColumns)}x</span></div>
-                      <div className="relative h-6 flex items-center"><input type="range" min="4" max={maxGridColumns} step="1" value={Math.min(gridColumns, maxGridColumns)} onChange={(e) => setGridColumns(Number(e.target.value))} className="custom-range w-full" /></div>
+                      <div className="flex justify-between items-center mb-4"><span className="text-xs font-bold text-slate-500 uppercase">Tamaño</span><span className="text-xs font-bold text-fuchsia-600 bg-fuchsia-50 px-2 py-1 rounded-md border border-fuchsia-100">{gridColumns}x</span></div>
+                      <div className="relative h-6 flex items-center"><input type="range" aria-label="Cantidad de columnas" min={Math.min(4, maxGridColumns)} max={maxGridColumns} step="1" value={gridColumns} onChange={(e) => setGridColumns(Number(e.target.value))} className="custom-range w-full" /></div>
                     </div>
                   </>
                 )}
@@ -1867,53 +1936,19 @@ export default function POSView({
         </div>
 
         {/* Grid / Lista de Productos con onScroll */}
-        <div className="flex-1 overflow-y-auto p-2.5 min-[1920px]:p-3 custom-scrollbar bg-slate-100/50" onScroll={handleScroll}>
-          {matchingPosOffers.length > 0 && (
-            <div className="mb-4 space-y-2">
-              <p className="text-[10px] font-black uppercase tracking-[0.18em] text-emerald-600">Coincidencias en ofertas y descuentos</p>
-              <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
-                {matchingPosOffers.map((offer) => (
-                  <button
-                    key={`match-${offer.id}`}
-                    type="button"
-                    onClick={() => handleApplySearchOffer(offer)}
-                    className={`rounded-xl border px-2.5 py-2.5 text-left shadow-sm transition-all ${
-                      offer.canonical.benefitType === 'combo'
-                        ? 'border-violet-200 bg-violet-50 hover:bg-violet-100'
-                        : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="truncate text-[13px] font-black text-slate-900">{offer.name}</p>
-                        <p className="mt-1 text-[11px] font-medium text-slate-500">
-                          {offer.canonical.benefitType === 'coupon'
-                            ? `Código: ${offer.couponCode || 'SIN-CODIGO'}`
-                            : offer.canonical.benefitType === 'discount'
-                            ? 'Descuento manual'
-                            : 'Combo disponible'}
-                        </p>
-                      </div>
-                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
-                        offer.canonical.benefitType === 'combo'
-                          ? 'bg-violet-100 text-violet-700'
-                          : 'bg-emerald-100 text-emerald-700'
-                      }`}>
-                        {offer.canonical.benefitType === 'combo'
-                          ? 'Combo'
-                          : offer.canonical.discountMode === 'percentage'
-                          ? `${Number(offer.canonical.discountValue || offer.discountValue || 0)}%`
-                          : 'Cupón'}
-                      </span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          
-          {posViewMode === 'grid' ? (
-            <div className="pos-product-grid grid gap-2 min-[1920px]:gap-2.5" style={{ '--pos-grid-columns': gridColumns }}>
+        <PosCatalogResults
+          searchStore={posQuery}
+          catalog={catalog}
+          offers={normalizedPosOffers}
+          onApplyOffer={handleApplySearchOffer}
+          selectedCategory={selectedCategory}
+          sortBy={sortBy}
+          posViewMode={posViewMode}
+          batchSize={posViewMode === 'grid' ? Math.max(20, gridColumns * (isWideLayout ? 6 : 4)) : 30}
+          hoverPreviewRef={hoverPreviewRef}
+        >
+          {(displayedProducts) => posViewMode === 'grid' ? (
+            <div ref={productGridRef} className="pos-product-grid grid gap-2 min-[1920px]:gap-2.5" style={{ '--pos-grid-columns': gridColumns }}>
               
               {/* TARJETA: ARTÍCULO PERSONALIZADO (GRILLA) */}
               <button
@@ -1961,15 +1996,16 @@ export default function POSView({
                         </div>
                       )}
 
-                      <div className={`absolute right-1.5 top-1.5 z-20 rounded px-1.5 py-0.5 text-[9px] font-bold shadow-sm backdrop-blur-sm min-[1920px]:right-2 min-[1920px]:top-2 min-[1920px]:px-2 min-[1920px]:text-[10px] ${stockBadgeClass}`}>
-                        {isOutOfStock ? 'SIN STOCK' : (isWeight ? formatWeight(effectiveStock) : `${effectiveStock} u.`)}
-                      </div>
-                      
-                      {isWeight && !isOutOfStock && (
-                        <div className="absolute left-1.5 top-1.5 z-20 flex items-center gap-0.5 rounded bg-amber-500 px-1.5 py-0.5 text-[9px] font-bold text-white shadow-sm min-[1920px]:left-2 min-[1920px]:top-2">
-                          <Scale size={8} /> PESO
+                      <div className="absolute inset-x-1.5 top-1.5 z-20 flex flex-row-reverse flex-wrap justify-between gap-0.5 min-[1920px]:inset-x-2 min-[1920px]:top-2">
+                        <div className={`pos-stock-badge rounded py-0.5 text-[9px] font-bold shadow-sm min-[1920px]:px-2 min-[1920px]:text-[10px] ${gridColumns > 6 ? 'px-1' : 'px-1.5'} ${stockBadgeClass}`}>
+                          {isOutOfStock ? 'SIN STOCK' : (isWeight ? formatWeight(effectiveStock) : `${effectiveStock} u.`)}
                         </div>
-                      )}
+                        {isWeight && !isOutOfStock && (
+                          <div className="mr-auto flex items-center gap-0.5 rounded bg-amber-500 px-1.5 py-0.5 text-[9px] font-bold text-white shadow-sm">
+                            <Scale size={8} /> PESO
+                          </div>
+                        )}
+                      </div>
                     </div>
                     <div className={`z-20 flex w-full flex-1 flex-col ${isOutOfStock ? 'bg-slate-100' : 'bg-white'} ${gridColumns > 6 ? 'p-1.5' : 'p-2 min-[1920px]:p-2.5'}`}>
                       <h3 className={`mb-0.5 line-clamp-2 font-bold leading-snug ${gridColumns > 6 ? 'text-[10px]' : 'text-[12px] min-[1920px]:text-[13px]'} ${expired ? 'text-red-700' : isOutOfStock ? 'text-slate-600' : 'text-slate-800'}`} title={product.title}>
@@ -2173,14 +2209,7 @@ export default function POSView({
               })}
             </div>
           )}
-
-          {filteredProducts.length === 0 && (
-             <div className="mt-10 flex flex-col items-center justify-center text-slate-400">
-                <Package size={48} className="mb-3 opacity-50" />
-                <p>No se encontraron productos en el inventario</p>
-             </div>
-          )}
-        </div>
+        </PosCatalogResults>
       </div>
 
       <div
@@ -2211,9 +2240,11 @@ export default function POSView({
                   const isActive = String(tab.id) === String(activeCartId);
                   const itemCount = getPosCartItemCount(tab);
                   const visibleTabNumber = tabIndex + 1;
+                  const tabLabel = `Carrito ${visibleTabNumber}`;
                   const tabClientName = tab.selectedClient?.id === 'guest'
                     ? 'Consumidor final'
                     : tab.selectedClient?.name || '';
+                  const tabDetails = [tabClientName, `${itemCount} ${itemCount === 1 ? 'ítem' : 'ítems'}`].filter(Boolean).join(' · ');
 
                   return (
                     <div
@@ -2227,17 +2258,13 @@ export default function POSView({
                         className="pos-cart-tab-select text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400/50"
                         role="tab"
                         aria-selected={isActive}
-                        aria-label={`Carrito ${visibleTabNumber}`}
-                        title={tabClientName ? `Carrito ${visibleTabNumber} · ${tabClientName}` : `Carrito ${visibleTabNumber}`}
+                        aria-label={tabLabel}
+                        aria-description={tabDetails}
+                        title={`${tabLabel} · ${tabDetails}`}
                       >
                         <span className="pos-cart-tab-label min-w-0 flex-1 truncate text-[11px] font-black tabular-nums">
-                          {visibleTabNumber}
+                          <span className="pos-cart-tab-prefix">Carrito </span>{visibleTabNumber}
                         </span>
-                        {itemCount > 0 && (
-                          <span className="pos-cart-tab-count inline-flex min-w-4 items-center justify-center rounded px-1 text-[9px] font-black tabular-nums">
-                            {itemCount}
-                          </span>
-                        )}
                       </button>
                       <button
                         type="button"
@@ -2275,7 +2302,7 @@ export default function POSView({
           />
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto space-y-1.5 p-2 min-[1920px]:space-y-2 min-[1920px]:p-2.5">
+        <div className="pos-cart-items scrollbar-visible min-h-0 flex-1 overflow-y-auto space-y-1.5 p-2 min-[1920px]:space-y-2 min-[1920px]:p-2.5">
           {cart.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-slate-300">
               <ShoppingCart size={64} className="mb-4 opacity-50" />
@@ -2307,7 +2334,7 @@ export default function POSView({
                 : [];
 
               return (
-                <div key={`${item.id}-${item.isReward ? 'r' : 'p'}`} className={`pos-cart-item group flex gap-1.5 rounded-lg border p-1.5 shadow-sm transition-colors min-[1920px]:gap-2 min-[1920px]:p-2 ${item.isReward ? 'bg-fuchsia-50 border-fuchsia-100' : isWeight ? 'bg-amber-50/30 border-amber-100' : isDiscount ? 'bg-emerald-50/50 border-emerald-200' : isCustom ? 'bg-indigo-50/40 border-indigo-100' : isCombo ? 'bg-violet-50/50 border-violet-200' : 'bg-white hover:border-fuchsia-200'}`}>
+                <div key={`${item.id}-${item.isReward ? 'r' : 'p'}`} className={`pos-cart-item group flex rounded-lg border shadow-sm transition-colors ${item.isReward ? 'bg-fuchsia-50 border-fuchsia-100' : isWeight ? 'bg-amber-50/30 border-amber-100' : isDiscount ? 'bg-emerald-50/50 border-emerald-200' : isCustom ? 'bg-indigo-50/40 border-indigo-100' : isCombo ? 'bg-violet-50/50 border-violet-200' : 'bg-white hover:border-fuchsia-200'}`}>
                   <div className={`relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border min-[1920px]:h-10 min-[1920px]:w-10 ${item.isReward ? 'bg-fuchsia-100' : isCombo ? 'bg-violet-100' : isDiscount ? 'bg-emerald-100' : 'bg-slate-50'}`}>
                     {cartItemImage ? (
                       <img src={cartItemImage} alt="" loading="lazy" decoding="async" fetchpriority="low" className="w-full h-full object-cover" />
@@ -2327,7 +2354,7 @@ export default function POSView({
                     {isWeight && <div className="absolute bottom-0 right-0 bg-amber-500 rounded-tl px-0.5 py-0.5"><Scale size={7} className="text-white" /></div>}
                   </div>
                   
-                  <div className="flex-1 min-w-0 flex flex-col justify-between">
+                  <div className="pos-cart-item-details flex-1 min-w-0 flex flex-col justify-between">
                     <div className="flex justify-between items-start gap-2">
                       <h4 className={`line-clamp-2 text-[11px] font-bold leading-tight min-[1920px]:text-[12px] ${item.isReward ? 'text-fuchsia-700' : isDiscount ? 'text-emerald-700' : isCustom ? 'text-indigo-800' : isCombo ? 'text-violet-800' : expired ? 'text-red-700' : 'text-slate-800'}`}>
                         {item.isReward && <Gift size={11} className="inline mr-1 text-fuchsia-500" />}
@@ -2364,16 +2391,16 @@ export default function POSView({
                       </div>
                     )}
                     
-                    <div className="flex justify-between items-end">
+                    <div className="flex justify-between items-end gap-2">
                       {isWeight ? (
                         <div className="flex items-center gap-1">
                           {isEditingWeight ? (
                             <div className="flex items-center gap-1">
-                              <input type="number" min="1" autoFocus className="w-14 rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-center outline-none focus:ring-1 focus:ring-amber-500" value={editingWeightValue} onChange={(e) => setEditingWeightValue(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleSaveWeightEdit(item.id); if (e.key === 'Escape') setEditingWeightItemId(null); }} onBlur={() => handleSaveWeightEdit(item.id)} />
+                              <input type="number" min="1" autoFocus className="pos-cart-weight-input w-14 rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[11px] font-bold text-center outline-none focus:ring-1 focus:ring-amber-500" value={editingWeightValue} onChange={(e) => setEditingWeightValue(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleSaveWeightEdit(item.id); if (e.key === 'Escape') setEditingWeightItemId(null); }} onBlur={() => handleSaveWeightEdit(item.id)} />
                               <span className="text-[10px] text-amber-600 font-bold">g</span>
                             </div>
                           ) : (
-                            <button onClick={() => { setEditingWeightItemId(item.id); setEditingWeightValue(String(item.quantity)); }} className="flex items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 transition-colors hover:bg-amber-200 min-[1920px]:rounded-lg min-[1920px]:text-[11px]" title="Click para editar gramos">
+                            <button onClick={() => { setEditingWeightItemId(item.id); setEditingWeightValue(String(item.quantity)); }} className="pos-cart-weight-button flex items-center gap-1 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 transition-colors hover:bg-amber-200 min-[1920px]:rounded-lg min-[1920px]:text-[11px]" title="Click para editar gramos">
                               <Scale size={9} />
                               {formatWeight(item.quantity)}
                               <Edit2 size={8} className="ml-0.5 opacity-50" />
@@ -2381,7 +2408,7 @@ export default function POSView({
                           )}
                         </div>
                       ) : (
-                        <div className="pos-cart-quantity flex items-center gap-1 rounded-md border bg-slate-50 p-[2px]">
+                        <div className="pos-cart-quantity flex shrink-0 items-center gap-1 rounded-md border bg-slate-50 p-px">
                           <button onClick={() => updateCartItemQty(item.id, item.quantity - 1)} className="flex h-4 w-4 items-center justify-center rounded bg-white shadow-sm hover:text-red-500 disabled:opacity-50 min-[1920px]:h-5 min-[1920px]:w-5" disabled={item.quantity <= 1 || item.isReward || isDiscount}><Minus size={10} /></button>
                           <input
                             type="number"
@@ -2398,7 +2425,7 @@ export default function POSView({
                           <button onClick={() => updateCartItemQty(item.id, item.quantity + 1)} className="flex h-4 w-4 items-center justify-center rounded bg-white shadow-sm hover:text-green-500 disabled:opacity-50 min-[1920px]:h-5 min-[1920px]:w-5" disabled={item.isReward || isCombo || isDiscount}><Plus size={10} /></button>
                         </div>
                       )}
-                      <p className={`pos-line-price text-[12px] font-bold min-[1920px]:text-[13px] ${item.isReward ? 'text-fuchsia-600' : isDiscount ? 'text-emerald-600' : isCombo ? 'text-violet-700' : 'text-slate-800'}`}>
+                      <p className={`pos-line-price shrink-0 text-[12px] font-bold min-[1920px]:text-[13px] ${item.isReward ? 'text-fuchsia-600' : isDiscount ? 'text-emerald-600' : isCombo ? 'text-violet-700' : 'text-slate-800'}`}>
                         {item.isReward ? (
                           <span className="font-black text-fuchsia-600">-<FancyPrice amount={Math.abs(getPosLineSubtotal(item))} /></span>
                         ) : isDiscount ? (
@@ -2432,10 +2459,10 @@ export default function POSView({
               className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors ${
                 hasPosBag
                   ? 'border-fuchsia-500 bg-fuchsia-600 text-white'
-                  : 'border-slate-300 bg-slate-50 text-transparent group-hover:border-fuchsia-300'
+                  : 'border-slate-300 bg-slate-50 group-hover:border-fuchsia-300'
               }`}
             >
-              <CheckCircle size={13} strokeWidth={3} />
+              {hasPosBag && <CheckCircle size={13} strokeWidth={3} />}
             </span>
             <ShoppingBag
               size={15}
@@ -2844,33 +2871,7 @@ export default function POSView({
         </>
       )}
 
-      {productHoverPreview && (
-        <div
-          className="pointer-events-none fixed z-[90] overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl ring-1 ring-black/5 animate-in fade-in zoom-in-95 duration-100"
-          style={{
-            left: productHoverPreview.x,
-            top: productHoverPreview.y,
-            width: productHoverPreview.size,
-          }}
-        >
-          <div
-            className="bg-slate-100"
-            style={{ width: productHoverPreview.size, height: productHoverPreview.size }}
-          >
-            <img
-              src={productHoverPreview.src}
-              alt={productHoverPreview.title}
-              className="h-full w-full object-cover"
-              decoding="async"
-            />
-          </div>
-          <div className="border-t border-slate-100 bg-white px-2.5 py-2">
-            <p className="truncate text-[11px] font-black leading-tight text-slate-800">
-              {productHoverPreview.title}
-            </p>
-          </div>
-        </div>
-      )}
+      <ProductHoverPreview ref={hoverPreviewRef} />
 
     </div>
   );

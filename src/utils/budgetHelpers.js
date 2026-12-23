@@ -1,4 +1,5 @@
-import { formatDateAR, formatTimeAR, formatWeight } from './helpers.js';
+import { formatWeight } from './helpers.js';
+import { formatOrderCreatedAt, formatOrderPickupDate } from './orderDates.js';
 import { normalizeFinalSalePrice } from './finalSalePrice.js';
 
 const asArray = (value) => (Array.isArray(value) ? value : []);
@@ -201,9 +202,9 @@ export const buildBudgetExportConfig = (record = {}) => {
     clientPhone: toText(safeRecord.customerPhone),
     clientEvent: toText(safeRecord.eventLabel),
     createdAtLabel: safeRecord.type === 'order' ? 'Pedido hecho el' : 'Presupuesto hecho el',
-    createdAtDisplay: safeRecord.createdAt ? `${formatDateAR(safeRecord.createdAt)} - ${formatTimeAR(safeRecord.createdAt)} hs` : '',
+    createdAtDisplay: formatOrderCreatedAt(safeRecord),
     pickupDateLabel: 'Fecha de retiro',
-    pickupDate: safeRecord.pickupDate ? formatDateAR(`${safeRecord.pickupDate}T12:00:00`) : '',
+    pickupDate: safeRecord.pickupDate ? formatOrderPickupDate(safeRecord.pickupDate) : '',
     financialSummary: {
       totalAmount,
       depositAmount,

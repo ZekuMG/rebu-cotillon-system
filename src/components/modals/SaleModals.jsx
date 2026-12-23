@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useRef } from 'react';
+import useDialogFocus from '../../hooks/useDialogFocus';
 import logoImg from '../../assets/logo-rebu.jpg';
 import {
   X,
@@ -515,21 +516,24 @@ export const SaleSuccessModal = ({ transaction, onClose, onPrint }) => {
 };
 
 export const TicketModal = ({ transaction, onClose, onPrint }) => {
+  const dialogRef = useRef(null);
+  const busyRef = useRef(false);
+  useDialogFocus(dialogRef, onClose, busyRef, Boolean(transaction));
   if (!transaction) return null;
 
   return (
-    <div className="ticket-view-modal fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="ticket-view-panel flex max-h-[92vh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+    <div className="ticket-view-modal fixed inset-0 z-[160] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+      <div ref={dialogRef} role="dialog" aria-label="Visualización del ticket" aria-modal="true" tabIndex={-1} className="ticket-view-panel flex max-h-[92vh] w-full max-w-md flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
         <div className="ticket-view-header flex items-center justify-between border-b bg-slate-100 px-5 py-4 shrink-0">
           <h3 className="flex items-center gap-2 font-bold text-slate-800">
             <FileOutput size={18} /> Visualización Ticket
           </h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600">
+          <button type="button" aria-label="Cerrar ticket" onClick={onClose} className="text-slate-400 hover:text-slate-600">
             <X size={20} />
           </button>
         </div>
 
-        <div className="ticket-view-body flex justify-center overflow-y-auto bg-slate-200 px-7 py-8">
+        <div className="ticket-view-body flex items-start justify-center overflow-y-auto overscroll-contain bg-slate-200 px-7 py-8">
           <div className="ticket-view-ticket-frame rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
             <div className="ticket-view-ticket-paper rounded-xl bg-white px-3 py-4">
               <TicketPrintLayout transaction={transaction} />

@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
   dashboardWidgetsShareSources,
+  getDashboardDayReadRange,
+  getDashboardPeriodBackfillSources,
   getDashboardWidgetDataState,
   isDashboardSourceStale,
+  makeDashboardDayRecordFilter,
 } from '../src/utils/dashboardPeriodAvailability.js';
 
 const freshSources = {
@@ -13,16 +16,44 @@ const freshSources = {
   inventory: { loading: false, stale: false },
 };
 
-test('hoy queda visible con una carga reciente aunque el historial completo no exista', () => {
+test('cada período pide solo las fuentes sin cobertura', () => {
+  assert.deepEqual(getDashboardPeriodBackfillSources('week', { transactions: false, expenses: false }), ['transactions', 'expenses']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('week', { transactions: true, expenses: false }), ['expenses']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('week', { transactions: true, expenses: true }), []);
+  assert.deepEqual(getDashboardPeriodBackfillSources('month', { transactions: false, expenses: false }), ['transactions', 'expenses']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('year', { transactions: false, expenses: true }), ['transactions']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('day', { transactions: false, expenses: true }), ['transactions']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('week', null), []);
+});
+
+test('hoy queda visible con su día verificado aunque el historial completo no exista', () => {
+  const date = '2026-12-15';
+  const periodCoverage = { transactions: false, expenses: false, day: { transactions: date } };
   const state = getDashboardWidgetDataState({
     widgetKey: 'revenue',
     filter: 'day',
     sourceState: freshSources,
-    periodCoverage: { transactions: false, expenses: false },
+    periodCoverage,
+    date,
   });
 
   assert.equal(state.needsAttention, false);
   assert.equal(state.periodLabel, 'Hoy');
+  assert.deepEqual(getDashboardPeriodBackfillSources('day', periodCoverage, date), ['expenses']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('day', periodCoverage, '2026-12-16'), ['transactions', 'expenses']);
+  assert.deepEqual(getDashboardPeriodBackfillSources('week', periodCoverage, date), ['transactions', 'expenses']);
+});
+
+test('la consulta diaria incluye medianoche local y excluye la siguiente medianoche', () => {
+  const day = getDashboardDayReadRange(new Date(2026, 11, 31, 23, 59));
+  const includes = makeDashboardDayRecordFilter(day, ({ when }) => when && new Date(when));
+  assert.equal(day.date, '2026-12-31');
+  assert.equal(new Date(day.start).getHours(), 0);
+  assert.equal(new Date(day.end).getDate(), 1);
+  assert.equal(includes({ when: day.start }), true);
+  assert.equal(includes({ when: day.end }), false);
+  assert.equal(includes({ when: new Date(Date.parse(day.start) - 1) }), false);
+  assert.equal(includes({}), false);
 });
 
 test('semana marca el KPI de ventas hasta completar transacciones', () => {
@@ -60,7 +91,15 @@ test('ganancia neta exige ventas y gastos completos', () => {
   assert.deepEqual(state.staleSources, ['expenses']);
 });
 
-test('los widgets inferiores no reciben el tratamiento de cobertura', () => {
+test('pagos y ranking esperan ventas, y actividad solo espera las fuentes que muestra', () => {
+  const config = { filter: 'year', sourceState: freshSources, periodCoverage: { transactions: false, expenses: true } };
+  for (const widgetKey of ['payments', 'topProducts', 'financialActivity']) {
+    assert.deepEqual(getDashboardWidgetDataState({ ...config, widgetKey }).incompleteSources, ['transactions']);
+  }
+  assert.equal(getDashboardWidgetDataState({ ...config, widgetKey: 'financialActivity', expensesOnly: true }).needsAttention, false);
+});
+
+test('alertas de inventario siguen independientes del rango', () => {
   const state = getDashboardWidgetDataState({
     widgetKey: 'lowStock',
     filter: 'year',

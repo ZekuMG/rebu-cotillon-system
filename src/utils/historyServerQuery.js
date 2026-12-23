@@ -37,14 +37,15 @@ export const getHistorySearchTokens = (query = '') =>
  */
 export const isTestModeSearch = (query = '') => foldHistoryText(query) === 'test';
 
+const buenosAiresDay = new Intl.DateTimeFormat('en-CA', {
+  timeZone: BUENOS_AIRES,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 /** Fecha de hoy en Buenos Aires como YYYY-MM-DD. */
-export const getTodayInBuenosAires = (now = new Date()) =>
-  new Intl.DateTimeFormat('en-CA', {
-    timeZone: BUENOS_AIRES,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(now);
+export const getTodayInBuenosAires = (now = new Date()) => buenosAiresDay.format(now);
 
 const shiftIsoDate = (isoDate, days) => {
   const [year, month, day] = String(isoDate).split('-').map(Number);
@@ -70,9 +71,8 @@ const earlierDate = (a, b) => {
 };
 
 /**
- * Cruza el selector "Todas / Solo Hoy / Solo Historial" con el rango de fechas
- * elegido a mano. Gana siempre el mas angosto: "Solo Historial" no puede
- * devolver ventas de hoy aunque el rango llegue hasta hoy.
+ * Intersección del período de ventas o gastos y las fechas manuales.
+ * Si el inicio supera al fin, ningún movimiento puede cumplir ambos filtros.
  */
 export const resolveHistoryDateRange = ({
   viewMode = 'all',
@@ -83,16 +83,28 @@ export const resolveHistoryDateRange = ({
   let start = normalizeIsoDate(dateStart);
   let end = normalizeIsoDate(dateEnd);
 
-  if (viewMode === 'today') {
-    start = laterDate(start, today);
+  if (viewMode === 'history' || viewMode === 'yesterday') {
+    const yesterday = shiftIsoDate(today, -1);
+    if (viewMode === 'yesterday') start = laterDate(start, yesterday);
+    end = earlierDate(end, yesterday);
+  } else if (['today', '7d', '30d', 'month'].includes(viewMode)) {
+    let firstDay = today;
+    if (viewMode === '7d') firstDay = shiftIsoDate(today, -6);
+    if (viewMode === '30d') firstDay = shiftIsoDate(today, -29);
+    if (viewMode === 'month') firstDay = today.slice(0, 8) + '01';
+    start = laterDate(start, firstDay);
     end = earlierDate(end, today);
-    start = today;
-    end = today;
-  } else if (viewMode === 'history') {
-    end = earlierDate(end, shiftIsoDate(today, -1));
   }
 
   return { start: start || null, end: end || null };
+};
+
+/** Compara días completos, incluidos ambos extremos, igual que la consulta SQL. */
+export const matchesHistoryDateRange = (date, { start, end }, formatDay = getTodayInBuenosAires) => {
+  if (!start && !end) return true;
+  if (!Number.isFinite(date?.getTime?.())) return false;
+  const day = formatDay(date);
+  return (!start || day >= start) && (!end || day <= end);
 };
 
 const splitCategoryText = (value = '') =>

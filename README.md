@@ -3,7 +3,7 @@
 Documentacion tecnica y funcional del Punto de Venta Rebu Cotillon.
 
 Ultima actualizacion: Abril 2026  
-Version app: 1.0.7  
+La versión de la app figura en [package.json](./package.json).
 Stack principal: React 18, Vite, Electron, Supabase y Tailwind CSS.
 
 ---
@@ -293,11 +293,14 @@ Ejecutar solo Electron sobre build existente:
 npm run electron:dev
 ```
 
-Empaquetar app:
+Preparar y verificar el instalador local de Windows x64 sin publicar
 
 ```bash
-npm run electron:build
+npm run electron:prepare
+npm run verify:release
 ```
+
+Los comandos `electron:build` y `publish` tienen activada la publicación automática. Los controles de base de datos y la secuencia de despliegue están en [Rebu 1.2.63](./docs/RELEASE_1.2.63.md).
 
 ---
 

@@ -1,11 +1,15 @@
 {
   "name": "cotillon-rebu-system",
   "productName": "Rebu Cotillón",
-  "version": "1.2.62",
+  "version": "1.2.63",
   "private": true,
   "main": "electron-main.cjs",
   "type": "module",
   "scripts": {
+    "dev:purchases": "vite --config purchases/vite.config.js",
+    "build:purchases": "vite build --config purchases/vite.config.js",
+    "preview:purchases": "vite preview --config purchases/vite.config.js",
+    "test:purchases:db": "node scripts/verify-mobile-purchases.mjs",
     "dev:mobile": "vite --config mobile/vite.config.js",
     "build:mobile": "vite build --config mobile/vite.config.js",
     "preview:mobile": "vite preview --config mobile/vite.config.js",
@@ -24,7 +28,10 @@
     "publish": "dotenv electron-builder -- --publish always",
     "dev:fresh": "npm run build && npm run electron:dev",
     "audit:pcs": "node scripts/audit-pcs-con-sesion.mjs",
-    "audit:vinculos": "node scripts/audit-vinculos-auth.mjs"
+    "audit:vinculos": "node scripts/audit-vinculos-auth.mjs",
+    "electron:prepare": "vite build && electron-builder --win nsis --x64 --publish never",
+    "verify:release": "node scripts/verify-release-artifacts.cjs",
+    "test:sale-documentation": "node scripts/verify-sale-documentation.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.95.3",
@@ -38,17 +45,18 @@
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.5.14",
+    "@electron/asar": "4.3.4",
     "@eslint/js": "^9.13.0",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-legacy": "5.3.2",
-    "@vitejs/plugin-react": "^4.3.3",
+    "@vitejs/plugin-react": "^5.2.0",
     "autoprefixer": "^10.4.21",
     "concurrently": "^9.0.1",
     "cross-env": "^7.0.3",
     "dotenv-cli": "^11.0.0",
-    "electron": "^33.0.2",
-    "electron-builder": "^25.1.8",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
     "eslint": "^9.13.0",
     "eslint-plugin-react": "^7.37.1",
     "eslint-plugin-react-hooks": "^5.0.0",
@@ -58,8 +66,7 @@
     "playwright": "^1.61.1",
     "postcss": "^8.5.6",
     "tailwindcss": "^3.4.17",
-    "terser": "5.46.0",
-    "vite": "^5.4.9",
+    "vite": "^7.3.8",
     "wait-on": "^8.0.1"
   },
   "build": {
@@ -71,6 +78,7 @@
       "electron-whatsapp-bridge.cjs",
       "electron-supplier-price-report.cjs",
       "electron-export-pdf.cjs",
+      "electron-supplier-cart.cjs",
       "electron-update-manager.cjs",
       "preload.cjs",
       "public/**/*"
@@ -80,18 +88,35 @@
     },
     "win": {
       "target": "nsis",
-      "icon": "public/icon.ico"
+      "icon": "public/rebu-logo.png"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "artifactName": "${name}-setup-${version}.${ext}"
     },
     "publish": {
       "provider": "github",
       "owner": "ZekuMG",
       "repo": "rebu-cotillon-system"
+    }
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "7.8.6"
+    },
+    "app-builder-lib": {
+      "semver": "7.8.6",
+      "minimatch": "11.0.22",
+      "tar": "8.2.0"
+    },
+    "@electron/universal": {
+      "minimatch": "11.0.22"
+    },
+    "node-gyp": {
+      "tar": "8.2.0"
     }
   }
 }

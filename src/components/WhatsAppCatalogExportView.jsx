@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,7 +12,9 @@ import {
   Tags,
 } from 'lucide-react';
 import { FancyPrice } from './FancyPrice';
+import useIncrementalFeed from '../hooks/useIncrementalFeed';
 import { getProductImageUrl } from '../utils/productImages';
+import { getSearchTerms, normalizeSearchText } from '../utils/searchText';
 
 const WHATSAPP_CATALOG_COLUMNS = [
   'id',
@@ -30,13 +32,6 @@ const WHATSAPP_CATALOG_COLUMNS = [
 ];
 const CATALOG_VISIBLE_BATCH_SIZE = 120;
 
-const normalizeText = (value) =>
-  String(value || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
-
 const csvEscape = (value) => {
   const text = String(value ?? '');
   if (/[",\n\r;]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
@@ -44,7 +39,7 @@ const csvEscape = (value) => {
 };
 
 const slugifyFilePart = (value) => {
-  const slug = normalizeText(value)
+  const slug = normalizeSearchText(value)
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return slug || 'sin-categoria';
@@ -142,6 +137,92 @@ const downloadCsv = (fileName, rows) => {
   URL.revokeObjectURL(url);
 };
 
+const CatalogProductRow = React.memo(function CatalogProductRow({ product, isSelected, toggleProduct }) {
+  return (
+    <tr
+      className={`h-14 border-b border-slate-100 transition-colors last:border-b-0 ${
+        isSelected ? 'bg-emerald-50/60' : 'hover:bg-slate-50'
+      }`}
+    >
+      <td className="p-0 text-center align-middle">
+        <button
+          type="button"
+          onClick={() => toggleProduct(product.id)}
+          aria-label={`Seleccionar ${product.title || 'producto sin nombre'}`}
+          aria-pressed={isSelected}
+          className={`transition-colors ${isSelected ? 'text-emerald-600' : 'text-slate-300 hover:text-slate-500'}`}
+        >
+          {isSelected ? <CheckSquare size={14} /> : <Square size={14} />}
+        </button>
+      </td>
+      <td className="p-0 align-middle">
+        <div className="flex h-14 items-center px-2">
+          {product.catalogImageUrl ? (
+            <img
+              src={product.catalogImageUrl}
+              alt={product.title}
+              loading="lazy"
+              decoding="async"
+              fetchpriority="low"
+              className="h-10 w-10 rounded-md border border-slate-200 object-cover"
+            />
+          ) : (
+            <span className="flex h-10 w-10 items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-slate-300">
+              <ImageIcon size={14} />
+            </span>
+          )}
+        </div>
+      </td>
+      <td className="min-w-0 p-0 align-middle">
+        <div className="flex min-h-14 min-w-0 flex-col justify-center gap-0.5 px-2 py-1">
+          <p className="line-clamp-2 break-words text-xs font-black leading-tight text-slate-900" title={product.title}>
+            {product.title || 'Sin nombre'}
+          </p>
+          <p className="truncate text-[10px] font-bold text-slate-500" title={String(getProductSku(product) || '')}>
+            SKU {getProductSku(product) || '-'} · {product.product_type === 'weight' ? 'Por kg' : 'Por unidad'}
+          </p>
+        </div>
+      </td>
+      <td className="p-0 align-middle">
+        <div className="px-2">
+          <p className="line-clamp-2 break-words text-xs font-black leading-tight text-slate-700" title={product.catalogCategories.join(', ')}>
+            {product.catalogPrimaryCategory}
+          </p>
+        </div>
+      </td>
+      <td className="p-0 text-right align-middle">
+        <div className="px-2 text-xs font-black tabular-nums text-slate-900">
+          <FancyPrice amount={product.catalogPrice} />
+        </div>
+      </td>
+      <td className="p-0 text-center align-middle">
+        <span className={`break-words text-xs font-black tabular-nums ${
+          Number(product.stock || 0) > 0
+            ? 'text-emerald-700'
+            : 'text-rose-700'
+        }`}>
+          {Number(product.stock || 0)}{product.product_type === 'weight' ? 'g' : 'u'}
+        </span>
+      </td>
+      <td className="p-0 align-middle">
+        <div className="flex items-center gap-1 px-2 py-1 text-[11px] font-bold leading-snug">
+          {product.catalogReady ? (
+            <span className="inline-flex items-center gap-1 text-emerald-700">
+              <CheckCircle2 size={13} />
+              Listo
+            </span>
+          ) : (
+            <span className="inline-flex items-start gap-1 text-amber-700">
+              <AlertTriangle size={13} className="mt-px shrink-0" />
+              {product.catalogIssues.join(' · ')}
+            </span>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export default function WhatsAppCatalogExportView({ inventory = [], categories = [] }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('Todas');
@@ -156,6 +237,9 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
         const issues = getCatalogIssues(product);
         return {
           ...product,
+          catalogSearchText: normalizeSearchText([
+            product.title, product.barcode, product.code, product.sku, productCategories.join(' '),
+          ].filter(Boolean).join(' ')),
           catalogCategories: productCategories,
           catalogPrimaryCategory: productCategories[0] || 'Sin categoria',
           catalogIssues: issues,
@@ -174,8 +258,7 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
     return [...values].filter(Boolean).sort((a, b) => String(a).localeCompare(String(b)));
   }, [catalogProducts, categories]);
 
-  const filteredProducts = useMemo(() => {
-    const words = normalizeText(searchTerm).split(/\s+/).filter(Boolean);
+  const eligibleProducts = useMemo(() => {
     return catalogProducts.filter((product) => {
       const matchesCategory =
         selectedCategory === 'Todas' ||
@@ -188,31 +271,22 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
       if (statusFilter === 'no_photo' && product.catalogImageUrl) return false;
       if (statusFilter === 'no_stock' && Number(product.stock || 0) > 0) return false;
 
-      if (words.length === 0) return true;
-      const searchable = normalizeText([
-        product.title,
-        product.barcode,
-        product.code,
-        product.sku,
-        product.catalogCategories.join(' '),
-      ].filter(Boolean).join(' '));
-      return words.every((word) => searchable.includes(word));
+      return true;
     });
-  }, [catalogProducts, searchTerm, selectedCategory, statusFilter]);
+  }, [catalogProducts, selectedCategory, statusFilter]);
+
+  const filteredProducts = useMemo(() => {
+    const words = getSearchTerms(searchTerm);
+    if (!words.length) return eligibleProducts;
+    return eligibleProducts.filter((product) => words.every((word) => product.catalogSearchText.includes(word)));
+  }, [eligibleProducts, searchTerm]);
 
   const selectedIdsSet = useMemo(() => new Set(selectedIds.map(String)), [selectedIds]);
-  const [visibleCount, setVisibleCount] = useState(() =>
-    Math.min(CATALOG_VISIBLE_BATCH_SIZE, filteredProducts.length)
-  );
-
-  useEffect(() => {
-    setVisibleCount(Math.min(CATALOG_VISIBLE_BATCH_SIZE, filteredProducts.length));
-  }, [filteredProducts.length, searchTerm, selectedCategory, statusFilter]);
-
-  const visibleProducts = useMemo(
-    () => filteredProducts.slice(0, visibleCount),
-    [filteredProducts, visibleCount]
-  );
+  const { visibleItems: visibleProducts, handleScroll, scrollRef } = useIncrementalFeed(filteredProducts, {
+    batchSize: CATALOG_VISIBLE_BATCH_SIZE,
+    threshold: 180,
+    resetKey: `${selectedCategory}|${statusFilter}|${searchTerm}`,
+  });
 
   const selectedProducts = useMemo(
     () => catalogProducts.filter((product) => selectedIdsSet.has(String(product.id))),
@@ -242,13 +316,13 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
     visibleProducts.length > 0 &&
     visibleProducts.every((product) => selectedIdsSet.has(String(product.id)));
 
-  const toggleProduct = (productId) => {
+  const toggleProduct = useCallback((productId) => {
     setSelectedIds((current) => {
       const productKey = String(productId);
       const exists = current.some((id) => String(id) === productKey);
       return exists ? current.filter((id) => String(id) !== productKey) : [...current, productId];
     });
-  };
+  }, []);
 
   const toggleVisibleProducts = () => {
     const visibleIds = visibleProducts.map((product) => product.id);
@@ -275,17 +349,6 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
       return [...next.values()];
     });
   };
-
-  const handleCatalogScroll = useCallback((event) => {
-    const element = event.currentTarget;
-    const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
-    if (remaining > 180) return;
-
-    setVisibleCount((current) => {
-      if (current >= filteredProducts.length) return current;
-      return Math.min(current + CATALOG_VISIBLE_BATCH_SIZE, filteredProducts.length);
-    });
-  }, [filteredProducts.length]);
 
   const handleExportSelected = () => {
     if (selectedProducts.length === 0) return;
@@ -316,33 +379,11 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      <aside className="w-[300px] shrink-0 border-r border-slate-200 bg-slate-50/80">
-        <div className="h-1 bg-emerald-500" />
-        <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3 custom-scrollbar">
-          <section className="rounded-lg border border-slate-200 bg-white p-3">
-            <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Catalogo WhatsApp</p>
-            <h2 className="mt-1 text-lg font-black text-slate-900">Seleccion y exportacion</h2>
-            <p className="mt-1 text-[11px] font-bold leading-snug text-slate-500">
-              Solo lectura: prepara CSV con precio real, categoria e imagen publica.
-            </p>
-          </section>
-
-          <section className="grid grid-cols-2 gap-2">
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-2.5">
-              <p className="text-[10px] font-black uppercase text-emerald-700">Listos</p>
-              <p className="mt-1 text-xl font-black tabular-nums text-emerald-900">{catalogStats.readyCount}</p>
-            </div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5">
-              <p className="text-[10px] font-black uppercase text-amber-700">Revisar</p>
-              <p className="mt-1 text-xl font-black tabular-nums text-amber-900">{catalogStats.reviewCount}</p>
-            </div>
-          </section>
-
+      <aside className="flex w-[300px] shrink-0 flex-col border-r border-slate-200 bg-slate-50/80">
+        <div className="h-1 shrink-0 bg-emerald-500" />
+        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2.5 custom-scrollbar">
           <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Filtros</span>
-              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-black text-slate-600">{filteredProducts.length}</span>
-            </div>
+            <h2 className="mb-1.5 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Filtros</h2>
             <div className="relative mb-2">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
               <input
@@ -350,16 +391,18 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
                 value={searchTerm}
                 onChange={(event) => setSearchTerm(event.target.value)}
                 placeholder="Buscar producto..."
+                aria-label="Buscar producto"
                 className="w-full rounded-md border border-slate-200 bg-slate-50 py-2 pl-8 pr-3 text-xs font-bold text-slate-800 outline-none transition-all focus:border-emerald-400 focus:bg-white focus:ring-2 focus:ring-emerald-100"
               />
             </div>
             <select
               value={selectedCategory}
+              aria-label="Categoría"
               onChange={(event) => setSelectedCategory(event.target.value)}
               className="mb-2 w-full rounded-md border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-bold text-slate-800 outline-none transition-all focus:border-emerald-400 focus:bg-white focus:ring-2 focus:ring-emerald-100"
             >
-              <option value="Todas">Todas las categorias</option>
-              <option value="Sin categoria">Sin categoria</option>
+              <option value="Todas">Todas las categorías</option>
+              <option value="Sin categoria">Sin categoría</option>
               {availableCategories.map((category) => (
                 <option key={category} value={category}>{category}</option>
               ))}
@@ -370,21 +413,22 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
                   key={option.value}
                   type="button"
                   onClick={() => setStatusFilter(option.value)}
-                  className={`rounded-md border px-2 py-1.5 text-left text-[10px] font-black transition-colors ${
+                  aria-pressed={statusFilter === option.value}
+                  className={`flex min-h-[34px] items-center justify-between gap-1 rounded-md border px-2 text-left text-[11px] font-black transition-colors ${
                     statusFilter === option.value
                       ? 'border-slate-900 bg-slate-900 text-white'
                       : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-white'
                   }`}
                 >
-                  <span className="block">{option.label}</span>
-                  <span className="text-[9px] opacity-70">{option.count}</span>
+                  <span>{option.label}</span>
+                  <span className="tabular-nums">{option.count}</span>
                 </button>
               ))}
             </div>
           </section>
 
           <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-            <p className="mb-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Seleccion</p>
+            <p className="mb-1.5 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Selección</p>
             <button
               type="button"
               onClick={toggleVisibleProducts}
@@ -406,10 +450,11 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
           </section>
 
           <section className="rounded-lg border border-slate-200 bg-white p-2.5">
-            <p className="mb-2 text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Exportar</p>
-            <div className="mb-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
-              <p className="text-[10px] font-bold text-slate-500">Seleccionados</p>
-              <p className="text-lg font-black tabular-nums text-slate-900">{selectedProducts.length}</p>
+            <div className="mb-1.5 flex items-center justify-between gap-1">
+              <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Exportar</span>
+              <span className="text-[11px] font-bold tabular-nums text-slate-700" aria-live="polite">
+                {selectedProducts.length} {selectedProducts.length === 1 ? 'seleccionado' : 'seleccionados'}
+              </span>
             </div>
             <button
               type="button"
@@ -427,7 +472,7 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
               className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-black text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Tags size={14} />
-              CSV por categoria
+              CSV por categoría
             </button>
           </section>
         </div>
@@ -438,136 +483,47 @@ export default function WhatsAppCatalogExportView({ inventory = [], categories =
           <div className="min-w-0">
             <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Vista previa</p>
             <p className="truncate text-sm font-black text-slate-900">
-              {filteredProducts.length} productos filtrados - {selectedProducts.length} seleccionados
+              {visibleProducts.length < filteredProducts.length && `Mostrando ${visibleProducts.length} de `}
+              {filteredProducts.length} {filteredProducts.length === 1 ? 'producto' : 'productos'}
             </p>
-            {visibleProducts.length < filteredProducts.length ? (
-              <p className="text-[10px] font-bold text-slate-400">
-                Mostrando {visibleProducts.length} de {filteredProducts.length}
-              </p>
-            ) : null}
           </div>
-          <div className="hidden items-center gap-2 text-[10px] font-black text-slate-500 md:flex">
-            <span className="flex items-center gap-1"><CheckCircle2 size={12} className="text-emerald-500" /> Listo</span>
-            <span className="flex items-center gap-1"><AlertTriangle size={12} className="text-amber-500" /> Revisar</span>
-          </div>
+          <p className="hidden text-[11px] font-bold text-slate-500 md:block">Exportar el CSV no modifica el inventario.</p>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-auto custom-scrollbar" onScroll={handleCatalogScroll}>
-          <table className="w-full table-fixed border-collapse text-left">
+        <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col overflow-auto custom-scrollbar" onScroll={handleScroll}>
+          <table className="w-full shrink-0 table-fixed border-collapse text-left">
             <thead className="sticky top-0 z-10 bg-slate-900 text-white">
               <tr className="h-10">
                 <th className="w-10 px-2 text-center">
-                  <button type="button" onClick={toggleVisibleProducts} className="transition-colors hover:text-emerald-200">
+                  <button type="button" onClick={toggleVisibleProducts} aria-label="Alternar selección visible" aria-pressed={allVisibleSelected} disabled={!visibleProducts.length} className="transition-colors hover:text-emerald-200">
                     {allVisibleSelected ? <CheckSquare size={14} /> : <Square size={14} />}
                   </button>
                 </th>
                 <th className="w-16 px-2 text-[10px] font-black uppercase tracking-wider">Foto</th>
-                <th className="min-w-[260px] px-2 text-[10px] font-black uppercase tracking-wider">Producto</th>
-                <th className="w-36 px-2 text-[10px] font-black uppercase tracking-wider">Categoria</th>
+                <th className="px-2 text-[10px] font-black uppercase tracking-wider">Producto</th>
+                <th className="w-36 px-2 text-[10px] font-black uppercase tracking-wider">Categoría</th>
                 <th className="w-28 px-2 text-right text-[10px] font-black uppercase tracking-wider">Precio</th>
-                <th className="w-24 px-2 text-center text-[10px] font-black uppercase tracking-wider">Stock</th>
-                <th className="w-48 px-2 text-[10px] font-black uppercase tracking-wider">Estado</th>
+                <th className="w-20 px-2 text-center text-[10px] font-black uppercase tracking-wider">Stock</th>
+                <th className="w-32 px-2 text-[10px] font-black uppercase tracking-wider 2xl:w-44">Estado</th>
               </tr>
             </thead>
             <tbody>
-              {visibleProducts.map((product) => {
-                const isSelected = selectedIdsSet.has(String(product.id));
-                return (
-                  <tr
-                    key={product.id}
-                    className={`h-14 border-b border-slate-100 transition-colors last:border-b-0 ${
-                      isSelected ? 'bg-emerald-50/60' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <td className="p-0 text-center align-middle">
-                      <button
-                        type="button"
-                        onClick={() => toggleProduct(product.id)}
-                        className={`transition-colors ${isSelected ? 'text-emerald-600' : 'text-slate-300 hover:text-slate-500'}`}
-                      >
-                        {isSelected ? <CheckSquare size={14} /> : <Square size={14} />}
-                      </button>
-                    </td>
-                    <td className="p-0 align-middle">
-                      <div className="flex h-14 items-center px-2">
-                        {product.catalogImageUrl ? (
-                          <img
-                            src={product.catalogImageUrl}
-                            alt={product.title}
-                            loading="lazy"
-                            decoding="async"
-                            fetchpriority="low"
-                            className="h-10 w-10 rounded-md border border-slate-200 object-cover"
-                          />
-                        ) : (
-                          <span className="flex h-10 w-10 items-center justify-center rounded-md border border-dashed border-slate-200 bg-slate-50 text-slate-300">
-                            <ImageIcon size={14} />
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="min-w-0 p-0 align-middle">
-                      <div className="flex h-14 min-w-0 flex-col justify-center gap-1 px-2">
-                        <p className="truncate text-xs font-black text-slate-900" title={product.title}>
-                          {product.title || 'Sin nombre'}
-                        </p>
-                        <p className="truncate text-[10px] font-bold text-slate-400">
-                          SKU {getProductSku(product) || '-'} - {product.product_type === 'weight' ? 'Precio por kg' : 'Precio por unidad'}
-                        </p>
-                      </div>
-                    </td>
-                    <td className="p-0 align-middle">
-                      <div className="px-2">
-                        <p className="truncate text-xs font-black text-slate-700" title={product.catalogCategories.join(', ')}>
-                          {product.catalogPrimaryCategory}
-                        </p>
-                      </div>
-                    </td>
-                    <td className="p-0 text-right align-middle">
-                      <div className="px-2 text-xs font-black tabular-nums text-slate-900">
-                        <FancyPrice amount={product.catalogPrice} />
-                      </div>
-                    </td>
-                    <td className="p-0 text-center align-middle">
-                      <span className={`rounded-md border px-2 py-1 text-[10px] font-black tabular-nums ${
-                        Number(product.stock || 0) > 0
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                          : 'border-rose-200 bg-rose-50 text-rose-700'
-                      }`}>
-                        {Number(product.stock || 0)}{product.product_type === 'weight' ? 'g' : 'u'}
-                      </span>
-                    </td>
-                    <td className="p-0 align-middle">
-                      <div className="flex flex-wrap gap-1 px-2">
-                        {product.catalogReady ? (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-black text-emerald-700">
-                            <CheckCircle2 size={11} />
-                            Listo
-                          </span>
-                        ) : (
-                          product.catalogIssues.map((issue) => (
-                            <span
-                              key={`${product.id}-${issue}`}
-                              className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-black text-amber-700"
-                            >
-                              <AlertTriangle size={11} />
-                              {issue}
-                            </span>
-                          ))
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+              {visibleProducts.map((product) => (
+                <CatalogProductRow
+                  key={product.id}
+                  product={product}
+                  isSelected={selectedIdsSet.has(String(product.id))}
+                  toggleProduct={toggleProduct}
+                />
+              ))}
             </tbody>
           </table>
 
           {filteredProducts.length === 0 ? (
-            <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-slate-400">
               <Package size={28} />
               <p className="text-sm font-black text-slate-600">No hay productos para ese filtro</p>
-              <p className="text-xs font-bold">Cambia busqueda, categoria o estado.</p>
+              <p className="text-xs font-bold">Cambiá la búsqueda, la categoría o el estado.</p>
             </div>
           ) : null}
         </div>

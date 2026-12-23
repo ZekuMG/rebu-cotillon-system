@@ -5,17 +5,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Upload,
-  Image as ImageIcon,
-  FileText,
   Trash2,
-  AlertTriangle,
-  ScanBarcode,
   Loader2,
   Scale,
   Package,
   PackageX,
   Copy,
-  CalendarX,
   Crop,
   Maximize2,
   Minus,
@@ -23,9 +18,12 @@ import {
   Plus as PlusIcon,
 } from 'lucide-react';
 import AsyncActionButton from '../AsyncActionButton';
+import CompactFormDialog from '../forms/CompactFormDialog';
+import useDialogFocus from '../../hooks/useDialogFocus';
 
 // ♻️ FIX: Importamos formatNumber
 import { formatNumber } from '../../utils/helpers';
+import { getProductExpirationDateError, normalizeProductExpirationDate } from '../../utils/productExpirationDates';
 import usePendingAction from '../../hooks/usePendingAction';
 import { hasPermission } from '../../utils/userPermissions';
 import {
@@ -45,6 +43,22 @@ import {
   normalizeFinalPurchaseCost,
 } from '../../utils/finalPurchaseCost';
 
+const ProductExpirationField = ({ value, onChange }) => {
+  const id = React.useId();
+  const error = getProductExpirationDateError(value);
+  return (
+    <div className="compact-form-field">
+      <label htmlFor={id}>Vencimiento (Opcional)</label>
+      <input id={id} name="expiration_date" type="date" className="product-expiry-input"
+        value={normalizeProductExpirationDate(value)} onChange={(event) => onChange(event.target.value || null)}
+        aria-invalid={Boolean(error)} aria-describedby={error ? `${id}-error` : undefined} />
+      {error && <p id={`${id}-error`} role="alert" className="mt-1 text-xs text-orange-700">
+        {error} <button type="button" className="font-bold underline" onClick={() => onChange(null)}>Quitar fecha</button>
+      </p>}
+    </div>
+  );
+};
+
 const SalePriceSuggestion = ({ value, onSelect }) => {
   const enteredPrice = Number(value);
   if (value === '' || !Number.isFinite(enteredPrice) || enteredPrice < 0) return null;
@@ -56,7 +70,7 @@ const SalePriceSuggestion = ({ value, onSelect }) => {
     <button
       type="button"
       onClick={() => onSelect(String(suggestedPrice))}
-      className="mt-1 text-left text-[11px] font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-fuchsia-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-fuchsia-500"
+      className="product-price-suggestion mt-1 text-left text-[11px] font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-fuchsia-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-fuchsia-500"
     >
       Te recomendamos usar este precio: <span className="font-bold text-slate-700">${formatNumber(suggestedPrice)}</span>
     </button>
@@ -67,135 +81,63 @@ const SalePriceSuggestion = ({ value, onSelect }) => {
 // COMPONENTE: Selector multi-categoría
 // ==========================================
 
-export const CategoryMultiSelect = ({ allCategories, selectedCategories, onChange }) => {
+export const CategoryMultiSelect = ({ allCategories, selectedCategories, onChange, id }) => {
+  const generatedId = React.useId();
+  const selectId = id || generatedId;
   const safeSelected = Array.isArray(selectedCategories) ? selectedCategories : [];
-  const handleAdd = (e) => {
-    const val = e.target.value;
-    if (val && !safeSelected.includes(val)) onChange([...safeSelected, val]);
-    e.target.value = '';
-  };
-  const handleRemove = (catToRemove) => onChange(safeSelected.filter((c) => c !== catToRemove));
-  const availableToAdd = allCategories.filter((c) => !safeSelected.includes(c));
-
-  return (
-    <div className="w-full">
-      <div className="min-h-[42px] px-3 py-2 border rounded-lg bg-white focus-within:ring-2 focus-within:ring-fuchsia-500 focus-within:border-fuchsia-500">
-        <div className="flex flex-wrap gap-2 mb-1">
-          {safeSelected.map((cat) => (
-            <span key={cat} className="inline-flex items-center gap-1 bg-fuchsia-100 text-fuchsia-700 text-xs font-bold px-2 py-1 rounded-md">
-              {cat}
-              <button type="button" onClick={() => handleRemove(cat)} className="hover:text-fuchsia-900 focus:outline-none"><X size={12} /></button>
-            </span>
-          ))}
-        </div>
-        <select className="w-full text-xs bg-transparent outline-none text-slate-500 cursor-pointer" onChange={handleAdd} value="">
-          <option value="" disabled>{safeSelected.length === 0 ? 'Seleccionar categorías...' : '+ Agregar otra categoría'}</option>
-          {availableToAdd.map((c) => (<option key={c} value={c} className="text-slate-800">{c}</option>))}
-        </select>
+  const available = allCategories.filter((category) => !safeSelected.includes(category));
+  return <div>
+    <div className="product-category-control">
+      <div className="product-category-chips">
+        {safeSelected.map((category) => <span key={category}>{category}
+          <button type="button" aria-label={`Quitar categoría ${category}`} onClick={() => onChange(safeSelected.filter((item) => item !== category))}>
+            <X size={12} aria-hidden="true" />
+          </button>
+        </span>)}
       </div>
-      {safeSelected.length === 0 && <p className="text-[10px] text-red-400 mt-1 ml-1">* Debe seleccionar al menos una</p>}
+      <select id={selectId} name="categories" aria-label="Categorías del producto" value="" required={!safeSelected.length}
+        disabled={!available.length} aria-describedby={!safeSelected.length ? `${selectId}-hint` : undefined}
+        onChange={(event) => { if (event.target.value) onChange([...safeSelected, event.target.value]); }}>
+        <option value="" disabled>{available.length ? (safeSelected.length ? '+ Agregar categoría…' : 'Seleccionar categorías…') : 'Todas seleccionadas'}</option>
+        {available.map((category) => <option key={category} value={category}>{category}</option>)}
+      </select>
     </div>
-  );
+    {!safeSelected.length && <p id={`${selectId}-hint`} className="compact-form-help">Seleccioná al menos una categoría.</p>}
+  </div>;
 };
 
-// ==========================================
-// COMPONENTE: Selector de Tipo de Producto
-// ==========================================
-
-const ProductTypeSelector = ({ value, onChange }) => {
-  return (
-    <div className="w-full">
-      <label className="text-xs font-bold text-slate-500 uppercase block mb-2">Tipo de Producto</label>
-      <div className="grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => onChange('quantity')}
-          className={`flex items-center justify-center gap-2 p-3 rounded-xl border-2 font-bold text-sm transition-all ${
-            value === 'quantity'
-              ? 'border-blue-500 bg-blue-50 text-blue-700 shadow-sm'
-              : 'border-slate-200 bg-white text-slate-400 hover:border-slate-300'
-          }`}
-        >
-          <Package size={18} />
-          Cantidad
-        </button>
-        <button
-          type="button"
-          onClick={() => onChange('weight')}
-          className={`flex items-center justify-center gap-2 p-3 rounded-xl border-2 font-bold text-sm transition-all ${
-            value === 'weight'
-              ? 'border-amber-500 bg-amber-50 text-amber-700 shadow-sm'
-              : 'border-slate-200 bg-white text-slate-400 hover:border-slate-300'
-          }`}
-        >
-          <Scale size={18} />
-          Peso
-        </button>
-      </div>
-    </div>
-  );
-};
-
-// ==========================================
-// COMPONENTE: Input de Stock para PESO
-// ✅ FIX: Full-width, toggle g/kg estilizado
-// ==========================================
+const ProductTypeSelector = ({ value, onChange }) => <fieldset className="compact-form-field">
+  <legend>Tipo de Producto</legend>
+  <div className="product-type-selector">
+    <button type="button" aria-pressed={value === 'quantity'} onClick={() => onChange('quantity')}><Package size={15} aria-hidden="true" /> Cantidad</button>
+    <button type="button" className="is-weight" aria-pressed={value === 'weight'} onClick={() => onChange('weight')}><Scale size={15} aria-hidden="true" /> Peso</button>
+  </div>
+</fieldset>;
 
 const WeightStockInput = ({ stock, stockUnit, onStockChange, onUnitChange }) => {
-  return (
-    <div className="w-full">
-      <label className="text-xs font-bold text-slate-500 uppercase block mb-2 flex items-center gap-1">
-        <Scale size={12} /> Stock disponible
-      </label>
-      <div className="flex gap-2 items-center">
-        <input
-          required
-          type="number"
-          min="0"
-          step="1"
-          className="flex-1 px-3 py-2 border rounded-lg focus:ring-2 focus:ring-amber-500 outline-none text-lg font-bold"
-          value={stock}
-          onChange={(e) => onStockChange(e.target.value)}
-          placeholder="Ej: 1000"
-        />
-        {/* Toggle g/kg estilizado */}
-        <div className="flex bg-slate-100 p-1 rounded-lg border h-[42px] items-center shrink-0">
-          <button
-            type="button"
-            onClick={() => onUnitChange('g')}
-            className={`px-4 py-1.5 rounded-md text-sm font-bold transition-all ${
-              stockUnit === 'g'
-                ? 'bg-amber-500 text-white shadow-sm'
-                : 'text-slate-400 hover:text-slate-600'
-            }`}
-          >
-            g
-          </button>
-          <button
-            type="button"
-            onClick={() => onUnitChange('kg')}
-            className={`px-4 py-1.5 rounded-md text-sm font-bold transition-all ${
-              stockUnit === 'kg'
-                ? 'bg-amber-500 text-white shadow-sm'
-                : 'text-slate-400 hover:text-slate-600'
-            }`}
-          >
-            kg
-          </button>
-        </div>
+  const id = React.useId();
+  const changeUnit = (nextUnit) => {
+    if (nextUnit === stockUnit) return;
+    if (stock !== '' && stock !== null && stock !== undefined && Number.isFinite(Number(stock))) {
+      const converted = nextUnit === 'kg' ? Number(stock) / 1000 : Math.round(Number(stock) * 1000);
+      onStockChange(String(converted));
+    }
+    onUnitChange(nextUnit);
+  };
+  return <div className="compact-form-field">
+    <label htmlFor={id}>Stock disponible ({stockUnit})</label>
+    <div className="product-weight-stock">
+      <input id={id} name="stock" required type="number" inputMode="decimal" autoComplete="off" min="0" step={stockUnit === 'kg' ? '0.001' : '1'}
+        value={stock} onChange={(event) => onStockChange(event.target.value)} placeholder={stockUnit === 'kg' ? 'Ej.: 1.5' : 'Ej.: 1500'} />
+      <div className="product-stock-units" role="group" aria-label="Unidad de stock">
+        <button type="button" aria-pressed={stockUnit === 'g'} onClick={() => changeUnit('g')}>g</button>
+        <button type="button" aria-pressed={stockUnit === 'kg'} onClick={() => changeUnit('kg')}>kg</button>
       </div>
-      <p className="text-[10px] text-amber-600 mt-1.5 ml-1 font-medium">
-        {/* ♻️ FIX: formatNumber para la equivalencia de stock */}
-        {stockUnit === 'kg'
-          ? `= ${formatNumber((Number(stock) || 0) * 1000)} gramos en inventario`
-          : `= ${formatNumber((Number(stock) || 0) / 1000, 2)} kg`
-        }
-      </p>
     </div>
-  );
+  </div>;
 };
 
-// ==========================================
+// Image adjustment keeps its own dialog above the product form.
 const ImageAdjusterModal = ({
   isOpen,
   source,
@@ -213,18 +155,13 @@ const ImageAdjusterModal = ({
   isApplying,
 }) => {
   const previewRef = useRef(null);
+  const dialogRef = useRef(null);
+  const busyRef = useRef(isApplying);
+  busyRef.current = isApplying;
+  useDialogFocus(dialogRef, onCancel, busyRef, isOpen && Boolean(source));
   const dragStateRef = useRef(null);
   const [previewSize, setPreviewSize] = useState(360);
   const [measuredImage, setMeasuredImage] = useState({ source: '', width: 0, height: 0 });
-
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const handleKeyDown = (event) => {
-      if (event.key === 'Escape' && !isApplying) onCancel();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isApplying, isOpen, onCancel]);
 
   useEffect(() => {
     if (!isOpen || !previewRef.current || typeof ResizeObserver === 'undefined') return undefined;
@@ -301,14 +238,14 @@ const ImageAdjusterModal = ({
   const updateZoom = (nextZoom) => onZoomChange(Math.min(3.4, Math.max(1, nextZoom)));
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/75 p-4" role="dialog" aria-modal="true" aria-labelledby="image-adjuster-title">
-      <div className="w-full max-w-4xl overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl">
+    <div ref={dialogRef} tabIndex={-1} className="image-adjuster-dialog fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/75 p-4" role="dialog" aria-modal="true" aria-labelledby="image-adjuster-title">
+      <div className="image-adjuster-panel w-full max-w-4xl overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-4">
           <div>
             <h4 id="image-adjuster-title" className="font-bold text-slate-800">Ajustar imagen del producto</h4>
             <p className="text-xs text-slate-500">Elegí si querés conservar la foto completa o llenar la miniatura.</p>
           </div>
-          <button type="button" onClick={onCancel} disabled={isApplying} aria-label="Cerrar ajuste de imagen" className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:cursor-wait disabled:opacity-50">
+          <button type="button" onClick={onCancel} disabled={isApplying} data-dialog-initial-focus aria-label="Cerrar ajuste de imagen" className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:cursor-wait disabled:opacity-50">
             <X size={18} />
           </button>
         </div>
@@ -432,6 +369,8 @@ const ImageAdjusterModal = ({
 // ==========================================
 
 const ImageSection = ({ image, onFileUpload, onUrlChange, onDelete, isUploading }) => {
+  const fileInputRef = useRef(null);
+  const imageId = React.useId();
   const [editorSource, setEditorSource] = useState('');
   const [editorFileName, setEditorFileName] = useState('product-image');
   const [fitMode, setFitMode] = useState('contain');
@@ -494,54 +433,28 @@ const ImageSection = ({ image, onFileUpload, onUrlChange, onDelete, isUploading 
   };
 
   return (
-    <div className="p-3 bg-slate-50 rounded-lg border border-dashed border-slate-300">
-      <label className="text-xs font-bold text-slate-500 uppercase block mb-2 flex items-center gap-1"><ImageIcon size={12} /> Imagen del producto</label>
-      {isUploading && (
-        <div className="mb-3 flex flex-col items-center gap-2 py-4">
-          <Loader2 size={28} className="text-fuchsia-500 animate-spin" />
-          <p className="text-xs text-fuchsia-600 font-medium">Subiendo imagen a la nube...</p>
+    <section className="product-image-section" aria-labelledby={`${imageId}-title`}>
+      <h4 id={`${imageId}-title`} className="compact-form-field-label">Imagen del producto</h4>
+      {isUploading && <p role="status" className="compact-form-help flex items-center gap-2"><Loader2 size={15} aria-hidden="true" className="animate-spin" /> Subiendo imagen…</p>}
+      {!isUploading && image && <div className="product-image-preview">
+        <img src={image} width={64} height={64} alt="Vista completa del producto" onError={(event) => { event.target.style.display = 'none'; }} />
+        <div className="product-image-actions">
+          <button type="button" onClick={() => { setEditorSource(image); setEditorFileName('product-image'); setFitMode('contain'); resetEditor(); }}>
+            <Crop size={13} aria-hidden="true" /> Ajustar actual
+          </button>
+          <button type="button" onClick={onDelete} title="Eliminar imagen"><Trash2 size={13} aria-hidden="true" /> Quitar</button>
         </div>
-      )}
-      {!isUploading && image && (
-        <div className="mb-3 flex flex-col items-center gap-2">
-          <div className="relative flex h-32 w-32 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white p-1 shadow-sm">
-            <img src={image} alt="Vista completa del producto" className="h-full w-full object-contain" onError={(e) => { e.target.style.display = 'none'; }} />
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setEditorSource(image);
-                setEditorFileName('product-image');
-                setFitMode('contain');
-                resetEditor();
-              }}
-              className="flex h-8 items-center gap-1.5 rounded-md border border-fuchsia-200 bg-fuchsia-50 px-3 text-xs font-bold text-fuchsia-700 transition hover:bg-fuchsia-100"
-            >
-              <Crop size={13} /> Ajustar actual
-            </button>
-            <button type="button" onClick={onDelete} className="flex h-8 items-center gap-1.5 rounded-md border border-red-200 bg-white px-3 text-xs font-bold text-red-600 transition hover:bg-red-50" title="Eliminar imagen">
-              <Trash2 size={13} /> Quitar
-            </button>
-          </div>
-          <p className="text-[10px] font-medium text-green-600">Imagen cargada y lista para el catálogo</p>
+      </div>}
+      {!isUploading && <>
+        <button type="button" className="product-image-upload" onClick={() => fileInputRef.current?.click()}>
+          <Upload size={14} aria-hidden="true" /> {image ? 'Cambiar imagen' : 'Subir imagen'}
+        </button>
+        <input ref={fileInputRef} type="file" name="imageFile" aria-label="Archivo de imagen del producto" className="hidden" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleLocalFileChange} />
+        <div className="compact-form-field">
+          <label htmlFor={`${imageId}-url`}>URL de imagen (opcional)</label>
+          <input id={`${imageId}-url`} name="imageUrl" type="text" inputMode="url" autoComplete="off" spellCheck={false} placeholder="O pegá una URL de imagen…" value={image || ''} onChange={onUrlChange} />
         </div>
-      )}
-      {!isUploading && (
-        <>
-          <div className="mb-3">
-            <label className="flex flex-col items-center justify-center w-full h-20 border-2 border-slate-300 border-dashed rounded-lg cursor-pointer bg-white hover:bg-slate-50 transition-colors">
-              <div className="flex flex-col items-center justify-center pt-2 pb-2">
-                <Upload size={20} className="text-slate-400 mb-1" />
-                <p className="text-[10px] text-slate-500">{image ? 'Click para cambiar imagen' : 'Click para subir imagen'}</p>
-                <p className="text-[9px] text-slate-400">Después vas a poder moverla y ajustar el zoom.</p>
-              </div>
-              <input type="file" className="hidden" accept="image/jpeg,image/png,image/webp,image/gif" onChange={handleLocalFileChange} />
-            </label>
-          </div>
-          <div><input type="text" placeholder="O pega una URL de imagen aquí..." className="w-full px-3 py-2 border rounded-lg text-xs" value={image || ''} onChange={onUrlChange} /></div>
-        </>
-      )}
+      </>}
       <ImageAdjusterModal
         isOpen={Boolean(editorSource)}
         source={editorSource}
@@ -558,7 +471,7 @@ const ImageSection = ({ image, onFileUpload, onUrlChange, onDelete, isUploading 
         onApply={handleApplyAdjustedImage}
         isApplying={isAdjusting || isUploading}
       />
-    </div>
+    </section>
   );
 };
 
@@ -567,6 +480,7 @@ const ImageSection = ({ image, onFileUpload, onUrlChange, onDelete, isUploading 
 // ==========================================
 
 export const AddProductModal = ({ isOpen, onClose, newItem, setNewItem, categories, onImageUpload, onAdd, inventory, onDuplicateBarcode, isUploadingImage }) => {
+  const fieldId = React.useId();
   const [stockUnit, setStockUnit] = useState('g');
   const { isPending, runAction } = usePendingAction();
   if (!isOpen) return null;
@@ -609,107 +523,46 @@ export const AddProductModal = ({ isOpen, onClose, newItem, setNewItem, categori
   };
 
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto">
-        <div className="p-4 border-b flex justify-between items-center sticky top-0 bg-white z-10">
-          <h3 className="font-bold text-slate-800">Nuevo Producto</h3>
-          <button onClick={onClose}><X size={20} className="text-slate-400" /></button>
-        </div>
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
-          {/* Tipo */}
-          <ProductTypeSelector value={productType} onChange={handleTypeChange} />
-
-          {productType === 'weight' && (
-            <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg">
-              <Scale size={14} className="text-amber-600" />
-              <span className="text-xs text-amber-700 font-medium">Producto por peso — Precio y costo se definen <strong>por kilo</strong></span>
-            </div>
-          )}
-
-          {/* Nombre */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Nombre</label>
-            <input required type="text" className="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-fuchsia-500 outline-none" value={newItem.title} onChange={(e) => setNewItem({ ...newItem, title: e.target.value })} />
-          </div>
-
-          {/* Barcode */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase block mb-1 flex items-center gap-1"><ScanBarcode size={12} /> Código de Barras (Opcional)</label>
-            <input type="text" placeholder="Escanear o escribir código..." className="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-fuchsia-500 outline-none font-mono" value={newItem.barcode || ''} onChange={(e) => handleBarcodeChange(e.target.value)} />
-          </div>
-
-          {/* Precio y Costo */}
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs font-bold text-slate-500 uppercase block mb-1">
-                {productType === 'weight' ? 'Costo ($/kg)' : 'Costo ($)'}
-              </label>
-              <input required type="number" step="1" min="0" className="w-full px-3 py-2 border rounded-lg" value={newItem.purchasePrice} onChange={(e) => setNewItem({ ...newItem, purchasePrice: e.target.value })} />
-              {productType === 'weight' && newItem.purchasePrice && (
-                <p className="text-[10px] text-slate-400 mt-1">= ${(Number(newItem.purchasePrice) / 1000).toFixed(2)}/g</p>
-              )}
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-500 uppercase block mb-1">
-                {productType === 'weight' ? 'Precio ($/kg)' : 'Precio ($)'}
-              </label>
-              <input required type="number" step="any" min="0" className="w-full px-3 py-2 border rounded-lg font-bold text-slate-800" value={newItem.price} onChange={(e) => setNewItem({ ...newItem, price: e.target.value })} />
-              <SalePriceSuggestion value={newItem.price} onSelect={(price) => setNewItem({ ...newItem, price })} />
-              {productType === 'weight' && newItem.price && (
-                <p className="text-[10px] text-slate-400 mt-1">= ${(Number(newItem.price) / 1000).toFixed(2)}/g</p>
-              )}
-            </div>
-          </div>
-
-          {/* ✅ FIX: Layout diferente para peso vs cantidad */}
-          {productType === 'weight' ? (
-            <>
-              {/* Categoría: fila completa */}
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Categoría(s)</label>
-                <CategoryMultiSelect allCategories={categories} selectedCategories={newItem.categories} onChange={(newCats) => setNewItem({ ...newItem, categories: newCats })} />
-              </div>
-              {/* Stock con toggle g/kg: fila completa, visible */}
-              <WeightStockInput
-                stock={newItem.stock}
-                stockUnit={stockUnit}
-                onStockChange={(val) => setNewItem({ ...newItem, stock: val })}
-                onUnitChange={setStockUnit}
-              />
-            </>
-          ) : (
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Stock</label>
-                <input required type="number" min="0" className="w-full px-3 py-2 border rounded-lg" value={newItem.stock} onChange={(e) => setNewItem({ ...newItem, stock: e.target.value })} />
-              </div>
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Categoría(s)</label>
-                <CategoryMultiSelect allCategories={categories} selectedCategories={newItem.categories} onChange={(newCats) => setNewItem({ ...newItem, categories: newCats })} />
-              </div>
-            </div>
-          )}
-
-          {/* ✨ VENCIMIENTO OPCIONAL */}
-          <div>
-            <label className="text-xs font-bold text-orange-600 uppercase block mb-1 flex items-center gap-1">
-              <CalendarX size={12} /> Vencimiento (Opcional)
-            </label>
-            <input 
-              type="date" 
-              className="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-orange-500 outline-none text-sm text-slate-700 bg-orange-50 border-orange-200" 
-              value={newItem.expiration_date || ''} 
-              onChange={(e) => setNewItem({ ...newItem, expiration_date: e.target.value || null })} 
-            />
-          </div>
-
-          {/* Imagen */}
-          <ImageSection image={newItem.image} isUploading={isUploadingImage} onFileUpload={(file) => onImageUpload(file, false)} onUrlChange={(e) => setNewItem({ ...newItem, image: e.target.value, image_thumb: '', imageThumb: '' })} onDelete={() => setNewItem({ ...newItem, image: '', image_thumb: '', imageThumb: '' })} />
-
-          <AsyncActionButton type="submit" pending={isPending('add-product-submit')} disabled={isUploadingImage || isPending('add-product-submit')} loadingLabel="Guardando..." className={`w-full py-3 rounded-lg font-bold transition-colors ${isUploadingImage ? 'bg-slate-300 text-slate-500 cursor-not-allowed' : 'bg-slate-900 text-white hover:bg-slate-800'} disabled:opacity-60 disabled:cursor-wait`}>Agregar</AsyncActionButton>
-        </form>
+    <CompactFormDialog title="Nuevo Producto" closeLabel="Cerrar producto" onClose={onClose} onSubmit={handleSubmit}
+      busy={isUploadingImage || isPending('add-product-submit')} className="product-form-dialog" actions={
+        <AsyncActionButton type="submit" pending={isPending('add-product-submit')} disabled={isUploadingImage || isPending('add-product-submit')} loadingLabel="Guardando…">Agregar</AsyncActionButton>
+      }>
+      <ProductTypeSelector value={productType} onChange={handleTypeChange} />
+      {productType === 'weight' && <p className="compact-form-help">Precio y costo se definen por kilo. El stock se guarda en gramos.</p>}
+      <div className="compact-form-field">
+        <label htmlFor={`${fieldId}-name`}>Nombre *</label>
+        <input id={`${fieldId}-name`} name="title" type="text" required data-dialog-initial-focus autoComplete="off" value={newItem.title} onChange={(event) => setNewItem({ ...newItem, title: event.target.value })} />
       </div>
-    </div>
+      <div className="compact-form-row">
+        <div className="compact-form-field">
+          <label htmlFor={`${fieldId}-barcode`}>Código de Barras (opcional)</label>
+          <input id={`${fieldId}-barcode`} name="barcode" type="text" autoComplete="off" spellCheck={false} placeholder="Escanear o escribir código…" value={newItem.barcode || ''} onChange={(event) => handleBarcodeChange(event.target.value)} />
+        </div>
+        <ProductExpirationField value={newItem.expiration_date} onChange={(value) => setNewItem({ ...newItem, expiration_date: value })} />
+      </div>
+      <div className="compact-form-row">
+        <div className="compact-form-field">
+          <label htmlFor={`${fieldId}-cost`}>{productType === 'weight' ? 'Costo ($/kg)' : 'Costo ($)'}</label>
+          <input id={`${fieldId}-cost`} name="purchasePrice" type="number" inputMode="decimal" autoComplete="off" required step="1" min="0" value={newItem.purchasePrice} onChange={(event) => setNewItem({ ...newItem, purchasePrice: event.target.value })} />
+          {productType === 'weight' && newItem.purchasePrice && <p className="compact-form-help">= ${(Number(newItem.purchasePrice) / 1000).toFixed(2)}/g</p>}
+        </div>
+        <div className="compact-form-field">
+          <label htmlFor={`${fieldId}-price`}>{productType === 'weight' ? 'Precio ($/kg)' : 'Precio ($)'}</label>
+          <input id={`${fieldId}-price`} name="price" type="number" inputMode="decimal" autoComplete="off" required step="any" min="0" value={newItem.price} onChange={(e) => setNewItem({ ...newItem, price: e.target.value })} />
+          <SalePriceSuggestion value={newItem.price} onSelect={(price) => setNewItem({ ...newItem, price })} />
+          {productType === 'weight' && newItem.price && <p className="compact-form-help">= ${(Number(newItem.price) / 1000).toFixed(2)}/g</p>}
+        </div>
+      </div>
+      <div className="compact-form-row">
+        {productType === 'weight' ? <WeightStockInput stock={newItem.stock} stockUnit={stockUnit} onStockChange={(value) => setNewItem({ ...newItem, stock: value })} onUnitChange={setStockUnit} />
+          : <div className="compact-form-field"><label htmlFor={`${fieldId}-stock`}>Stock</label><input id={`${fieldId}-stock`} name="stock" required type="number" autoComplete="off" min="0" value={newItem.stock} onChange={(event) => setNewItem({ ...newItem, stock: event.target.value })} /></div>}
+        <div className="compact-form-field">
+          <label htmlFor={`${fieldId}-categories`}>Categoría(s)</label>
+          <CategoryMultiSelect id={`${fieldId}-categories`} allCategories={categories} selectedCategories={newItem.categories} onChange={(values) => setNewItem({ ...newItem, categories: values })} />
+        </div>
+      </div>
+      <ImageSection image={newItem.image} isUploading={isUploadingImage} onFileUpload={(file) => onImageUpload(file, false)} onUrlChange={(event) => setNewItem({ ...newItem, image: event.target.value, image_thumb: '', imageThumb: '' })} onDelete={() => setNewItem({ ...newItem, image: '', image_thumb: '', imageThumb: '' })} />
+    </CompactFormDialog>
   );
 };
 
@@ -719,6 +572,7 @@ export const AddProductModal = ({ isOpen, onClose, newItem, setNewItem, categori
 // ==========================================
 
 export const EditProductModal = ({ product, onClose, setEditingProduct, categories, onImageUpload, editReason, setEditReason, onSave, inventory, onDuplicateBarcode, isUploadingImage, onDuplicate, onDeleteProduct, onRetireDeletedProduct, currentUser }) => {
+  const fieldId = React.useId();
   const [stockUnit, setStockUnit] = useState('g');
   const [deletedReason, setDeletedReason] = useState('');
   const { isPending, runAction } = usePendingAction();
@@ -794,130 +648,49 @@ export const EditProductModal = ({ product, onClose, setEditingProduct, categori
     setEditingProduct({ ...product, is_active: nextActive, isActive: nextActive });
   };
 
+  const busy = Boolean(isUploadingImage || isPending(`edit-product-submit:${product.id}`) || isPending(`retire-product:${product.id}`));
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto">
-        <div className="p-4 border-b flex justify-between items-center sticky top-0 bg-white z-10">
-          <h3 className="font-bold text-slate-800">Editar Producto</h3>
-          <button onClick={onClose}><X size={20} className="text-slate-400" /></button>
+    <CompactFormDialog title="Editar Producto" closeLabel="Cerrar producto" onClose={onClose} onSubmit={handleSubmit} busy={busy}
+      className="product-form-dialog" actions={<>
+        {canDeleteProduct && onDeleteProduct && <button type="button" className="compact-form-danger" onClick={() => onDeleteProduct(product)} title="Eliminar este producto del catalogo normal"><Trash2 size={14} aria-hidden="true" /> Eliminar</button>}
+        {canDuplicateProduct && onDuplicate && <button type="button" className="compact-form-duplicate" onClick={handleDuplicate} title="Duplicar este producto"><Copy size={14} aria-hidden="true" /> Duplicar</button>}
+        <AsyncActionButton type="submit" pending={isPending(`edit-product-submit:${product.id}`)} disabled={busy} loadingLabel="Guardando…">Guardar Cambios</AsyncActionButton>
+      </>}>
+      <div className="product-state-control">
+        <div><p>{productType === 'weight' ? 'Producto por peso · precios por kilo' : 'Producto por cantidad · precios por unidad'}</p><small>{isProductActive ? 'Habilitado en inventario y punto de venta.' : 'Deshabilitado del catálogo normal.'}</small></div>
+        <button type="button" role="switch" aria-label="Producto habilitado" aria-checked={isProductActive} onClick={toggleProductActive}>{isProductActive ? 'Deshabilitar' : 'Habilitar'}</button>
+      </div>
+      <div className="compact-form-field"><label htmlFor={`${fieldId}-name`}>Nombre *</label>
+        <input id={`${fieldId}-name`} name="title" required type="text" autoComplete="off" data-dialog-initial-focus value={product.title} onChange={(event) => setEditingProduct({ ...product, title: event.target.value })} />
+      </div>
+      <div className="compact-form-row">
+        <div className="compact-form-field"><label htmlFor={`${fieldId}-barcode`}>Código de Barras (opcional)</label>
+          <input id={`${fieldId}-barcode`} name="barcode" type="text" autoComplete="off" spellCheck={false} placeholder="Escanear o escribir código…" value={product.barcode || ''} onChange={(event) => handleBarcodeChange(event.target.value)} />
         </div>
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
-          {/* Tipo (solo lectura) */}
-          <div className="flex items-center gap-2 px-3 py-2 rounded-lg border bg-slate-50">
-            {productType === 'weight' ? <Scale size={16} className="text-amber-600" /> : <Package size={16} className="text-blue-600" />}
-            <span className="text-xs font-bold text-slate-600">
-              Tipo: {productType === 'weight' ? 'Producto por PESO — Precio por kilo' : 'Producto por CANTIDAD — Precio por unidad'}
-            </span>
-          </div>
-
-          <div className={`rounded-lg border px-3 py-2.5 ${isProductActive ? 'border-emerald-200 bg-emerald-50' : 'border-slate-300 bg-slate-100'}`}>
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <p className={`text-xs font-black uppercase tracking-wide ${isProductActive ? 'text-emerald-700' : 'text-slate-700'}`}>
-                  {isProductActive ? 'Producto habilitado' : 'Producto deshabilitado'}
-                </p>
-                <p className="mt-0.5 text-[11px] font-semibold text-slate-500">
-                  {isProductActive ? 'Visible en inventario normal y punto de venta.' : 'Oculto del catalogo normal. Puede verse desde Inhabilitados.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={toggleProductActive}
-                className={`shrink-0 rounded-lg border px-3 py-2 text-xs font-black transition ${
-                  isProductActive
-                    ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                    : 'border-emerald-200 bg-emerald-600 text-white hover:bg-emerald-700'
-                }`}
-              >
-                {isProductActive ? 'Deshabilitar' : 'Habilitar'}
-              </button>
-            </div>
-          </div>
-
-          {/* Nombre */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Nombre</label>
-            <input required type="text" className="w-full px-3 py-2 border rounded-lg" value={product.title} onChange={(e) => setEditingProduct({ ...product, title: e.target.value })} />
-          </div>
-
-          {/* Barcode */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase block mb-1 flex items-center gap-1"><ScanBarcode size={12} /> Código de Barras (Opcional)</label>
-            <input type="text" placeholder="Escanear o escribir código..." className="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-fuchsia-500 outline-none font-mono" value={product.barcode || ''} onChange={(e) => handleBarcodeChange(e.target.value)} />
-          </div>
-
-          {/* Precio y Costo */}
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="text-xs font-bold text-slate-500 uppercase block mb-1">
-                {productType === 'weight' ? 'Costo ($/kg)' : 'Costo ($)'}
-              </label>
-              <input required type="number" step="1" min="0" className="w-full px-3 py-2 border rounded-lg" value={costText} onChange={(e) => setCostText(e.target.value)} onBlur={(e) => commitCost(e.target.value)} />
-              {productType === 'weight' && displayCost > 0 && (
-                <p className="text-[10px] text-slate-400 mt-1">= ${(Number(displayCost) / 1000).toFixed(2)}/g</p>
-              )}
-            </div>
-            <div>
-              <label className="text-xs font-bold text-slate-500 uppercase block mb-1">
-                {productType === 'weight' ? 'Precio ($/kg)' : 'Precio ($)'}
-              </label>
-              <input required type="number" step="any" min="0" className="w-full px-3 py-2 border rounded-lg font-bold" value={priceText} onChange={(e) => setPriceText(e.target.value)} onBlur={(e) => commitPrice(e.target.value)} />
-              <SalePriceSuggestion value={priceText} onSelect={(price) => { setPriceText(price); commitPrice(price); }} />
-              {productType === 'weight' && priceText !== '' && (
-                <p className="text-[10px] text-slate-400 mt-1">= ${(Number(priceText) / 1000).toFixed(2)}/g</p>
-              )}
-            </div>
-          </div>
-
-          {/* ✅ FIX: Layout diferente para peso vs cantidad */}
-          {productType === 'weight' ? (
-            <>
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Categoría(s)</label>
-                <CategoryMultiSelect allCategories={categories} selectedCategories={product.categories || []} onChange={(newCats) => setEditingProduct({ ...product, categories: newCats })} />
-              </div>
-              <WeightStockInput
-                stock={product.stock}
-                stockUnit={stockUnit}
-                onStockChange={(val) => setEditingProduct({ ...product, stock: val })}
-                onUnitChange={setStockUnit}
-              />
-            </>
-          ) : (
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Stock</label>
-                <input required type="number" min="0" className="w-full px-3 py-2 border rounded-lg" value={product.stock} onChange={(e) => setEditingProduct({ ...product, stock: e.target.value })} />
-              </div>
-              <div>
-                <label className="text-xs font-bold text-slate-500 uppercase block mb-1">Categoría(s)</label>
-                <CategoryMultiSelect allCategories={categories} selectedCategories={product.categories || []} onChange={(newCats) => setEditingProduct({ ...product, categories: newCats })} />
-              </div>
-            </div>
-          )}
-
-          {/* ✨ VENCIMIENTO OPCIONAL */}
-          <div>
-            <label className="text-xs font-bold text-orange-600 uppercase block mb-1 flex items-center gap-1">
-              <CalendarX size={12} /> Vencimiento (Opcional)
-            </label>
-            <input 
-              type="date" 
-              className="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-orange-500 outline-none text-sm text-slate-700 bg-orange-50 border-orange-200" 
-              value={product.expiration_date || ''} 
-              onChange={(e) => setEditingProduct({ ...product, expiration_date: e.target.value || null })} 
-            />
-          </div>
-
-          {/* Imagen */}
-          <ImageSection image={product.image} isUploading={isUploadingImage} onFileUpload={(file) => onImageUpload(file, true)} onUrlChange={(e) => setEditingProduct({ ...product, image: e.target.value, image_thumb: '', imageThumb: '' })} onDelete={() => setEditingProduct({ ...product, image: '', image_thumb: '', imageThumb: '' })} />
-
-          {/* Motivo */}
-          <div>
-            <label className="text-xs font-bold text-amber-600 uppercase block mb-1 flex items-center gap-1"><FileText size={12} /> Motivo del cambio (Opcional)</label>
-            <textarea className="w-full px-3 py-2 border border-amber-200 rounded-lg text-sm bg-amber-50 focus:ring-2 focus:ring-amber-500 outline-none" rows="2" placeholder="¿Por qué realizas este cambio?" value={editReason} onChange={(e) => setEditReason(e.target.value)}></textarea>
-          </div>
-
+        <ProductExpirationField value={product.expiration_date} onChange={(value) => setEditingProduct({ ...product, expiration_date: value })} />
+      </div>
+      <div className="compact-form-row">
+        <div className="compact-form-field"><label htmlFor={`${fieldId}-cost`}>{productType === 'weight' ? 'Costo ($/kg)' : 'Costo ($)'}</label>
+          <input id={`${fieldId}-cost`} name="purchasePrice" required type="number" inputMode="decimal" autoComplete="off" step="1" min="0" value={costText} onChange={(event) => setCostText(event.target.value)} onBlur={(e) => commitCost(e.target.value)} />
+          {productType === 'weight' && displayCost > 0 && <p className="compact-form-help">= ${(displayCost / 1000).toFixed(2)}/g</p>}
+        </div>
+        <div className="compact-form-field"><label htmlFor={`${fieldId}-price`}>{productType === 'weight' ? 'Precio ($/kg)' : 'Precio ($)'}</label>
+          <input id={`${fieldId}-price`} name="price" required type="number" inputMode="decimal" autoComplete="off" step="any" min="0" value={priceText} onChange={(event) => setPriceText(event.target.value)} onBlur={(e) => commitPrice(e.target.value)} />
+          <SalePriceSuggestion value={priceText} onSelect={(value) => { setPriceText(value); commitPrice(value); }} />
+          {productType === 'weight' && displayPrice > 0 && <p className="compact-form-help">= ${(displayPrice / 1000).toFixed(2)}/g</p>}
+        </div>
+      </div>
+      <div className="compact-form-row">
+        {productType === 'weight' ? <WeightStockInput stock={product.stock} stockUnit={stockUnit} onStockChange={(value) => setEditingProduct({ ...product, stock: value })} onUnitChange={setStockUnit} />
+          : <div className="compact-form-field"><label htmlFor={`${fieldId}-stock`}>Stock</label><input id={`${fieldId}-stock`} name="stock" required type="number" autoComplete="off" min="0" value={product.stock} onChange={(event) => setEditingProduct({ ...product, stock: event.target.value })} /></div>}
+        <div className="compact-form-field"><label htmlFor={`${fieldId}-categories`}>Categoría(s)</label>
+          <CategoryMultiSelect id={`${fieldId}-categories`} allCategories={categories} selectedCategories={product.categories || []} onChange={(values) => setEditingProduct({ ...product, categories: values })} />
+        </div>
+      </div>
+      <ImageSection image={product.image} isUploading={isUploadingImage} onFileUpload={(file) => onImageUpload(file, true)} onUrlChange={(event) => setEditingProduct({ ...product, image: event.target.value, image_thumb: '', imageThumb: '' })} onDelete={() => setEditingProduct({ ...product, image: '', image_thumb: '', imageThumb: '' })} />
+      <div className="compact-form-field"><label htmlFor={`${fieldId}-reason`}>Motivo del cambio (opcional)</label>
+        <textarea id={`${fieldId}-reason`} name="editReason" rows={2} placeholder="¿Por qué realizás este cambio?…" value={editReason} onChange={(event) => setEditReason(event.target.value)} />
+      </div>
           {!isProductActive && onRetireDeletedProduct && (
             <div className="rounded-lg border border-red-200 bg-red-50 p-3">
               <div className="mb-2 flex items-start gap-2">
@@ -927,8 +700,9 @@ export const EditProductModal = ({ product, onClose, setEditingProduct, categori
                   <p className="text-[11px] font-semibold text-red-600/80">Deja solo una referencia como Item Eliminado con motivo. Usalo para productos que no deben volver al catalogo.</p>
                 </div>
               </div>
+              <label htmlFor={`${fieldId}-deleted-reason`} className="compact-form-field-label">Motivo para eliminar la ficha</label>
               <input
-                type="text"
+                id={`${fieldId}-deleted-reason`} name="deletedReason" type="text"
                 value={deletedReason}
                 onChange={(event) => setDeletedReason(event.target.value)}
                 placeholder="Razon: discontinuado, error de carga, duplicado..."
@@ -949,35 +723,7 @@ export const EditProductModal = ({ product, onClose, setEditingProduct, categori
             </div>
           )}
 
-          {/* Botones: Duplicar segun permiso + Guardar */}
-          <div className="flex flex-wrap gap-3">
-            {canDeleteProduct && onDeleteProduct && (
-              <button
-                type="button"
-                onClick={() => onDeleteProduct(product)}
-                className="flex items-center justify-center gap-2 rounded-lg border border-red-200 bg-white px-4 py-3 text-sm font-bold text-red-600 transition-colors hover:bg-red-50"
-                title="Eliminar este producto del catalogo normal"
-              >
-                <Trash2 size={16} />
-                Eliminar
-              </button>
-            )}
-            {canDuplicateProduct && onDuplicate && (
-              <button
-                type="button"
-                onClick={handleDuplicate}
-                className="flex items-center justify-center gap-2 px-4 py-3 rounded-lg font-bold border-2 border-violet-300 text-violet-600 bg-violet-50 hover:bg-violet-100 hover:border-violet-400 transition-colors"
-                title="Duplicar este producto"
-              >
-                <Copy size={16} />
-                Duplicar
-              </button>
-            )}
-            <AsyncActionButton type="submit" pending={isPending(`edit-product-submit:${product.id}`)} disabled={isUploadingImage || isPending(`edit-product-submit:${product.id}`)} loadingLabel="Guardando..." className={`flex-1 py-3 rounded-lg font-bold transition-colors ${isUploadingImage ? 'bg-slate-300 text-slate-500 cursor-not-allowed' : 'bg-blue-600 text-white hover:bg-blue-700'} disabled:opacity-60 disabled:cursor-wait`}>Guardar Cambios</AsyncActionButton>
-          </div>
-        </form>
-      </div>
-    </div>
+    </CompactFormDialog>
   );
 };
 
@@ -989,27 +735,16 @@ export const DeleteProductModal = ({ product, onClose, reason, setReason, onConf
   const { isPending, runAction } = usePendingAction();
   if (!product) return null;
   return (
-    <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[60] p-4 backdrop-blur-sm">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden animate-in fade-in zoom-in duration-200">
-        <div className="p-4 bg-red-50 border-b border-red-100 flex justify-between items-center">
-          <h3 className="font-bold text-red-800 flex items-center gap-2"><Trash2 size={18} /> Eliminar Producto</h3>
-          <button onClick={onClose}><X size={18} className="text-red-400 hover:text-red-600" /></button>
-        </div>
-        <div className="p-6">
-          <div className="flex gap-4 items-start mb-4">
-            <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center shrink-0"><AlertTriangle size={24} className="text-red-600" /></div>
-            <div><p className="text-slate-700 font-bold text-lg leading-tight mb-1">¿Estás seguro?</p><p className="text-slate-500 text-sm">Vas a eliminar <span className="font-bold text-slate-800">"{product.title}"</span> del inventario.</p></div>
-          </div>
-          <div className="mb-4">
-             <label className="text-xs font-bold text-slate-400 uppercase block mb-1">Motivo (Opcional)</label>
-             <input type="text" placeholder="Ej: Producto discontinuado" className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-red-500" value={reason} onChange={(e) => setReason(e.target.value)} autoFocus />
-          </div>
-          <div className="flex gap-3">
-            <button onClick={onClose} className="flex-1 py-2.5 rounded-lg font-bold border border-slate-300 text-slate-600 hover:bg-slate-50 transition-colors">Cancelar</button>
-            <AsyncActionButton onAction={() => runAction(`delete-product-modal:${product.id}`, onConfirm)} pending={isPending(`delete-product-modal:${product.id}`)} loadingLabel="Eliminando..." className="flex-1 py-2.5 rounded-lg font-bold bg-red-600 text-white hover:bg-red-700 shadow-md transition-colors disabled:opacity-60 disabled:cursor-wait">Sí, Eliminar</AsyncActionButton>
-          </div>
-        </div>
-      </div>
-    </div>
+    <CompactFormDialog title="Eliminar Producto" closeLabel="Cerrar eliminación de producto" layer={60} onClose={onClose}
+      busy={isPending(`delete-product-modal:${product.id}`)} className="compact-form-delete-dialog" onSubmit={(event) => {
+        event.preventDefault();
+        void runAction(`delete-product-modal:${product.id}`, onConfirm);
+      }} actions={<AsyncActionButton type="submit" pending={isPending(`delete-product-modal:${product.id}`)} loadingLabel="Eliminando…">Sí, Eliminar</AsyncActionButton>}>
+      <p className="compact-form-help">Vas a eliminar <strong>{product.title}</strong> del inventario.</p>
+      <label className="compact-form-field">
+        <span className="compact-form-field-label">Motivo (Opcional)</span>
+        <input type="text" name="deleteReason" autoComplete="off" data-dialog-initial-focus placeholder="Ej.: producto discontinuado…" value={reason} onChange={(event) => setReason(event.target.value)} />
+      </label>
+    </CompactFormDialog>
   );
 };

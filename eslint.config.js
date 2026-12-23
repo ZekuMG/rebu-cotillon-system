@@ -6,7 +6,7 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist', 'release']),
+  globalIgnores(['dist', 'release', 'output', '.codex-tmp', '.codex-build-check', '.playwright-cli', 'test-results', 'playwright-report', 'mobile/dist', 'purchases/dist']),
   {
     files: ['src/**/*.{js,jsx}'],
     languageOptions: {

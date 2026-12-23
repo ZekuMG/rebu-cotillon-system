@@ -50,7 +50,15 @@ test('Casa Alberto crea con cantidades, bloquea ceros y no suma de nuevo al reca
     await expect(page.locator('article').filter({ hasText: title }).getByText('Aplicado', { exact: true })).toBeVisible();
   }
   await page.getByRole('button', { name: 'Editor masivo', exact: true }).click();
-  const rows = page.locator('tr');
+  // En pantallas bajas el editor monta los últimos productos al desplazarse.
+  const rows = page.locator('tr.bulk-editor-product-row');
+  await expect(rows.first()).toBeVisible();
+  const more = page.getByText('Seguí bajando para cargar más...', { exact: true });
+  while (await more.isVisible()) {
+    const count = await rows.count();
+    await more.scrollIntoViewIfNeeded();
+    await expect(rows.nth(count)).toBeAttached();
+  }
   for (const [index, title] of titles.entries()) {
     const row = rows.filter({ hasText: title });
     await expect(row).toBeVisible();

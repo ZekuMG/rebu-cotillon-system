@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import AsyncActionButton from '../components/AsyncActionButton';
+import useDialogFocus from '../hooks/useDialogFocus';
 import usePendingAction from '../hooks/usePendingAction';
 import { hasPermission } from '../utils/userPermissions';
 import useIncrementalFeed from '../hooks/useIncrementalFeed';
@@ -55,15 +56,12 @@ const STATUS_META = {
   },
 };
 
+const shortDate = new Intl.DateTimeFormat('es-AR', { day: '2-digit', month: '2-digit', year: '2-digit' });
 const formatDateShort = (value) => {
   if (!value) return '--/--/--';
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return '--/--/--';
-  return parsed.toLocaleDateString('es-AR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: '2-digit',
-  });
+  return shortDate.format(parsed);
 };
 
 const normalizeText = (value) =>
@@ -101,24 +99,43 @@ function AgendaFormModal({
   isOfflineReadOnly = false,
   canQueueOfflineActions = false,
 }) {
+  const dialogRef = React.useRef(null);
+  const busyRef = React.useRef(submitPending);
+  const titleId = React.useId();
+  busyRef.current = submitPending;
+  useDialogFocus(dialogRef, onClose, busyRef, isOpen);
+
   if (!isOpen) return null;
 
   const isEdit = mode === 'edit';
+  const fieldClass = 'flex min-w-0 flex-col gap-2 rounded-[18px] border border-slate-200 bg-slate-50/90 p-3 [@media(max-height:1023px)]:gap-1 [@media(max-height:1023px)]:py-2';
+  const labelClass = 'text-[10px] font-black uppercase leading-[14px] tracking-[0.12em] text-slate-500';
+  const controlClass = 'w-full min-w-0 rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 [@media(max-height:1023px)]:py-1';
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center p-4 backdrop-blur-[2px]" style={{ backgroundColor: 'rgba(15, 23, 42, 0.3)' }}>
-      <div className="w-full max-w-3xl max-h-[90vh] rounded-[28px] border border-slate-200 bg-white shadow-[0_24px_80px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 shrink-0">
-          <div>
-            <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-busy={submitPending}
+        tabIndex={-1}
+        className="record-dialog w-full max-w-3xl max-h-[90dvh] rounded-[28px] border border-slate-200 bg-white shadow-[0_24px_80px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-6 py-4 shrink-0 [@media(max-height:1023px)]:py-2">
+          <div className="min-w-0">
+            <p id={titleId} className="text-[10px] font-black uppercase leading-[14px] tracking-[0.14em] text-slate-500">
               {isEdit ? 'Editar contacto' : 'Nuevo contacto'}
             </p>
-            <h3 className="mt-1 text-xl font-black text-slate-900">
+            <h3 className="mt-1 line-clamp-2 text-xl font-black leading-tight text-slate-900 [overflow-wrap:anywhere]" title={isEdit ? formData.name : undefined}>
               {isEdit ? formData.name || 'Contacto' : 'Alta en agenda'}
             </h3>
           </div>
           <button
             type="button"
+            aria-label="Cerrar formulario de contacto"
+            disabled={submitPending}
             onClick={onClose}
             className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 shrink-0"
           >
@@ -126,127 +143,131 @@ function AgendaFormModal({
           </button>
         </div>
 
-        <div className="overflow-y-auto flex-1">
-          <div className="grid gap-4 px-6 py-5 md:grid-cols-2">
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3 md:col-span-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Nombre / empresa
-            </span>
-            <input
-              type="text"
-              value={formData.name}
-              onChange={(event) => setFormData((prev) => ({ ...prev, name: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+        <div className="scrollbar-visible min-h-0 overflow-y-auto overscroll-contain">
+          <fieldset disabled={submitPending} className="grid min-w-0 gap-4 px-6 py-5 md:grid-cols-2 [@media(max-height:1023px)]:gap-2 [@media(max-height:1023px)]:py-2">
+            <label className={`${fieldClass} md:col-span-2`}>
+              <span className={labelClass}>
+                Nombre / empresa
+              </span>
+              <input
+                type="text"
+                data-dialog-initial-focus
+                value={formData.name}
+                onChange={(event) => setFormData((prev) => ({ ...prev, name: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Tipo
-            </span>
-            <select
-              value={formData.contactType}
-              onChange={(event) => setFormData((prev) => ({ ...prev, contactType: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            >
-              <option value="supplier">Proveedor</option>
-              <option value="wholesaler">Mayorista</option>
-            </select>
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                Tipo
+              </span>
+              <select
+                value={formData.contactType}
+                onChange={(event) => setFormData((prev) => ({ ...prev, contactType: event.target.value }))}
+                className={controlClass}
+              >
+                <option value="supplier">Proveedor</option>
+                <option value="wholesaler">Mayorista</option>
+              </select>
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Persona de contacto
-            </span>
-            <input
-              type="text"
-              value={formData.contactPerson}
-              onChange={(event) => setFormData((prev) => ({ ...prev, contactPerson: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                Persona de contacto
+              </span>
+              <input
+                type="text"
+                value={formData.contactPerson}
+                onChange={(event) => setFormData((prev) => ({ ...prev, contactPerson: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Teléfono
-            </span>
-            <input
-              type="text"
-              value={formData.phone}
-              onChange={(event) => setFormData((prev) => ({ ...prev, phone: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                Teléfono
+              </span>
+              <input
+                type="text"
+                value={formData.phone}
+                onChange={(event) => setFormData((prev) => ({ ...prev, phone: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Email
-            </span>
-            <input
-              type="email"
-              value={formData.email}
-              onChange={(event) => setFormData((prev) => ({ ...prev, email: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                Email
+              </span>
+              <input
+                type="email"
+                value={formData.email}
+                onChange={(event) => setFormData((prev) => ({ ...prev, email: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Web
-            </span>
-            <input
-              type="text"
-              value={formData.website}
-              onChange={(event) => setFormData((prev) => ({ ...prev, website: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                Web
+              </span>
+              <input
+                type="text"
+                value={formData.website}
+                onChange={(event) => setFormData((prev) => ({ ...prev, website: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              CUIT / dato fiscal
-            </span>
-            <input
-              type="text"
-              value={formData.taxId}
-              onChange={(event) => setFormData((prev) => ({ ...prev, taxId: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={fieldClass}>
+              <span className={labelClass}>
+                CUIT / dato fiscal
+              </span>
+              <input
+                type="text"
+                value={formData.taxId}
+                onChange={(event) => setFormData((prev) => ({ ...prev, taxId: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3 md:col-span-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Dirección
-            </span>
-            <input
-              type="text"
-              value={formData.address}
-              onChange={(event) => setFormData((prev) => ({ ...prev, address: event.target.value }))}
-              className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={`${fieldClass} md:col-span-2`}>
+              <span className={labelClass}>
+                Dirección
+              </span>
+              <input
+                type="text"
+                value={formData.address}
+                onChange={(event) => setFormData((prev) => ({ ...prev, address: event.target.value }))}
+                className={controlClass}
+              />
+            </label>
 
-          <label className="rounded-[18px] border border-slate-200 bg-slate-50/90 p-3 md:col-span-2">
-            <span className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">
-              Notas
-            </span>
-            <textarea
-              rows={3}
-              value={formData.notes}
-              onChange={(event) => setFormData((prev) => ({ ...prev, notes: event.target.value }))}
-              className="mt-2 w-full resize-none rounded-[14px] border border-slate-200 bg-white px-3 py-2.5 text-sm font-semibold text-slate-700 outline-none"
-            />
-          </label>
+            <label className={`${fieldClass} md:col-span-2`}>
+              <span className={labelClass}>
+                Notas
+              </span>
+              <textarea
+                rows={3}
+                value={formData.notes}
+                onChange={(event) => setFormData((prev) => ({ ...prev, notes: event.target.value }))}
+                className={`${controlClass} resize-none`}
+              />
+            </label>
+          </fieldset>
         </div>
-        </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-6 py-4 shrink-0 bg-white">
-          <p className="text-xs font-semibold text-slate-500">
-            {isOfflineReadOnly ? (canQueueOfflineActions ? 'Se guardará en Pendientes para confirmar con conexión.' : 'Modo solo lectura activo.') : 'Los cambios impactan en Supabase y en el snapshot offline.'}
-          </p>
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 px-6 py-4 shrink-0 bg-white [@media(max-height:1023px)]:py-2">
+          {isOfflineReadOnly && (
+            <p className="mr-auto text-xs font-semibold text-slate-500">
+              {canQueueOfflineActions ? 'Se guardará en Pendientes para confirmar con conexión.' : 'Modo solo lectura activo.'}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <button
               type="button"
+              disabled={submitPending}
               onClick={onClose}
               className="rounded-[14px] border border-slate-200 bg-white px-4 py-2 text-sm font-bold text-slate-600 transition hover:bg-slate-50"
             >
@@ -293,24 +314,23 @@ export default function AgendaView({
   const canEditAgenda = hasPermission(currentUser, 'agenda.edit') && (!isOfflineReadOnly || canQueueOfflineActions);
   const canDeleteAgenda = hasPermission(currentUser, 'agenda.delete') && (!isOfflineReadOnly || canQueueOfflineActions);
 
-  const sortedContacts = useMemo(() => {
-    const normalizedSearch = normalizeText(searchTerm);
+  const indexedContacts = useMemo(() => (
+    (Array.isArray(contacts) ? contacts : []).filter(Boolean).map((contact) => ({
+      contact,
+      fields: [
+        contact.name,
+        contact.phone,
+        contact.email,
+        contact.taxId,
+        contact.contactPerson,
+        contact.website,
+        contact.address,
+      ].map(normalizeText),
+    }))
+  ), [contacts]);
 
-    const filtered = (Array.isArray(contacts) ? contacts : []).filter((contact) => {
-      if (!contact) return false;
-
-      const matchesSearch =
-        !normalizedSearch ||
-        [
-          contact.name,
-          contact.phone,
-          contact.email,
-          contact.taxId,
-          contact.contactPerson,
-          contact.website,
-          contact.address,
-        ].some((value) => normalizeText(value).includes(normalizedSearch));
-
+  const orderedContacts = useMemo(() => {
+    const filtered = indexedContacts.filter(({ contact }) => {
       const matchesType =
         typeFilter === 'Todos' ||
         (typeFilter === 'Proveedor' && contact.contactType === 'supplier') ||
@@ -321,10 +341,10 @@ export default function AgendaView({
         (statusFilter === 'Activos' && contact.isActive !== false) ||
         (statusFilter === 'Inactivos' && contact.isActive === false);
 
-      return matchesSearch && matchesType && matchesStatus;
+      return matchesType && matchesStatus;
     });
 
-    filtered.sort((a, b) => {
+    filtered.sort(({ contact: a }, { contact: b }) => {
       if (sortBy === 'name_desc') return String(b.name || '').localeCompare(String(a.name || ''));
       if (sortBy === 'created_desc') return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
       if (sortBy === 'created_asc') return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
@@ -332,30 +352,33 @@ export default function AgendaView({
     });
 
     return filtered;
-  }, [contacts, searchTerm, sortBy, statusFilter, typeFilter]);
+  }, [indexedContacts, sortBy, statusFilter, typeFilter]);
+
+  const { sortedContacts, hudStats } = useMemo(() => {
+    const query = normalizeText(searchTerm);
+    const result = [];
+    let suppliers = 0;
+    let wholesalers = 0;
+    for (const { contact, fields } of orderedContacts) {
+      if (query && !fields.some((field) => field.includes(query))) continue;
+      result.push(contact);
+      if (contact.contactType === 'supplier') suppliers++;
+      if (contact.contactType === 'wholesaler') wholesalers++;
+    }
+    return {
+      sortedContacts: result,
+      hudStats: { total: indexedContacts.length, visible: result.length, suppliers, wholesalers },
+    };
+  }, [indexedContacts.length, orderedContacts, searchTerm]);
 
   const selectedContact = useMemo(
-    () =>
-      sortedContacts.find((contact) => String(contact.id) === String(selectedContactId)) ||
-      (Array.isArray(contacts) ? contacts : []).find((contact) => String(contact.id) === String(selectedContactId)) ||
-      null,
-    [contacts, selectedContactId, sortedContacts],
+    () => sortedContacts.find((contact) => String(contact.id) === String(selectedContactId)),
+    [selectedContactId, sortedContacts],
   );
 
-  const hudStats = useMemo(() => {
-    const allContacts = Array.isArray(contacts) ? contacts.filter(Boolean) : [];
-    const visibleContacts = sortedContacts;
-
-    return {
-      total: allContacts.length,
-      visible: visibleContacts.length,
-      active: visibleContacts.filter((contact) => contact.isActive !== false).length,
-      inactive: visibleContacts.filter((contact) => contact.isActive === false).length,
-      suppliers: visibleContacts.filter((contact) => contact.contactType === 'supplier').length,
-      wholesalers: visibleContacts.filter((contact) => contact.contactType === 'wholesaler').length,
-    };
-  }, [contacts, sortedContacts]);
   const visibleContactsFeed = useIncrementalFeed(sortedContacts, {
+    batchSize: 15,
+    compactBatchSize: 10,
     resetKey: `${searchTerm}|${typeFilter}|${statusFilter}|${sortBy}|${sortedContacts.length}`,
   });
 
@@ -414,8 +437,8 @@ export default function AgendaView({
   };
 
   return (
-    <div className="agenda-view relative flex h-full min-h-0 gap-4">
-      <section className="flex min-h-0 flex-1 flex-col rounded-[28px] border border-slate-200 bg-white/90 shadow-[0_18px_45px_rgba(15,23,42,0.08)]">
+    <div className="agenda-view relative flex h-full min-h-0 min-w-0 gap-4">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col rounded-[28px] border border-slate-200 bg-white/90 shadow-[0_18px_45px_rgba(15,23,42,0.08)]">
         <div className="border-b border-slate-200 px-4 py-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
@@ -424,13 +447,10 @@ export default function AgendaView({
                   Agenda comercial
                 </p>
                 <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-bold text-slate-500">
-                  {hudStats.total} registros totales
+                  {hudStats.visible !== hudStats.total && `${hudStats.visible} de `}{hudStats.total} {hudStats.total === 1 ? 'registro' : 'registros'}
                 </span>
               </div>
               <h2 className="mt-1 text-lg font-black leading-tight text-slate-900">Proveedores y mayoristas</h2>
-              <p className="mt-1 max-w-3xl text-xs font-medium text-slate-500">
-                Directorio operativo para compras, reposición y seguimiento comercial con filtros rápidos y detalle inmediato.
-              </p>
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2">
@@ -461,19 +481,21 @@ export default function AgendaView({
             </div>
           </div>
 
-          <div className="mt-3 grid gap-2 grid-cols-1 md:grid-cols-[2fr_1fr_1fr_1fr]">
-            <label className="flex items-center gap-2 rounded-[12px] border border-slate-400 bg-white px-3 py-2 hover:border-slate-500 transition">
-              <Search size={15} className="text-slate-500" />
+          <div className="mt-3 grid gap-2 grid-cols-1 md:grid-cols-[2.3fr_1fr_1fr_1fr] 2xl:grid-cols-[2fr_1fr_1fr_1fr]">
+            <label className="flex min-w-0 items-center gap-2 rounded-[12px] border border-slate-400 bg-white px-3 py-2 hover:border-slate-500 transition">
+              <Search size={15} className="shrink-0 text-slate-500" />
               <input
                 type="text"
+                aria-label="Buscar contactos en la agenda"
                 value={searchTerm}
                 onChange={(event) => setSearchTerm(event.target.value)}
                 placeholder="Buscar nombre, teléfono, email, CUIT o contacto..."
-                className="w-full bg-transparent text-xs font-semibold text-slate-700 outline-none placeholder:text-slate-400"
+                className="min-w-0 w-full bg-transparent text-xs font-semibold text-slate-700 outline-none placeholder:text-slate-500"
               />
             </label>
 
             <select
+              aria-label="Tipo de contacto"
               value={typeFilter}
               onChange={(event) => setTypeFilter(event.target.value)}
               className="rounded-[12px] border border-slate-400 bg-white px-3 py-2 text-xs font-bold text-slate-700 outline-none hover:border-slate-500 transition"
@@ -484,6 +506,7 @@ export default function AgendaView({
             </select>
 
             <select
+              aria-label="Estado del contacto"
               value={statusFilter}
               onChange={(event) => setStatusFilter(event.target.value)}
               className="rounded-[12px] border border-slate-400 bg-white px-3 py-2 text-xs font-bold text-slate-700 outline-none hover:border-slate-500 transition"
@@ -495,6 +518,7 @@ export default function AgendaView({
 
             <div className="relative">
               <select
+                aria-label="Ordenar contactos"
                 value={sortBy}
                 onChange={(event) => setSortBy(event.target.value)}
                 className="w-full rounded-[12px] border border-slate-400 bg-white px-3 py-2 text-xs font-bold text-slate-700 outline-none hover:border-slate-500 transition appearance-none pr-8"
@@ -509,23 +533,23 @@ export default function AgendaView({
           </div>
         </div>
 
-        <div className="custom-scrollbar min-h-0 flex-1 overflow-auto px-3 py-3" onScroll={visibleContactsFeed.handleScroll}>
-          <table className="w-full min-w-[940px] overflow-hidden rounded-[22px] border border-slate-200">
-            <thead className="bg-slate-50">
-              <tr className="text-left text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">
-                <th className="px-4 py-3">Tipo</th>
-                <th className="px-4 py-3">Nombre / empresa</th>
-                <th className="px-4 py-3">Contacto</th>
-                <th className="px-4 py-3">Datos fiscales</th>
-                <th className="px-4 py-3">Canal principal</th>
-                <th className="px-4 py-3">Alta</th>
-                <th className="px-4 py-3 text-right">Acciones</th>
+        <div ref={visibleContactsFeed.scrollRef} className="custom-scrollbar scrollbar-visible mt-3 min-h-0 flex-1 scroll-pt-16 overflow-auto px-3 pb-3" onScroll={visibleContactsFeed.handleScroll}>
+          <table aria-label="Proveedores y mayoristas" className="agenda-table w-full min-w-[800px] table-fixed border-separate border-spacing-0 overflow-clip rounded-[22px] border border-slate-200">
+            <thead className="sticky top-0 z-10">
+              <tr className="bg-slate-50 text-left text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">
+                <th className="w-[112px] 2xl:w-[132px]">Tipo</th>
+                <th>Nombre / empresa</th>
+                <th className="w-1/5">Contacto</th>
+                <th className="w-[16%] 2xl:w-[18%]">Datos fiscales</th>
+                <th className="w-[116px] 2xl:w-[14%]">Canal principal</th>
+                <th className="w-[82px] 2xl:w-[100px]">Alta</th>
+                <th className="w-[96px] text-right 2xl:w-[128px]">Acciones</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
+            <tbody className="bg-white">
               {visibleContactsFeed.visibleItems.map((contact) => {
                 const isSelected = String(contact.id) === String(selectedContactId);
-                const primaryChannel = contact.phone || contact.email || contact.website || '--';
+                const primaryChannel = contact.phone ? 'Teléfono' : contact.email ? 'Email' : contact.website ? 'Web' : 'Sin canal';
 
                 return (
                   <tr
@@ -533,49 +557,61 @@ export default function AgendaView({
                     onClick={() => setSelectedContactId(contact.id)}
                     className={`cursor-pointer transition ${isSelected ? 'bg-fuchsia-50/60' : 'hover:bg-slate-50/80'}`}
                   >
-                    <td className="px-4 py-3 align-top">
-                      <div className="flex flex-col gap-2">
+                    <td>
+                      <div className="flex flex-col gap-1 2xl:gap-2">
                         <ContactTypeBadge type={contact.contactType} />
                         <ContactStatusBadge isActive={contact.isActive !== false} />
                       </div>
                     </td>
-                    <td className="px-4 py-3 align-top">
-                      <p className="text-sm font-black text-slate-900">{contact.name}</p>
-                      <p className="mt-1 text-xs font-semibold text-slate-400">
-                        {contact.contactPerson || 'Sin responsable asignado'}
+                    <td>
+                      <button
+                        type="button"
+                        title={contact.name}
+                        aria-label={`Ver ficha de ${contact.name}`}
+                        aria-current={isSelected || undefined}
+                        className="line-clamp-2 w-full text-left text-sm font-black text-slate-900 [overflow-wrap:anywhere]"
+                      >
+                        {contact.name}
+                      </button>
+                      <p className="mt-1 truncate text-xs font-semibold text-slate-500" title={contact.contactPerson}>
+                        {contact.contactPerson || 'Sin responsable'}
                       </p>
                     </td>
-                    <td className="px-4 py-3 align-top">
+                    <td>
                       <div className="space-y-1">
-                        <p className="text-sm font-semibold text-slate-700">{contact.phone || '--'}</p>
-                        <p className="text-xs font-medium text-slate-400">{contact.email || 'Sin email'}</p>
+                        <p className="truncate text-sm font-semibold text-slate-700" title={contact.phone}>{contact.phone || '--'}</p>
+                        <p className="truncate text-xs font-medium text-slate-500" title={contact.email}>{contact.email || 'Sin email'}</p>
                       </div>
                     </td>
-                    <td className="px-4 py-3 align-top">
-                      <p className="text-sm font-semibold text-slate-700">{contact.taxId || '--'}</p>
-                      <p className="mt-1 text-xs font-medium text-slate-400 line-clamp-1">
+                    <td>
+                      <p className="truncate text-sm font-semibold text-slate-700" title={contact.taxId}>{contact.taxId || '--'}</p>
+                      <p className="mt-1 truncate text-xs font-medium text-slate-500" title={contact.address}>
                         {contact.address || 'Sin dirección'}
                       </p>
                     </td>
-                    <td className="px-4 py-3 align-top">
-                      <p className="text-sm font-semibold text-slate-700 line-clamp-1">{primaryChannel}</p>
-                      <p className="mt-1 text-xs font-medium text-slate-400">
-                        {contact.website ? 'Web disponible' : contact.email ? 'Canal digital' : 'Canal directo'}
-                      </p>
+                    <td>
+                      <p className="text-sm font-semibold text-slate-700">{primaryChannel}</p>
+                      {contact.website && (
+                        <p className="mt-1 truncate text-xs font-medium text-slate-500" title={contact.website}>
+                          {contact.phone || contact.email ? 'Web disponible' : contact.website}
+                        </p>
+                      )}
                     </td>
-                    <td className="px-4 py-3 align-top text-sm font-semibold text-slate-500">
+                    <td className="whitespace-nowrap text-sm font-semibold text-slate-500">
                       {formatDateShort(contact.createdAt)}
                     </td>
-                    <td className="px-4 py-3 align-top">
-                      <div className="flex items-center justify-end gap-2">
+                    <td>
+                      <div className="flex items-center justify-end gap-1.5 2xl:gap-2">
                         {canEditAgenda && (
                           <button
                             type="button"
+                            aria-label={`Editar contacto ${contact.name}`}
+                            title="Editar contacto"
                             onClick={(event) => {
                               event.stopPropagation();
                               openEditModal(contact);
                             }}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-500 transition hover:border-sky-200 hover:bg-sky-50 hover:text-sky-700"
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-500 transition hover:border-sky-200 hover:bg-sky-50 hover:text-sky-700 2xl:h-9 2xl:w-9"
                           >
                             <Edit2 size={15} />
                           </button>
@@ -583,13 +619,15 @@ export default function AgendaView({
                         {canDeleteAgenda && contact.isActive !== false && (
                           <AsyncActionButton
                             type="button"
+                            aria-label={`Desactivar contacto ${contact.name}`}
+                            title="Desactivar contacto"
                             onAction={(event) => {
                               event?.stopPropagation?.();
                               return runAction(`agenda-delete:${contact.id}`, () => handleDelete(contact));
                             }}
                             pending={isPending(`agenda-delete:${contact.id}`)}
                             loadingContent={<Trash2 size={15} className="animate-pulse" />}
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600 2xl:h-9 2xl:w-9"
                           >
                             <Trash2 size={15} />
                           </AsyncActionButton>
@@ -619,19 +657,19 @@ export default function AgendaView({
         </div>
         {sortedContacts.length > 0 && (
           <div className="border-t border-slate-200 bg-white px-4 py-2 text-[11px] font-semibold text-slate-500">
-            Mostrando <span className="font-black text-slate-700">{visibleContactsFeed.visibleCount}</span> de <span className="font-black text-slate-700">{sortedContacts.length}</span> contactos
+            Mostrando <span className="font-black text-slate-700">{visibleContactsFeed.visibleCount}</span> de <span className="font-black text-slate-700">{sortedContacts.length}</span> {sortedContacts.length === 1 ? 'contacto' : 'contactos'}
           </div>
         )}
       </section>
 
-      <aside className="flex min-h-0 w-[360px] shrink-0 flex-col rounded-[28px] border border-slate-200 bg-white/90 shadow-[0_18px_45px_rgba(15,23,42,0.08)]">
+      <aside className="flex min-h-0 w-[336px] shrink-0 flex-col rounded-[28px] border border-slate-200 bg-white/90 shadow-[0_18px_45px_rgba(15,23,42,0.08)] [overflow-wrap:anywhere] 2xl:w-[360px]">
         {selectedContact ? (
           <>
-            <div className="border-b border-slate-200 px-5 py-4">
-              <div className="flex items-start justify-between gap-3">
-                <div>
+            <div className="shrink-0 border-b border-slate-200 p-3 2xl:px-5 2xl:py-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
                   <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Ficha del contacto</p>
-                  <h3 className="mt-1 text-xl font-black text-slate-900">{selectedContact.name}</h3>
+                  <h3 className="scrollbar-visible mt-1 max-h-[24dvh] overflow-y-auto text-xl font-black text-slate-900">{selectedContact.name}</h3>
                   <div className="mt-3 flex flex-wrap gap-2">
                     <ContactTypeBadge type={selectedContact.contactType} />
                     <ContactStatusBadge isActive={selectedContact.isActive !== false} />
@@ -641,7 +679,7 @@ export default function AgendaView({
                   <button
                     type="button"
                     onClick={() => openEditModal(selectedContact)}
-                    className="inline-flex items-center gap-2 rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-600 transition hover:bg-slate-50"
+                    className="inline-flex shrink-0 items-center gap-2 rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-600 transition hover:bg-slate-50"
                   >
                     <Edit2 size={14} />
                     Editar
@@ -650,7 +688,7 @@ export default function AgendaView({
               </div>
             </div>
 
-            <div className="custom-scrollbar flex-1 space-y-3 overflow-auto px-5 py-4">
+            <div key={selectedContact.id} className="custom-scrollbar scrollbar-visible min-h-0 flex-1 space-y-3 overflow-y-auto p-3 2xl:px-5 2xl:py-4 [&_svg]:shrink-0">
               <div className="rounded-[20px] border border-slate-200 bg-slate-50/90 p-4">
                 <div className="space-y-3">
                   <div className="flex items-start gap-3">
@@ -671,14 +709,14 @@ export default function AgendaView({
                     <Mail size={16} className="mt-0.5 text-slate-400" />
                     <div>
                       <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Email</p>
-                      <p className="mt-1 break-all text-sm font-semibold text-slate-700">{selectedContact.email || '--'}</p>
+                      <p className="mt-1 text-sm font-semibold text-slate-700">{selectedContact.email || '--'}</p>
                     </div>
                   </div>
                   <div className="flex items-start gap-3">
                     <Globe size={16} className="mt-0.5 text-slate-400" />
                     <div>
                       <p className="text-[10px] font-black uppercase tracking-[0.12em] text-slate-500">Web</p>
-                      <p className="mt-1 break-all text-sm font-semibold text-slate-700">{selectedContact.website || '--'}</p>
+                      <p className="mt-1 text-sm font-semibold text-slate-700">{selectedContact.website || '--'}</p>
                     </div>
                   </div>
                 </div>

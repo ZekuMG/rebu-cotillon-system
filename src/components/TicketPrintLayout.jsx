@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatCurrency, formatNumber, formatTime24 } from '../utils/helpers';
+import { formatCurrency, formatNumber, formatTime24, formatWeight } from '../utils/helpers';
 import { getPaymentBreakdownDisplayItems, getPaymentSummary } from '../utils/paymentBreakdown';
 
 const DEFAULT_TICKET_PROFILE = {
@@ -182,15 +182,8 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
   const pointsSpent = Number(transaction.pointsSpent || 0);
   const showRedemption = pointsSpent > 0;
   const pointsGained = Number(transaction.pointsEarned || transaction.pointsGainedReal || transaction.pointsGained || 0);
-  const pointsChangeNew = Number(transaction.pointsChange?.new);
-  const clientCurrentPoints = Number(transaction.client?.currentPoints ?? transaction.client?.points);
-  const currentPointsDisplay = transaction.client
-    ? Number.isFinite(pointsChangeNew)
-      ? pointsChangeNew
-      : Number.isFinite(clientCurrentPoints)
-        ? clientCurrentPoints
-        : 0
-    : 0;
+  const recordedBalance = transaction.pointsChange?.new;
+  const currentPointsDisplay = recordedBalance ?? transaction.client?.currentPoints ?? transaction.client?.points;
   const pointHistory = Array.isArray(transaction.pointHistory)
     ? transaction.pointHistory.slice(0, 10)
     : [];
@@ -211,7 +204,7 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
     const clientName = String(transaction.client.name || 'Socio').toUpperCase();
 
     lines.push(`Socio (#${memberNum}):`);
-    lines.push(clientName);
+    lines.push(...wrapText(clientName, lineWidth));
 
     if (!transaction.isPointsTicket) {
       if (showRedemption) {
@@ -220,7 +213,9 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
       lines.push(line('Pts ganados:', `+${formatNumber(pointsGained)}`));
     }
 
-    lines.push(line('Saldo actual:', `${formatNumber(currentPointsDisplay)}`));
+    if (currentPointsDisplay != null && Number.isFinite(Number(currentPointsDisplay))) {
+      lines.push(line(recordedBalance != null ? 'Saldo tras venta:' : 'Saldo actual:', formatNumber(currentPointsDisplay)));
+    }
     lines.push(divider());
   }
 
@@ -260,7 +255,8 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
 
     items.forEach((item) => {
       const qty = Number(item.qty || item.quantity || 1);
-      const titlePrefix = qty !== 1 ? `(${formatNumber(qty)}) ` : '';
+      const isWeight = item.product_type === 'weight' || item.isWeight === true;
+      const titlePrefix = isWeight ? `(${formatWeight(qty)}) ` : qty !== 1 ? `(${formatNumber(qty)}) ` : '';
       const fullTitle = titlePrefix + (item.title || 'Producto');
       const priceStr = item.isReward ? 'GRATIS' : formatCurrency(getLineSubtotal(item));
 
@@ -288,7 +284,8 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
     lines.push(divider());
     lines.push(line('TOTAL', formatCurrency(transaction.total)));
 
-    lines.push(`PAGO: ${String(paymentSummary).toUpperCase()}`);
+    if (paymentItems.length > 1) lines.push('PAGO COMBINADO');
+    else lines.push(...wrapText(`PAGO: ${String(paymentSummary).toUpperCase()}`, lineWidth));
     paymentItems.forEach((paymentItem) => {
       const paymentLabel = String(paymentItem.label || paymentItem.title || paymentItem.method || 'Pago').toUpperCase();
       const showCashReceived =
@@ -325,7 +322,7 @@ export const TicketPrintLayout = ({ transaction, profile }) => {
           }
           /* Solo al imprimir un ticket. La vista "Prueba de tickets" queda montada en
              segundo plano, y sin este filtro escondía también los PDF (salían en blanco). */
-          body:not([data-pdf-capture='true']) * {
+          body:not([data-pdf-capture='true']):not(:has(> .report-overlay)) * {
             visibility: hidden;
           }
           body:not([data-pdf-capture='true']) #printable-area,

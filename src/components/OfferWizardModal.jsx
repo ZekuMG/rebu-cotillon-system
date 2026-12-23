@@ -788,7 +788,7 @@ export function OfferWizardModal({
                     </div>
                   </div>
 
-                  <div className="min-h-0 flex-1 overflow-y-auto p-2 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={offerModalAvailableFeed.handleScroll}>
+                  <div ref={offerModalAvailableFeed.scrollRef} className="min-h-0 flex-1 overflow-y-auto p-2 [&::-webkit-scrollbar]:hidden" style={{ scrollbarWidth: 'none' }} onScroll={offerModalAvailableFeed.handleScroll}>
                     {availableProductsForOffer.length > 0 ? (
                       <div className="rounded-md border border-slate-200 bg-white">
                         {offerModalAvailableFeed.visibleItems.map((product) => (

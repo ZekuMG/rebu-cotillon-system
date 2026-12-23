@@ -27,6 +27,7 @@ export const OFFLINE_ACTION_CATALOG = {
   handleCreateBudget: action('Crear presupuesto', 'orders.createBudget'),
   handleUpdateBudget: action('Editar presupuesto', 'orders.editBudget', 'budgets', firstId),
   handleDeleteBudget: action('Eliminar presupuesto', 'orders.deleteBudget', 'budgets', firstId),
+  handleCreateProductDeposit: action('Registrar seña de productos', 'orders.createOrder'),
   handleConvertBudgetToOrder: action('Convertir presupuesto en pedido', 'orders.createOrder', 'budgets', firstId),
   handleUpdateOrder: action('Editar pedido', 'orders.editOrder', 'orders', firstId),
   handleUpdateOrderDeposit: action('Corregir seña', 'orders.editOrder', 'orders', firstId),
@@ -63,7 +64,7 @@ export const OFFLINE_ACTION_CATALOG = {
 
 const fields = {
   products: ['id', 'title', 'price', 'purchasePrice', 'stock', 'category', 'barcode', 'image', 'imageThumb', 'product_type', 'expiration_date', 'isActive', 'supplierLinks', 'updated_at'],
-  clients: ['id', 'name', 'memberNumber', 'dni', 'phone', 'email', 'extraInfo', 'socialConnections', 'points', 'is_active'],
+  clients: ['id', 'name', 'memberNumber', 'dni', 'phone', 'email', 'birthDate', 'extraInfo', 'socialConnections', 'points', 'is_active'],
   agenda_contacts: ['id', 'name', 'phone', 'email', 'address', 'notes', 'contactType', 'taxId', 'contactPerson', 'isActive', 'updatedAt'],
   expenses: ['id', 'description', 'amount', 'category', 'paymentMethod', 'paymentBreakdown', 'expenseDate'],
   offers: ['id', 'name', 'type', 'applyTo', 'productsIncluded', 'itemsCount', 'discountValue', 'offerPrice', 'profitMargin'],

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { BarChart3, Palette, Save, Shield, UserRound, Printer } from 'lucide-react';
 import {
   getInitialsFromName,
@@ -19,37 +19,38 @@ const getLocalMetricsViewMode = () => {
   }
 };
 
+const readUserSettings = (user) => {
+  let thermalPrinterWidthMm = 80;
+  try {
+    const saved = window.localStorage.getItem('rebu_thermal_printer_width_mm');
+    if (saved) thermalPrinterWidthMm = Number(saved);
+  } catch {
+    // Se conserva el ancho predeterminado si no hay almacenamiento local.
+  }
+  return {
+    user,
+    name: user?.displayName || user?.name || '',
+    avatar: user?.avatar || '',
+    password: '',
+    confirmPassword: '',
+    nameColor: user?.nameColor || '#0f172a',
+    theme: user?.theme || 'light',
+    metricsViewMode: normalizeMetricsViewMode(user?.metricsViewMode || getLocalMetricsViewMode()),
+    thermalPrinterWidthMm,
+  };
+};
+
 export default function UserSettingsView({
   currentUser,
   onSaveSettings,
   showNotification,
 }) {
-  const [name, setName] = useState('');
-  const [avatar, setAvatar] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [nameColor, setNameColor] = useState('#0f172a');
-  const [theme, setTheme] = useState('light');
-  const [metricsViewMode, setMetricsViewMode] = useState('modern');
-  const [thermalPrinterWidthMm, setThermalPrinterWidthMm] = useState(80);
+  const [draft, setDraft] = useState(() => readUserSettings(currentUser));
   const [isSaving, setIsSaving] = useState(false);
-
-  useEffect(() => {
-    setName(currentUser?.displayName || currentUser?.name || '');
-    setAvatar(currentUser?.avatar || '');
-    setPassword('');
-    setConfirmPassword('');
-    setNameColor(currentUser?.nameColor || '#0f172a');
-    setTheme(currentUser?.theme || 'light');
-    setMetricsViewMode(normalizeMetricsViewMode(currentUser?.metricsViewMode || getLocalMetricsViewMode()));
-    
-    try {
-      const saved = window.localStorage.getItem('rebu_thermal_printer_width_mm');
-      setThermalPrinterWidthMm(saved ? Number(saved) : 80);
-    } catch {
-      setThermalPrinterWidthMm(80);
-    }
-  }, [currentUser]);
+  // Inicializar con los datos reales y descartar el borrador si cambia el usuario.
+  if (draft.user !== currentUser) setDraft(readUserSettings(currentUser));
+  const { name, avatar, password, confirmPassword, nameColor, theme, metricsViewMode, thermalPrinterWidthMm } = draft;
+  const updateDraft = (changes) => setDraft(previous => ({ ...previous, ...changes }));
 
   const previewRole = useMemo(
     () => getRoleLabel(currentUser?.role),
@@ -68,7 +69,7 @@ export default function UserSettingsView({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setAvatar(reader.result);
+        updateDraft({ avatar: reader.result });
       }
     };
     reader.readAsDataURL(file);
@@ -105,8 +106,7 @@ export default function UserSettingsView({
         // localStorage no disponible
       }
 
-      setPassword('');
-      setConfirmPassword('');
+      updateDraft({ password: '', confirmPassword: '' });
     } finally {
       setIsSaving(false);
     }
@@ -157,7 +157,7 @@ export default function UserSettingsView({
               <input
                 type="text"
                 value={name}
-                onChange={(event) => setName(event.target.value)}
+                onChange={(event) => updateDraft({ name: event.target.value })}
                 className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 outline-none"
               />
             </label>
@@ -171,7 +171,7 @@ export default function UserSettingsView({
                   type="text"
                   maxLength={4}
                   value={avatar}
-                  onChange={(event) => setAvatar(event.target.value.toUpperCase())}
+                  onChange={(event) => updateDraft({ avatar: event.target.value.toUpperCase() })}
                   className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-sm font-black uppercase text-slate-700 outline-none"
                 />
                 <label className="mt-2 inline-flex cursor-pointer items-center justify-center rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-600 transition hover:bg-slate-50">
@@ -198,7 +198,7 @@ export default function UserSettingsView({
                 <input
                   type="password"
                   value={password}
-                  onChange={(event) => setPassword(event.target.value)}
+                  onChange={(event) => updateDraft({ password: event.target.value })}
                   placeholder="Dejar vacía para mantener"
                   className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 outline-none"
                 />
@@ -211,7 +211,7 @@ export default function UserSettingsView({
                 <input
                   type="password"
                   value={confirmPassword}
-                  onChange={(event) => setConfirmPassword(event.target.value)}
+                  onChange={(event) => updateDraft({ confirmPassword: event.target.value })}
                   placeholder="Sólo si cambias la contraseña"
                   className="mt-2 w-full rounded-[14px] border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-700 outline-none"
                 />
@@ -252,7 +252,7 @@ export default function UserSettingsView({
 
             <ColorSpectrumPicker
               value={nameColor}
-              onChange={setNameColor}
+              onChange={(color) => updateDraft({ nameColor: color })}
               hint="Mové por todo el espectro y elegí el tono que más te guste."
             />
           </div>
@@ -268,7 +268,7 @@ export default function UserSettingsView({
             <div className="grid gap-2 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => setTheme('light')}
+                onClick={() => updateDraft({ theme: 'light' })}
                 className={`rounded-[18px] border px-4 py-3 text-left transition ${
                   theme === 'light'
                     ? 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700'
@@ -281,7 +281,7 @@ export default function UserSettingsView({
 
               <button
                 type="button"
-                onClick={() => setTheme('dark')}
+                onClick={() => updateDraft({ theme: 'dark' })}
                 className={`rounded-[18px] border px-4 py-3 text-left transition ${
                   theme === 'dark'
                     ? 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700'
@@ -305,7 +305,7 @@ export default function UserSettingsView({
             <div className="grid gap-2 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => setMetricsViewMode('modern')}
+                onClick={() => updateDraft({ metricsViewMode: 'modern' })}
                 className={`rounded-[18px] border px-4 py-3 text-left transition ${
                   metricsViewMode === 'modern'
                     ? 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700'
@@ -318,7 +318,7 @@ export default function UserSettingsView({
 
               <button
                 type="button"
-                onClick={() => setMetricsViewMode('legacy')}
+                onClick={() => updateDraft({ metricsViewMode: 'legacy' })}
                 className={`rounded-[18px] border px-4 py-3 text-left transition ${
                   metricsViewMode === 'legacy'
                     ? 'border-fuchsia-200 bg-fuchsia-50 text-fuchsia-700'
@@ -351,7 +351,7 @@ export default function UserSettingsView({
                   <button
                     key={width}
                     type="button"
-                    onClick={() => setThermalPrinterWidthMm(width)}
+                    onClick={() => updateDraft({ thermalPrinterWidthMm: width })}
                     className={`flex-1 rounded-[12px] border px-3 py-2 text-sm font-bold transition ${
                       thermalPrinterWidthMm === width
                         ? 'border-fuchsia-500 bg-fuchsia-100 text-fuchsia-700'
@@ -368,7 +368,7 @@ export default function UserSettingsView({
                 max="200"
                 step="1"
                 value={thermalPrinterWidthMm}
-                onChange={(e) => setThermalPrinterWidthMm(Number(e.target.value) || 80)}
+                onChange={(e) => updateDraft({ thermalPrinterWidthMm: Number(e.target.value) || 80 })}
                 className="w-full rounded-[12px] border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 outline-none focus:border-fuchsia-400"
                 placeholder="Personalizado"
               />

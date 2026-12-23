@@ -112,7 +112,7 @@ test('el carrito por peso admite descuento, bolsa y dos medios de pago', async (
   const total = page.getByText('Total a Pagar', { exact: true }).locator('..');
   await expect(total).toContainText('$5.112,70');
   await expect.poll(() => page.evaluate(() => {
-    const snapshot = JSON.parse(localStorage.getItem('party_pos_snapshot_v1'));
+    const snapshot = JSON.parse(localStorage.getItem('party_pos_demo_snapshot_v1'));
     return snapshot?.cart?.find(item => item.title.includes('Pesaje persistente'))?.price;
   })).toBe(8.0635);
   await page.getByRole('button', { name: 'Aplicar descuento manual', exact: true }).click();

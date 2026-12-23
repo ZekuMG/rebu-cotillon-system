@@ -1,21 +1,39 @@
 // src/hooks/useDashboardData.js
 import { useCallback, useMemo } from 'react';
 import useCalendarDay from './useCalendarDay';
+import { getMembersWithBirthdayOnDate } from '../utils/memberBirthDate';
 import { PAYMENT_METHODS } from '../data';
 import { buildDashboardTransactionSummary } from '../utils/dashboardAggregations';
 import { getPaymentMethodTotals } from '../utils/paymentBreakdown';
 import { getExpensePaymentTotals } from '../utils/expensePayments';
+import { getProductExpirationInfo } from '../utils/productExpirationDates';
+import { parseDateValue } from '../utils/dateParsing.js';
 import {
   buildInventoryLookups,
   buildSalesDataset,
+  filterExpensesForSales,
   getItemCategories,
   getItemQty,
   getItemRevenue,
   getLiveProduct,
+  getTransactionDate,
   makeDashboardRange,
-  parseMetricDate,
+  mergeTransactionsWithLogSales,
   normalizeText,
 } from '../utils/salesMetricsCore';
+
+const EMPTY_ROWS = [];
+
+const getDashboardSaleDate = (tx) => {
+  const timestamp = tx?.createdAt || tx?.created_at;
+  // Solo aceptar el ISO UTC exacto si vuelve intacto. Una fecha imposible
+  // normalizada por Date debe probar las demás fuentes igual que una fecha local.
+  if (typeof timestamp === 'string' && timestamp.length === 24 && timestamp.endsWith('Z')) {
+    const date = new Date(timestamp);
+    if (Number.isFinite(date.getTime()) && date.toISOString() === timestamp) return date;
+  }
+  return getTransactionDate(tx);
+};
 
 const isLegacyWeightLikeItem = (item, liveProduct) => {
   if (liveProduct) return liveProduct.product_type === 'weight';
@@ -39,30 +57,33 @@ export default function useDashboardData({
   rangeMode,
   rankingMode, 
   rankingCriteria, 
-  expenses = [] 
+  expenses = EMPTY_ROWS,
+  members = EMPTY_ROWS,
 }) {
-  const lookups = useMemo(() => buildInventoryLookups(inventory || []), [inventory]);
   const calendarDay = useCalendarDay();
+  const birthdayMembers = useMemo(() => getMembersWithBirthdayOnDate(members, calendarDay), [members, calendarDay]);
+  const lookups = useMemo(() => buildInventoryLookups(inventory || []), [inventory]);
   const dashboardRange = useMemo(
-    () => makeDashboardRange(globalFilter, parseMetricDate(calendarDay), rangeMode),
+    () => makeDashboardRange(globalFilter, parseDateValue(calendarDay), rangeMode),
     [globalFilter, rangeMode, calendarDay],
   );
-  const salesDataset = useMemo(() => {
-    return buildSalesDataset({
-      transactions,
-      dailyLogs,
-      expenses,
-      inventory,
-      range: dashboardRange,
-      lookups,
-      filters: {
-        includeTest: false,
-        includeVoided: false,
-        status: 'all',
-        productType: 'all',
+  // El período y las existencias pueden cambiar sin que cambien las ventas.
+  const { sales, resolveTransactionDate } = useMemo(() => {
+    const dates = new Map();
+    return {
+      sales: mergeTransactionsWithLogSales(transactions, dailyLogs),
+      resolveTransactionDate(tx) {
+        if (!dates.has(tx)) dates.set(tx, getDashboardSaleDate(tx));
+        return dates.get(tx);
       },
-    });
-  }, [transactions, dailyLogs, expenses, inventory, dashboardRange, lookups]);
+    };
+  }, [transactions, dailyLogs]);
+  const salesDataset = useMemo(() => buildSalesDataset({
+    transactions: sales,
+    range: dashboardRange,
+    lookups,
+    resolveTransactionDate,
+  }), [sales, dashboardRange, lookups, resolveTransactionDate]);
 
   const getLiveProductForItem = useCallback((item) => getLiveProduct(item, lookups), [lookups]);
 
@@ -142,7 +163,12 @@ export default function useDashboardData({
   }, [getLiveProductForItem]);
 
   const filteredData = salesDataset.filteredTransactions;
-  const filteredExpenses = salesDataset.filteredExpenses;
+  // Los gastos llegan por su propia consulta. Actualizarlos no requiere
+  // reconstruir ventas, costos, medios de pago ni rankings.
+  const filteredExpenses = useMemo(
+    () => filterExpensesForSales({ expenses, range: dashboardRange }),
+    [expenses, dashboardRange],
+  );
 
   const expenseStats = useMemo(() => {
     const total = filteredExpenses.reduce((acc, exp) => acc + (Number(exp.amount) || 0), 0);
@@ -170,11 +196,11 @@ export default function useDashboardData({
 
   const kpiStats = useMemo(() => ({
     gross: salesDataset.stats.revenue,
-    net: salesDataset.stats.profit,
+    net: salesDataset.stats.profit - expenseStats.total,
     cost: salesDataset.stats.cost,
-    expenses: salesDataset.stats.expenses,
+    expenses: expenseStats.total,
     count: salesDataset.stats.salesCount,
-  }), [salesDataset]);
+  }), [salesDataset, expenseStats.total]);
 
   const averageTicket = kpiStats.count > 0 ? kpiStats.gross / kpiStats.count : 0;
 
@@ -270,29 +296,22 @@ export default function useDashboardData({
   const expiringProducts = useMemo(() => {
     if (!inventory) return [];
     
-    const today = new Date();
-    today.setHours(0, 0, 0, 0); 
+    const today = parseDateValue(calendarDay);
 
     const alerts = inventory
       .filter(p => p.is_active !== false && p.expiration_date && Number(p.stock || 0) > 0) 
-      .map(p => {
-        const [year, month, day] = p.expiration_date.split('-');
-        const expDate = new Date(year, month - 1, day);
-        expDate.setHours(0, 0, 0, 0);
-        
-        const diffTime = expDate.getTime() - today.getTime();
-        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-        
-        return { ...p, daysUntil: diffDays };
+      .flatMap(p => {
+        const info = getProductExpirationInfo(p.expiration_date, today);
+        return info?.isAlert ? [{ ...p, daysUntil: info.daysUntil }] : [];
       })
-      .filter(p => p.daysUntil <= 14) 
       .sort((a, b) => a.daysUntil - b.daysUntil); 
 
     return alerts;
-  }, [inventory]);
+  }, [inventory, calendarDay]);
 
   const getEmptyStateMessage = () => {
-    return globalFilter === 'day' ? 'Sin ventas hoy' : `Sin ventas en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
+    if (globalFilter === 'day') return 'Sin ventas hoy';
+    return `Sin ventas en ${dashboardRange.label.toLocaleLowerCase('es-AR')}`;
   };
 
   return {
@@ -302,6 +321,7 @@ export default function useDashboardData({
     rankingStats, 
     lowStockProducts, 
     expiringProducts, 
+    birthdayMembers,
     dashboardRange,
     getEmptyStateMessage, 
     expenseStats, 
