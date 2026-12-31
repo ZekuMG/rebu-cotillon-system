@@ -8,7 +8,6 @@ import {
   Eye, Undo2, Bell, Check, Wand2, Tags
 } from 'lucide-react';
 import AsyncActionButton from '../components/AsyncActionButton';
-import SupplierCartSyncPanel from '../components/SupplierCartSyncPanel.jsx';
 import { FancyPrice } from '../components/FancyPrice';
 import BulkExcelImportView from '../components/BulkExcelImportView';
 import {
@@ -4130,7 +4129,6 @@ export default function BulkEditorView({
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 custom-scrollbar">
-            <SupplierCartSyncPanel offline={isOfflineReadOnly} />
             {isOfflineReadOnly ? (
               <section className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-[11px] font-bold leading-relaxed text-amber-100">
                 Modo sin conexion: podes revisar datos guardados, pero no chequear ni aprobar costos.

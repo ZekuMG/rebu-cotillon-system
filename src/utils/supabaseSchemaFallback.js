@@ -223,14 +223,16 @@ export const fetchAllCloudRowsWithSelectFallback = async (
   while (safeSelect) {
     const rows = [];
     let from = 0;
+    let total;
     let shouldRetry = false;
 
     while (true) {
-      let query = buildQuery(safeSelect);
+      let query = buildQuery(safeSelect, { firstPage: from === 0 });
       if (signal && typeof query.abortSignal === 'function') {
         query = query.abortSignal(signal);
       }
-      const { data, error } = await query.range(from, from + batchSize - 1);
+      const { data, error, count } = await query.range(from, from + batchSize - 1);
+      if (from === 0) total = count;
 
       if (error) {
         const missingColumn = extractSchemaMissingColumn(error);
@@ -252,7 +254,7 @@ export const fetchAllCloudRowsWithSelectFallback = async (
       // range size. A short page therefore does not prove that the table is
       // exhausted; only an empty page does.
       if (page.length === 0) {
-        return { data: rows, error: null, selectColumns: safeSelect };
+        return { data: rows, error: null, selectColumns: safeSelect, count: total };
       }
 
       from += page.length;
@@ -308,10 +310,11 @@ export const fetchAllCloudRowsByIdCursorWithSelectFallback = async (
   while (safeSelect) {
     const rows = [];
     let cursor = null;
+    let total;
     let shouldRetry = false;
 
     while (true) {
-      let query = buildQuery(safeSelect)
+      let query = buildQuery(safeSelect, { firstPage: cursor === null })
         .order(idColumn, { ascending: false })
         .limit(batchSize);
       if (cursor !== null) query = query.lt(idColumn, cursor);
@@ -319,7 +322,9 @@ export const fetchAllCloudRowsByIdCursorWithSelectFallback = async (
         query = query.abortSignal(signal);
       }
 
-      const { data, error } = await query;
+      const { data, error, count } = await query;
+      // Counts on later pages would only cover IDs below the current cursor.
+      if (cursor === null) total = count;
       if (error) {
         const missingColumn = extractSchemaMissingColumn(error);
         const nextSelect = missingColumn ? removeColumnFromSelect(safeSelect, missingColumn) : '';
@@ -336,7 +341,7 @@ export const fetchAllCloudRowsByIdCursorWithSelectFallback = async (
       const page = Array.isArray(data) ? data : [];
       rows.push(...page);
       if (page.length === 0) {
-        return { data: rows, error: null, selectColumns: safeSelect };
+        return { data: rows, error: null, selectColumns: safeSelect, count: total };
       }
 
       const nextCursor = page[page.length - 1]?.[idColumn];

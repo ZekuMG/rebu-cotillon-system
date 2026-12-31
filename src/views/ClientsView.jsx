@@ -40,13 +40,10 @@ import { buildPointExpirationReport, normalizeMemberName } from '../utils/member
 import { normalizeClientSearchValue } from '../utils/clientSearch';
 import useMemberSearch from '../hooks/useMemberSearch';
 import {
-  buildSocialConnectionsWithCouponUsageOverrides,
-  buildSocialConnectionsWithInstagram,
   formatInstagramHandle,
   getCouponUsageOverrides,
   getInstagramConnection,
   getInstagramFormValues,
-  getSocialConnections,
   hasInstagramConnection,
   normalizeInstagramHandle,
 } from '../utils/socialConnections';
@@ -110,29 +107,6 @@ const buildMemberFormData = (member = {}) => ({
   extraInfo: member.extraInfo || '',
   points: member.points || 0,
   ...getInstagramFormValues(member),
-});
-
-const mergeMemberFormData = (member = {}, cleanData = {}) => ({
-  ...member,
-  ...cleanData,
-  socialConnections: buildSocialConnectionsWithInstagram(
-    getSocialConnections(member),
-    {
-      handle: cleanData.instagramHandle,
-      isConnected: cleanData.instagramConnected,
-      notes: cleanData.instagramNotes,
-      source: 'manual',
-    },
-  ),
-});
-
-const mergeMemberCouponUsageOverrides = (member = {}, reenabledCodes = []) => ({
-  ...member,
-  socialConnections: buildSocialConnectionsWithCouponUsageOverrides(
-    getSocialConnections(member),
-    { reenabledCodes },
-  ),
-  couponUsageReenabledCodes: reenabledCodes,
 });
 
 const AUDIT_RANGE_OPTIONS = [
@@ -629,6 +603,18 @@ export default function ClientsView({
     setSelectedMember(member);
   };
 
+  const saveMemberChanges = async (cleanData) => {
+    if (!selectedMember || String(cleanData.id) !== String(selectedMember.id)) return null;
+    // Compare to the form as opened, even if Realtime refreshed the list.
+    // Fields converted from null to an empty input must stay untouched.
+    const original = sanitizeMemberFormData(buildMemberFormData(selectedMember));
+    const changes = Object.fromEntries(Object.entries(cleanData).filter(
+      ([field, value]) => field !== 'id' && value !== original[field],
+    ));
+    if (!Object.keys(changes).length) return selectedMember;
+    return updateMember(selectedMember.id, changes, selectedMember);
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     await runAction(`member-form:${modalMode}`, async () => {
@@ -639,10 +625,9 @@ export default function ClientsView({
       if (modalMode === 'create') {
         await addMember(cleanData);
       } else {
-        await updateMember(formData.id, cleanData);
-        if (selectedMember && selectedMember.id === formData.id) {
-           setSelectedMember(mergeMemberFormData(selectedMember, cleanData));
-        }
+        const saved = await saveMemberChanges(cleanData);
+        if (saved === null) return;
+        if (saved?.id && selectedMember?.id === formData.id) setSelectedMember(saved);
       }
       setIsModalOpen(false);
     });
@@ -654,8 +639,9 @@ export default function ClientsView({
     await runAction(`member-drawer:${selectedMember?.id || 'unknown'}`, async () => {
       const cleanData = sanitizeMemberFormData(drawerFormData);
       if (duplicateDrawerMember && !cleanData.dni) return;
-      await updateMember(selectedMember.id, cleanData);
-      setSelectedMember(mergeMemberFormData(selectedMember, cleanData));
+      const saved = await saveMemberChanges(cleanData);
+      if (saved === null) return;
+      if (saved?.id) setSelectedMember(saved);
       setIsDrawerEditMode(false);
     });
   };
@@ -672,16 +658,9 @@ export default function ClientsView({
 
       const updatedMember = await updateMember(selectedMember.id, {
         couponUsageReenabledCodes: nextCodes,
-        extraInfo: shouldEnableAgain
-          ? `Cupón ${normalizedCode} habilitado manualmente para nuevo uso`
-          : `Cupón ${normalizedCode} volvió a quedar bloqueado por uso histórico`,
-      });
+      }, selectedMember);
 
-      setSelectedMember(
-        updatedMember?.id
-          ? updatedMember
-          : mergeMemberCouponUsageOverrides(selectedMember, nextCodes),
-      );
+      if (updatedMember?.id) setSelectedMember(updatedMember);
     });
   };
 
@@ -698,10 +677,11 @@ export default function ClientsView({
   const confirmDelete = async () => {
     if (memberToDelete) {
       await runAction(`delete-member:${memberToDelete.id}`, async () => {
-        await deleteMember(memberToDelete.id);
+        const deleted = await deleteMember(memberToDelete.id, memberToDelete);
+        if (deleted === null) return;
         setIsDeleteModalOpen(false);
         setMemberToDelete(null);
-        if (selectedMember?.id === memberToDelete.id) {
+        if (deleted && selectedMember?.id === memberToDelete.id) {
           setSelectedMember(null);
         }
       });

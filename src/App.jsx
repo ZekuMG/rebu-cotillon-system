@@ -21,10 +21,12 @@ import Swal from 'sweetalert2';
 import logoRebuImg from './assets/logo-rebu.jpg';
 import appPackage from '../package.json';
 import useOfflineActionQueue from './hooks/useOfflineActionQueue';
+import { updateGuardedRecord } from './utils/guardedRecordUpdate.js';
+import { capturePosRegister, registerPosSaleForShift } from './utils/posRegisterShift';
 import { createOfflineRealtimeLifecycle } from './utils/offlineRealtimeLifecycle';
 import { buildOfflineReservedStockDelta, getLatestOfflineClientAttempt, getLatestOfflineCouponUpdate, hasPendingOfflineCoupon } from './utils/offlineSaleReservations';
 import { completeOfflineSaleAction, confirmOfflineAction, isOfflineActionOpen, offlineValueFingerprint } from './utils/offlineActionQueue';
-import { OFFLINE_ACTION_CATALOG, projectOfflineTarget, getOfflineActionSummary } from './utils/offlineActionCatalog';
+import { OFFLINE_ACTION_CATALOG, projectOfflineTarget, getOfflineActionSummary, orderActionMovesMoney } from './utils/offlineActionCatalog';
 
 // --- CONEXIÓN A LA NUBE ---
 import { supabase, subscribeToRealtimeHeartbeat } from './supabase/client';
@@ -39,7 +41,6 @@ import { hasProductImage } from './utils/productImages';
 import { formatCurrency, formatDateAR, formatNumber, formatTimeAR, formatTimeFullAR, isTestRecord } from './utils/helpers';
 import { getExpenseHistoryDate, isFutureExpenseDate, normalizeExpenseDateValue } from './utils/expenseDates';
 import {
-  getExpenseCashAmount,
   getExpensePaymentBreakdown,
   getExpensePaymentError,
   getExpensePaymentMethod,
@@ -72,10 +73,8 @@ import {
   doesCloudLoadCoverRequest,
   fetchCloudPayloadWithMutationGuard,
   fetchCloudPayloadWithRetries,
-  getIncrementalSyncCutoff,
   getLatestCloudRecordTimestamp,
   getProductSnapshotScope,
-  mergeCloudRecordsById,
   PRODUCT_SNAPSHOT_SCOPE_FULL,
   PRODUCT_SNAPSHOT_SCOPE_PARTIAL,
   recordCloudSourceMutations,
@@ -84,6 +83,7 @@ import {
   summarizeCloudResults,
 } from './utils/cloudLoadControl';
 import { createCloudRecoveryLoop } from './utils/cloudRecoveryLoop';
+import { loadProductCatalog, reconcileProductCatalog } from './utils/productCatalogSync';
 import {
   createRealtimeIdBatcher,
   createSingleFlightTask,
@@ -188,7 +188,7 @@ import {
 import { isPersistedSupabaseJwtError, retryOnSupabaseClockSkew } from './utils/supabaseAuthRecovery';
 import { readDiagnosticErrors, recordDiagnosticError } from './utils/diagnosticsLog';
 import AppWorkspaceStatus from './components/AppWorkspaceStatus';
-import { describeCloudSourceFailures, formatCloudConnectionReport } from './utils/cloudConnectionDiagnostics';
+import { createCloudSourceTracker, describeCloudSourceFailures, formatCloudConnectionReport } from './utils/cloudConnectionDiagnostics';
 import {
   assessSecureSession,
   decideSecureCloudWrite,
@@ -208,7 +208,7 @@ import {
 } from './utils/userPermissions';
 import { isSafeExcelImportNumber } from './utils/excelImportNumbers';
 import { getSaleDateChange, toDateTimeLocalValue } from './utils/saleDate';
-import { getRegisterPreview, getTransactionPaymentTotals, parseRegisterDate } from './utils/registerPreview';
+import { applyOrderMovement, fetchRegisterPayments, getRegisterCycle, getRegisterPreview, getScheduledRegisterCloseAt, parseRegisterDate } from './utils/registerPreview';
 import {
   createOrderPaymentEntry,
   createOrderPaymentLine,
@@ -462,13 +462,13 @@ const HISTORY_LOG_INITIAL_LIMIT = 50;
 const HISTORY_LOG_RECENT_SYNC_LIMIT = 50;
 const LOCAL_TRANSACTION_OVERRIDE_TTL_MS = 45 * 1000;
 const APP_USERS_FRESHNESS_MS = 15 * 1000;
-const OFFLINE_BOOT_TIMEOUT_MS = 10000;
+const LOG_WRITE_TIMEOUT_MS = 10000;
 const CLOUD_BOOT_RETRY_COUNT = 1;
 const CLOUD_BOOT_RETRY_DELAY_MS = 750;
 const MODULE_CLOUD_LOAD_TIMEOUT_MS = 30000;
 const APP_USERS_BOOT_TIMEOUT_MS = 20000;
 const OFFLINE_LOGIN_TIMEOUT_MS = 6500;
-const CLOUD_RECONNECT_TIMEOUT_MS = 15000;
+const CLOUD_RECONNECT_TIMEOUT_MS = 30000;
 const FORCE_RELOAD_TIMEOUT_MS = 45000;
 const REPORT_LOG_ACTIONS = ['Cierre de Caja', 'Cierre Automático'];
 const CORE_SOURCE_NAMES = ['productos', 'clientes', 'agenda', 'categorias', 'premios', 'caja', 'ofertas'];
@@ -558,6 +558,10 @@ const localDemoInsertRows = (table, rows) => {
     created_at: row?.created_at || new Date().toISOString(),
     ...row,
   }));
+  if (table === 'orders') {
+    store.orderMethods = nextRows.reduce((methods, row) =>
+      applyOrderMovement(methods, null, row, Boolean(store.register_state[0]?.is_open)), store.orderMethods);
+  }
   tableRows.unshift(...nextRows);
   return nextRows;
 };
@@ -571,7 +575,13 @@ const localDemoUpdateRow = (table, id, payload) => {
     return createdRow;
   }
 
-  tableRows[rowIndex] = { ...tableRows[rowIndex], ...payload };
+  const previous = tableRows[rowIndex];
+  const next = { ...previous, ...payload };
+  if (table === 'register_state' && payload.is_open && !previous.is_open) store.orderMethods = {};
+  if (table === 'orders') {
+    store.orderMethods = applyOrderMovement(store.orderMethods, previous, next, Boolean(store.register_state[0]?.is_open));
+  }
+  tableRows[rowIndex] = next;
   return tableRows[rowIndex];
 };
 
@@ -729,15 +739,18 @@ const withTimeout = (promise, timeoutMs, label = 'Operacion') =>
     );
   });
 
-const verifyCloudConnection = async () => {
-  if (isBrowserOffline()) return false;
-
+const clearCloudHostCache = async () => {
   if (window.electronAPI?.clearHostResolverCache) {
     const cacheResult = await window.electronAPI.clearHostResolverCache().catch(() => null);
     if (cacheResult && !cacheResult.success) {
       console.warn('No se pudo limpiar la cache DNS de Electron:', cacheResult.error);
     }
   }
+};
+
+const verifyCloudConnection = async () => {
+  if (isBrowserOffline()) return false;
+  await clearCloudHostCache();
 
   const { error } = await withTimeout(
     supabase.from('products').select('id').limit(1),
@@ -855,7 +868,6 @@ const sharedUsersCache = {
   recoverableRetryCount: 0,
 };
 
-let initialBootstrapPromise = null;
 
 const canServeSharedUsersScope = (cachedScope, requestedScope) =>
   cachedScope === 'all' || cachedScope === requestedScope;
@@ -986,26 +998,6 @@ const getLatestCreatedAt = (records) => {
     }
   }
   return latest;
-};
-
-const getScheduledRegisterCloseAt = (closingTime, openedAt = null, now = new Date()) => {
-  const [hoursPart, minutesPart] = String(closingTime || '').split(':');
-  const hours = Number(hoursPart);
-  const minutes = Number(minutesPart);
-  if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return null;
-  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
-
-  const baseDate = openedAt ? new Date(openedAt) : new Date(now);
-  if (Number.isNaN(baseDate.getTime())) return null;
-
-  const scheduledAt = new Date(baseDate);
-  scheduledAt.setHours(hours, minutes, 0, 0);
-
-  if (openedAt && scheduledAt.getTime() <= baseDate.getTime()) {
-    scheduledAt.setDate(scheduledAt.getDate() + 1);
-  }
-
-  return scheduledAt;
 };
 
 const shouldAutoCloseRegister = ({ isRegisterClosed, closingTime, registerOpenedAt, now = new Date() }) => {
@@ -1388,8 +1380,9 @@ const fetchRowsWithOptionalActiveFilter = async ({
 
   while (true) {
     const result = await fetchAllCloudRowsWithSelectFallback(
-      (safeSelect) => {
-        let query = supabase.from(table).select(safeSelect);
+      (safeSelect, { firstPage }) => {
+        const options = table === 'products' && firstPage ? { count: 'exact' } : undefined;
+        let query = supabase.from(table).select(safeSelect, options);
         if (useActiveFilter) {
           query = query.eq('is_active', true);
         }
@@ -1435,61 +1428,34 @@ const fetchProductCloudDetail = async (productId) => {
   return mapInventoryRecords([result.data])[0] || null;
 };
 
-const fetchProductsUpdatedAfter = async (updatedAfter, { signal = null } = {}) => {
-  const incrementalResult = await fetchAllCloudRowsWithSelectFallback(
-    (safeSelect) =>
-      supabase
-        .from('products')
-        .select(safeSelect)
-        .gte('updated_at', updatedAfter)
-        .order('updated_at', { ascending: true })
-        .order('id', { ascending: true }),
-    CLOUD_SELECTS.productsList,
-    CLOUD_CORE_FETCH_BATCH_SIZE,
-    { signal },
-  );
-
-  if (!incrementalResult.error) {
-    return { ...incrementalResult, syncMode: 'incremental' };
-  }
-
-  const missingColumn = getSchemaMissingColumnName(extractSchemaMissingColumn(incrementalResult.error));
-  if (missingColumn !== 'updated_at') {
-    return { ...incrementalResult, syncMode: 'incremental' };
-  }
-
-  const fullResult = await fetchRowsWithOptionalActiveFilter({
-    table: 'products',
-    selectColumns: CLOUD_SELECTS.productsList,
-    orderBy: 'title',
-    additionalOrders: [{ column: 'id', ascending: true }],
-    batchSize: CLOUD_CORE_FETCH_BATCH_SIZE,
-    signal,
-  });
-  return { ...fullResult, syncMode: 'full' };
-};
-
-const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null } = {}) => {
-  const [
-    prodResult,
-    clientResult,
-    agendaResult,
-    catResult,
-    rewardsResult,
-    registerResult,
-    offersResult,
-  ] = await Promise.allSettled([
-    productUpdatedAfter
-      ? fetchProductsUpdatedAfter(productUpdatedAfter, { signal })
-      : fetchRowsWithOptionalActiveFilter({
-          table: 'products',
-          selectColumns: CLOUD_SELECTS.productsList,
-          orderBy: 'title',
-          additionalOrders: [{ column: 'id', ascending: true }],
-          batchSize: CLOUD_CORE_FETCH_BATCH_SIZE,
-          signal,
-        }).then((result) => ({ ...result, syncMode: 'full' })),
-    fetchRowsWithOptionalActiveFilter({
+const fetchCoreCloudPayload = async ({ signal, inventory, tracker, reconnect }) => {
+  const queries = [
+    () => loadProductCatalog({
+      inventory,
+      signal,
+      fetchIndex: () => tracker.track('productos:índice', () =>
+        fetchAllCloudRowsByIdCursorWithSelectFallback(
+          (select, { firstPage }) => supabase.from('products')
+            .select(select, firstPage ? { count: 'exact' } : undefined).eq('is_active', true),
+          'id,updated_at,barcode',
+          CLOUD_CORE_FETCH_BATCH_SIZE,
+          { signal },
+        )),
+      fetchChanged: (ids) => tracker.track('productos:cambios', () =>
+        runSelectWithSchemaFallback(
+          (select) => supabase.from('products').select(select).in('id', ids).eq('is_active', true),
+          CLOUD_SELECTS.productsList,
+          { signal },
+        )),
+      fetchFull: () => tracker.track('productos:completo', () => fetchRowsWithOptionalActiveFilter({
+        table: 'products',
+        selectColumns: CLOUD_SELECTS.productsList,
+        orderBy: 'id',
+        batchSize: CLOUD_CORE_FETCH_BATCH_SIZE,
+        signal,
+      })),
+    }),
+    () => fetchRowsWithOptionalActiveFilter({
       table: 'clients',
       selectColumns: CLOUD_SELECTS.clients,
       orderBy: 'name',
@@ -1497,7 +1463,7 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
       batchSize: CLOUD_CORE_FETCH_BATCH_SIZE,
       signal,
     }),
-    fetchAllCloudRows(
+    () => fetchAllCloudRows(
       () =>
         supabase
           .from('agenda_contacts')
@@ -1507,7 +1473,7 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
       CLOUD_CORE_FETCH_BATCH_SIZE,
       { signal },
     ),
-    fetchAllCloudRows(
+    () => fetchAllCloudRows(
       () =>
         supabase
           .from('categories')
@@ -1517,7 +1483,7 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
       CLOUD_CORE_FETCH_BATCH_SIZE,
       { signal },
     ),
-    fetchRowsWithOptionalActiveFilter({
+    () => fetchRowsWithOptionalActiveFilter({
       table: 'rewards',
       selectColumns: CLOUD_SELECTS.rewards,
       orderBy: 'points_cost',
@@ -1526,11 +1492,17 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
       batchSize: CLOUD_CORE_FETCH_BATCH_SIZE,
       signal,
     }),
-    applyQueryAbortSignal(
-      supabase.from('register_state').select(CLOUD_SELECTS.registerState).eq('id', 1).maybeSingle(),
-      signal,
-    ),
-    fetchAllCloudRows(
+    async () => {
+      const result = await applyQueryAbortSignal(
+        supabase.from('register_state').select(CLOUD_SELECTS.registerState).eq('id', 1).maybeSingle(),
+        signal,
+      );
+      if (reconnect && !result.error && !result.data) {
+        return { data: null, error: new Error('No se pudo verificar el estado de la caja.') };
+      }
+      return result;
+    },
+    () => fetchAllCloudRows(
       () =>
         supabase
           .from('offers')
@@ -1541,17 +1513,10 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
       CLOUD_CORE_FETCH_BATCH_SIZE,
       { signal },
     ),
-  ]);
-
-  const coreResults = [
-    ['productos', prodResult],
-    ['clientes', clientResult],
-    ['agenda', agendaResult],
-    ['categorias', catResult],
-    ['premios', rewardsResult],
-    ['caja', registerResult],
-    ['ofertas', offersResult],
   ];
+  const results = await Promise.allSettled(queries.map((query, i) => tracker.track(CORE_SOURCE_NAMES[i], query)));
+  const [prodResult, clientResult, agendaResult, catResult, rewardsResult, registerResult, offersResult] = results;
+  const coreResults = CORE_SOURCE_NAMES.map((source, i) => [source, results[i]]);
   const {
     failedSources,
     optionalFailedSources,
@@ -1577,7 +1542,8 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
     registerState = registerResult.value.data;
   }
 
-  if (!registerState && hasCloudConnection) {
+  signal.throwIfAborted();
+  if (!registerState && hasCloudConnection && !reconnect) {
     const { data: newState, error: upsertErr } = await applyQueryAbortSignal(
       supabase
         .from('register_state')
@@ -1602,6 +1568,7 @@ const fetchCoreCloudPayload = async ({ signal = null, productUpdatedAfter = null
     shouldRetry,
     productSyncMode:
       prodResult.status === 'fulfilled' ? prodResult.value?.syncMode || 'full' : 'full',
+    activeProductIds: prodResult.status === 'fulfilled' ? prodResult.value.activeIds : null,
     inventory: prodData ? mapInventoryRecords(prodData) : null,
     members: clientData ? mapMemberRecords(clientData) : null,
     agendaContacts: agendaData ? mapAgendaContactRecords(agendaData) : null,
@@ -1858,7 +1825,9 @@ const fetchDashboardCloudPayload = async ({ signal = null, includeExpenses = tru
   ]);
 
   const logsData = safeCloudData(logsResult, 'logs');
-  const expData = safeCloudData(expResult, 'gastos');
+  // null conserva la carga independiente de gastos. [] sólo corresponde a
+  // una consulta hecha que realmente volvió vacía, incluso al cerrar caja.
+  const expData = includeExpenses ? safeCloudData(expResult, 'gastos') : null;
   const closuresData = safeCloudData(closuresResult, 'cash_closures');
   const shouldRetry = [logsResult, expResult, closuresResult]
     .map(getSettledCloudError)
@@ -1925,7 +1894,7 @@ const fetchRecentDashboardCloudPayload = async ({ signal = null, includeExpenses
     ['cierres', closuresResult],
   ]);
   const logsData = safeCloudData(logsResult, 'logs recientes');
-  const expData = safeCloudData(expResult, 'gastos recientes');
+  const expData = includeExpenses ? safeCloudData(expResult, 'gastos recientes') : null;
   const closuresData = safeCloudData(closuresResult, 'cash_closures recientes');
   const shouldRetry = [logsResult, expResult, closuresResult]
     .map(getSettledCloudError)
@@ -2034,7 +2003,7 @@ const fetchDashboardCloudPayloadSince = async ({
     ['cierres', closuresResult],
   ]);
   const logsData = safeCloudData(logsResult, 'logs incrementales');
-  const expData = safeCloudData(expResult, 'gastos incrementales');
+  const expData = includeExpenses ? safeCloudData(expResult, 'gastos incrementales') : null;
   const closuresData = safeCloudData(closuresResult, 'cash_closures incrementales');
   const shouldRetry = [logsResult, expResult, closuresResult]
     .map(getSettledCloudError)
@@ -2675,7 +2644,7 @@ const saveSnapshotToStorage = (storageKey, snapshot) => {
     window.localStorage.setItem(storageKey, serializeSnapshotForStorage(snapshot));
   } catch {
     try {
-      window.localStorage.removeItem(storageKey);
+      // setItem replaces a key atomically. Keep the previous snapshot if every retry fails.
       const strictSnapshot = compactSnapshotForStorage(snapshot, buildStrictSnapshotLimits());
       window.localStorage.setItem(storageKey, JSON.stringify(strictSnapshot));
       return;
@@ -3307,7 +3276,12 @@ export default function PartySupplyApp() {
   // ==========================================
   // 1. ESTADOS DE DATOS
   // ==========================================
-  const [inventory, setInventory] = useState([]);
+  const [inventory, setInventoryState] = useState([]);
+  const inventoryRevisionRef = useRef(0);
+  const setInventory = useCallback((next) => {
+    inventoryRevisionRef.current += 1;
+    setInventoryState(next);
+  }, []);
   const [categories, setCategories] = useState([]);
   const [rewards, setRewards] = useState([]);
   const [transactions, setTransactions] = useState([]);
@@ -3925,20 +3899,15 @@ export default function PartySupplyApp() {
     }
   };
 
-  const applyCorePayload = (payload) => {
+  const applyCorePayload = (payload, { reconnect = false } = {}) => {
     const nextCoreState = { ...dataStateRef.current };
     if (payload.inventory !== null) {
-      const nextInventory = payload.productSyncMode === 'incremental'
-        ? mergeCloudRecordsById(nextCoreState.inventory, payload.inventory, {
-            keepRecord: getProductActiveState,
-            compareRecords: (left, right) =>
-              String(left?.title || '').localeCompare(String(right?.title || ''), 'es', { sensitivity: 'base' }) ||
-              String(left?.id || '').localeCompare(String(right?.id || '')),
-          })
-        : (payload.inventory || []).filter((product) => getProductActiveState(product));
+      const nextInventory = reconcileProductCatalog(
+        nextCoreState.inventory, payload.inventory, payload.activeProductIds,
+      );
       nextCoreState.inventory = nextInventory;
       setInventory(nextInventory);
-      void deactivateStaleOutOfStockProducts(payload.inventory || []);
+      if (!reconnect) void deactivateStaleOutOfStockProducts(payload.inventory);
     }
     if (payload.members !== null) {
       nextCoreState.members = payload.members;
@@ -4050,120 +4019,116 @@ export default function PartySupplyApp() {
     applyOrdersPayload(payload, { merge });
   };
 
-  const loadCoreCloudData = async ({ showSpinner = false, force = false, requireCloud = false, notifyFallback = true, shouldApply = () => true } = {}) => {
+  const loadCoreCloudData = async ({
+    showSpinner = false, force = false, requireCloud = false, reconnect = false,
+    notifyFallback = true, shouldApply = () => true, recoveryAttempt = 1,
+  } = {}) => {
     if (!shouldApply()) return false;
-    if (isLocalDemoMode()) {
-      return completeLocalDemoModuleLoad('core');
-    }
+    if (isLocalDemoMode()) return completeLocalDemoModuleLoad('core');
 
-    if (isBrowserOffline()) {
-      const cachedSnapshot = loadOfflineSnapshot();
-      if (applyCoreSnapshot(cachedSnapshot)) {
-        setIsOfflineReadOnly(true);
-        setModuleState('core', {
-          status: 'loaded',
-          dirty: false,
-          lastLoadedAt: Date.now(),
-          failedSources: CORE_SOURCE_NAMES,
-        });
-        return !requireCloud;
-      }
-
+    const retainLocalCore = () => {
+      // A failed retry must not replace live stock with an older disk snapshot.
+      const state = moduleLoadStateRef.current.core;
+      const available = Boolean(state.lastLoadedAt || dataStateRef.current.inventory?.length)
+        || applyCoreSnapshot(loadOfflineSnapshot());
       setIsOfflineReadOnly(true);
-      setModuleState('core', { status: 'error', dirty: true, failedSources: CORE_SOURCE_NAMES });
-      return false;
-    }
+      setModuleState('core', {
+        status: available ? 'loaded' : 'error', dirty: true,
+        cloudRefreshFailed: true, failedSources: CORE_SOURCE_NAMES,
+      });
+      return available && !requireCloud;
+    };
 
-    if (moduleLoadPromisesRef.current.core) {
-      if (!force) return moduleLoadPromisesRef.current.core;
-      await withTimeout(
-        moduleLoadPromisesRef.current.core,
-        FORCE_RELOAD_TIMEOUT_MS,
-        'Espera de carga base anterior',
+    if (isBrowserOffline()) return retainLocalCore();
+    while (moduleLoadPromisesRef.current.core) {
+      const loaded = await withTimeout(
+        moduleLoadPromisesRef.current.core, FORCE_RELOAD_TIMEOUT_MS, 'Espera de carga base anterior',
       );
+      if (!shouldApply()) return false;
+      if (isBrowserOffline()) return retainLocalCore();
+      if (!force || reconnect) return loaded && (!requireCloud || !offlineReadOnlyRef.current);
     }
 
     const currentState = moduleLoadStateRef.current.core;
-    if (!force && isModuleStateFresh(currentState, MODULE_FRESHNESS_MS.core)) {
-      return true;
+    if (!force && currentState.cloudRefreshFailed && offlineReadOnlyRef.current) {
+      return currentState.status === 'loaded' && !requireCloud;
     }
+    if (!force && isModuleStateFresh(currentState, MODULE_FRESHNESS_MS.core)) return true;
 
     const run = async () => {
-      const startedAt = Date.now();
       const requestId = beginModuleLoadRequest('core');
       if (showSpinner) setIsCloudLoading(true);
       setModuleState('core', { status: 'loading', dirty: false });
-
-      const applyCachedCoreFallback = (notify = false) => {
-        if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
-        const cachedSnapshot = loadOfflineSnapshot();
-        if (applyCoreSnapshot(cachedSnapshot)) {
-          setIsOfflineReadOnly(true);
-          if (notify && notifyFallback) {
-            notifyCloudFallback(
-              'Trabajando con datos locales',
-              'No se pudo confirmar conexion con Supabase despues de varios intentos. Reconecta la nube antes de hacer cambios importantes.'
-            );
-          }
-          setModuleState('core', {
-            status: 'loaded',
-            dirty: false,
-            lastLoadedAt: Date.now(),
-            failedSources: CORE_SOURCE_NAMES,
-          });
-          return !requireCloud;
-        }
-
-        setModuleState('core', { status: 'error', dirty: true, failedSources: CORE_SOURCE_NAMES });
-        return false;
+      let attempt = 0;
+      let tracker;
+      let startedAt = Date.now();
+      let revision;
+      const diagnostics = () => {
+        const sourceTimings = tracker?.snapshot() || [];
+        return {
+          browserOnline: !isBrowserOffline(),
+          elapsedMs: Date.now() - startedAt,
+          timeoutMs: CLOUD_RECONNECT_TIMEOUT_MS,
+          attempt: reconnect ? recoveryAttempt : attempt,
+          productSyncMode: sourceTimings.some(({ source }) => source === 'productos:completo') ? 'full' : 'incremental',
+          sourceTimings,
+        };
       };
 
       try {
-        const useIncrementalProducts = shouldUseIncrementalProductSync({
-          force,
-          inventoryScope: inventorySnapshotScopeRef.current,
-          inventoryCount: dataStateRef.current.inventory?.length || 0,
-          productsSyncedThrough: productsSyncedThroughRef.current,
-          productsFullSyncedAt: productsFullSyncedAtRef.current,
+        const payload = await fetchCloudPayloadWithRetries({
+          fetchPayload: ({ signal }) => {
+            startedAt = Date.now();
+            attempt++;
+            tracker = createCloudSourceTracker({ signal });
+            // A forced reconciliation always reads the cloud. Only an explicit
+            // full reload or an untrusted cache requires all product details.
+            const incremental = shouldUseIncrementalProductSync({
+              force: force && !reconnect,
+              inventoryScope: inventorySnapshotScopeRef.current,
+              inventoryCount: dataStateRef.current.inventory?.length || 0,
+              productsSyncedThrough: productsSyncedThroughRef.current,
+              productsFullSyncedAt: productsFullSyncedAtRef.current,
+            });
+            return fetchCloudPayloadWithMutationGuard({
+              sources: ['products'],
+              getMutationVersions: () => ({ products: inventoryRevisionRef.current }),
+              fetchPayload: () => {
+                signal.throwIfAborted();
+                revision = inventoryRevisionRef.current;
+                return fetchCoreCloudPayload({
+                  signal, reconnect, tracker,
+                  inventory: incremental ? dataStateRef.current.inventory : null,
+                });
+              },
+            });
+          },
+          label: reconnect ? 'Reconexión' : 'Carga inicial',
+          timeoutMs: CLOUD_RECONNECT_TIMEOUT_MS,
+          retryCount: reconnect ? 0 : CLOUD_BOOT_RETRY_COUNT,
+          retryDelayMs: CLOUD_BOOT_RETRY_DELAY_MS,
+          isRecoverableError: isRecoverableCloudError,
+          isOffline: isBrowserOffline,
+          shouldRetryPayload: (result) => !result?.hasCloudConnection && result?.shouldRetry !== false,
         });
-        const productUpdatedAfter = useIncrementalProducts
-          ? getIncrementalSyncCutoff(productsSyncedThroughRef.current, {
-              maxAgeMs: Number.POSITIVE_INFINITY,
-            })
-          : null;
-        const fetchCorePayloadWithTimeout = () =>
-          fetchCloudPayloadWithRetries({
-            fetchPayload: ({ signal }) => fetchCoreCloudPayload({ signal, productUpdatedAfter }),
-            label: 'Carga inicial',
-            timeoutMs: OFFLINE_BOOT_TIMEOUT_MS,
-            retryCount: CLOUD_BOOT_RETRY_COUNT,
-            retryDelayMs: CLOUD_BOOT_RETRY_DELAY_MS,
-            isRecoverableError: isRecoverableCloudError,
-            isOffline: isBrowserOffline,
-            shouldRetryPayload: (payload) =>
-              !payload?.hasCloudConnection && payload?.shouldRetry !== false,
-          });
-        const payload =
-          !force && currentState.status === 'idle'
-            ? await (initialBootstrapPromise ||= fetchCorePayloadWithTimeout())
-            : await fetchCorePayloadWithTimeout();
 
         if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
-
         if (!payload?.hasCloudConnection) {
-          recordDiagnosticError('cloud:core', {
-            message: 'La carga de datos base no se completo.',
-          }, {
-            browserOnline: !isBrowserOffline(),
-            elapsedMs: Date.now() - startedAt,
+          throw Object.assign(new Error('No se pudo completar la carga de datos base.'), {
             failures: payload?.failureDetails || [],
           });
-          initialBootstrapPromise = null;
-          return applyCachedCoreFallback(true);
         }
-
-        const nextCoreState = applyCorePayload(payload);
+        if (!payload.mutationConsistent || revision !== inventoryRevisionRef.current) {
+          throw Object.assign(new Error('El inventario cambió durante la sincronización.'), {
+            code: 'REBU_CATALOG_CHANGED',
+          });
+        }
+        if (isBrowserOffline()) return retainLocalCore();
+        const nextCoreState = applyCorePayload(payload, { reconnect });
         setIsOfflineReadOnly(false);
+        if (reconnect) {
+          recordDiagnosticError('cloud:reconnected', { message: 'Datos base sincronizados.' }, diagnostics());
+        }
         if (payload.optionalFailedSources?.length > 0) {
           console.warn('Carga base parcial. Se conservaron datos previos para:', payload.optionalFailedSources.join(', '));
         }
@@ -4199,20 +4164,19 @@ export default function PartySupplyApp() {
         setModuleState('core', {
           status: 'loaded',
           dirty: false,
+          cloudRefreshFailed: false,
           lastLoadedAt: Date.now(),
           failedSources: payload.failedSources || [],
         });
         return true;
       } catch (error) {
         if (!isCurrentModuleLoadRequest('core', requestId) || !shouldApply()) return false;
-        recordDiagnosticError('cloud:core', error, {
-          browserOnline: !isBrowserOffline(),
-          elapsedMs: Date.now() - startedAt,
-          failures: [],
-        });
+        recordDiagnosticError('cloud:core', error, { ...diagnostics(), failures: error.failures || [] });
         console.error('Error general de conexion (core):', error);
-        initialBootstrapPromise = null;
-        return applyCachedCoreFallback(true);
+        if (notifyFallback) {
+          notifyCloudFallback('Trabajando con datos locales', 'No se pudo actualizar la base. Se conservan los datos locales.');
+        }
+        return retainLocalCore();
       } finally {
         if (
           isCurrentModuleLoadRequest('core', requestId)
@@ -4403,7 +4367,6 @@ export default function PartySupplyApp() {
         if (!shouldMergeTransactions) {
           transactionSnapshotScopeRef.current = TRANSACTION_SNAPSHOT_SCOPE_FULL;
         }
-        setIsOfflineReadOnly(false);
         const rawNextTransactions =
           payload.transactions === null
             ? dataStateRef.current.transactions ?? []
@@ -4581,6 +4544,7 @@ export default function PartySupplyApp() {
           requireCloud,
           cloudRefreshFailed:
             moduleLoadStateRef.current.dashboard.cloudRefreshFailed ||
+            moduleLoadStateRef.current.expenses.cloudRefreshFailed ||
             (
               includeTransactions &&
               moduleLoadStateRef.current.transactions.cloudRefreshFailed
@@ -4712,7 +4676,6 @@ export default function PartySupplyApp() {
         if (!shouldMergeDashboard) {
           dashboardSnapshotScopeRef.current = DASHBOARD_SNAPSHOT_SCOPE_FULL;
         }
-        setIsOfflineReadOnly(false);
         const nextDailyLogs =
           payload.dailyLogs === null
             ? dataStateRef.current.dailyLogs ?? []
@@ -4914,7 +4877,6 @@ export default function PartySupplyApp() {
         }
 
         applyOrdersPayload(payload, { merge: useRecentSync });
-        setIsOfflineReadOnly(false);
         const nextBudgets =
           payload.budgets === null
             ? dataStateRef.current.budgets ?? []
@@ -5001,7 +4963,6 @@ export default function PartySupplyApp() {
         }
 
         applyReportsPayload(payload, { merge: useRecentSync });
-        setIsOfflineReadOnly(false);
         const nextClosures =
           payload.pastClosures === null
             ? dataStateRef.current.pastClosures ?? []
@@ -5156,7 +5117,6 @@ export default function PartySupplyApp() {
           : payload;
 
         applyMetricsPayload(payload, { merge: useRecentSync });
-        setIsOfflineReadOnly(false);
 
         const nextSnapshot = buildMetricsOfflineSnapshot(snapshotPayload, dataStateRef.current);
         saveOfflineMetricsSnapshot(nextSnapshot);
@@ -5302,72 +5262,27 @@ export default function PartySupplyApp() {
   // ==========================================
   // 1.5 CONEXIÓN SUPABASE
   // ==========================================
-  const fetchCloudData = async (showSpinner = true, { force = true, includeActiveModule = true, moduleKeys = null, full = false, forceCore = false } = {}) => {
-    if (isLocalDemoMode()) {
-      await loadAppUsers({ force });
-      applyLocalDemoSnapshot();
-      setIsOfflineReadOnly(false);
+  // Reconectar, a network event and the recovery timer share one read. There
+  // is deliberately no path from this task to an offline action dispatcher.
+  const runReconciliation = useMemo(() => createSingleFlightTask((task) => task()), []);
+  const refreshAfterReconnect = ({ canApply = () => true, attempt = 1 } = {}) => {
+    const userId = currentUserRef.current?.id;
+    const authId = getExpectedAuthUserId(currentUserRef.current, currentSessionMetaRef.current);
+    const shouldApply = () => canApply() && Boolean(userId) && userId === currentUserRef.current?.id
+      && getExpectedAuthUserId(currentUserRef.current, currentSessionMetaRef.current) === authId;
+    if (!shouldApply() || isBrowserOffline()) return Promise.resolve(false);
+    return runReconciliation(async () => {
+      const loaded = await loadCoreCloudData({
+        force: true, reconnect: true, requireCloud: true, notifyFallback: false,
+        shouldApply, recoveryAttempt: attempt,
+      });
+      if (!loaded || !shouldApply() || isBrowserOffline()) return false;
+      // Keep optional refreshes independent of the 30s checkout recovery.
+      void loadAppUsers({ force: true }).catch((error) => recordDiagnosticError('cloud:users', error));
+      void loadModuleForTab(activeTabRef.current, { force: true, requireCloud: true })
+        .catch((error) => recordDiagnosticError('cloud:module', error));
       return true;
-    }
-
-    try {
-      if (showSpinner) setIsCloudLoading(true);
-      const [coreLoaded] = await Promise.all([
-        loadCoreCloudData({
-          showSpinner: false,
-          force: forceCore || (full && force),
-          requireCloud: forceCore,
-        }),
-        loadAppUsers({ force }),
-      ]);
-      if (!coreLoaded) {
-        notifyCloudFallback(
-          'No se pudo completar la carga',
-          'La nube no devolvio los datos base. Rebu sigue con lo que tenga cargado localmente.'
-        );
-        return false;
-      }
-
-      const explicitModuleKeys = Array.isArray(moduleKeys) ? moduleKeys.filter(Boolean) : [];
-      const nextModuleKeys = explicitModuleKeys.length
-        ? explicitModuleKeys
-        : includeActiveModule && currentUserRef.current
-          ? [TAB_TO_DATA_MODULE[activeTabRef.current]].filter(Boolean)
-          : [];
-
-      for (const moduleKey of new Set(nextModuleKeys)) {
-        if (moduleKey === 'transactions') {
-          await loadTransactionsCloudData({ force, full });
-        } else if (moduleKey === 'dashboard') {
-          await loadDashboardCloudData({ force, full });
-        } else if (moduleKey === 'history') {
-          await loadHistoryCloudData({ force });
-        } else if (moduleKey === 'orders') {
-          await loadOrdersCloudData({ force });
-        } else if (moduleKey === 'reports') {
-          await loadReportsCloudData({ force });
-        } else if (moduleKey === 'metrics') {
-          await loadMetricsCloudData({
-            force,
-            full,
-            includeTransactions:
-              full ||
-              force ||
-              transactionSnapshotScopeRef.current !== TRANSACTION_SNAPSHOT_SCOPE_FULL ||
-              !isModuleStateFresh(moduleLoadStateRef.current.transactions, MODULE_FRESHNESS_MS.transactions) ||
-              !Array.isArray(dataStateRef.current.transactions) ||
-              dataStateRef.current.transactions.length === 0,
-          });
-        }
-      }
-      return true;
-    } catch (error) {
-      console.error('Error general de conexión (metrics):', error);
-      Swal.fire('Error de Conexión', 'Fallo total de red o configuración.', 'error');
-      return false;
-    } finally {
-      if (showSpinner) setIsCloudLoading(false);
-    }
+    });
   };
 
   useEffect(() => {
@@ -5498,13 +5413,14 @@ export default function PartySupplyApp() {
     let shouldReconcileAfterSubscribe = false;
     let hasSubscribedOnce = false;
     const pendingSnapshotScopes = new Set();
-    const reconcileCloudData = createSingleFlightTask(() =>
-      fetchCloudData(false, { force: true, forceCore: true })
-    );
-    const requestCloudReconciliation = (errorMessage) => {
-      if (disposed || isBrowserOffline()) return;
+    const requestCloudReconciliation = (errorMessage, networkRestored = false) => {
+      if (disposed || isBrowserOffline() || !currentUserRef.current || cloudRecoveryBusyRef.current) return;
       lastFetchTime = Date.now();
-      void reconcileCloudData().catch((error) => {
+      if (offlineReadOnlyRef.current) {
+        void cloudRecovery.request({ networkRestored });
+        return;
+      }
+      void refreshAfterReconnect({ canApply: () => !disposed }).catch((error) => {
         console.error(errorMessage, error);
       });
     };
@@ -5516,7 +5432,7 @@ export default function PartySupplyApp() {
       && !moduleLoadPromisesRef.current.core;
     const cloudRecovery = createCloudRecoveryLoop({
       shouldAttempt: canRecoverCloud,
-      recover: async () => {
+      recover: async (attempt) => {
         const userId = currentUserRef.current.id;
         const authUserId = getExpectedAuthUserId(currentUserRef.current, currentSessionMetaRef.current);
         if (ENABLE_LOGIN_AUTH_SESSION && !authUserId) return false;
@@ -5531,17 +5447,7 @@ export default function PartySupplyApp() {
         );
         if (!assessment.isUsable || !isSameUser() || !canRecoverCloud()) return false;
 
-        const loaded = await loadCoreCloudData({
-          force: true,
-          requireCloud: true,
-          notifyFallback: false,
-          shouldApply: () => !disposed && isSameUser(),
-        });
-        if (!loaded || disposed || !isSameUser() || isBrowserOffline()) return false;
-        // The core read itself exits offline mode. Continue the visible-module
-        // catch-up without replaying any business actions saved during the cut.
-        await loadModuleForTab(activeTabRef.current, { force: true, requireCloud: true });
-        return true;
+        return refreshAfterReconnect({ canApply: () => !disposed && isSameUser(), attempt });
       },
       onError: (error) => recordDiagnosticError('cloud:auto-reconnect', error, {
         browserOnline: !isBrowserOffline(),
@@ -5648,7 +5554,8 @@ export default function PartySupplyApp() {
       realtimeCoreSyncTimer = window.setTimeout(() => {
         realtimeCoreSyncTimer = null;
         if (disposed || isBrowserOffline()) return;
-        void loadCoreCloudData({ showSpinner: false, force: true }).catch((error) => {
+        if (offlineReadOnlyRef.current) return;
+        void loadCoreCloudData({ showSpinner: false, force: true, reconnect: true }).catch((error) => {
           console.error('No se pudo reconciliar la base despues de Realtime:', error);
         });
       }, 650);
@@ -6113,7 +6020,7 @@ export default function PartySupplyApp() {
         realtimeLifecycle.pause();
       }
       realtimeLifecycle.resume();
-      requestCloudReconciliation('No se pudo reconciliar al recuperar internet:');
+      requestCloudReconciliation('No se pudo reconciliar al recuperar internet:', true);
     };
 
     window.addEventListener('visibilitychange', handleReSync);
@@ -6686,6 +6593,7 @@ export default function PartySupplyApp() {
   const [isImageModalOpen, setIsImageModalOpen] = useState(false);
   const [isClosingTimeModalOpen, setIsClosingTimeModalOpen] = useState(false);
   const [isClosingCashModalOpen, setIsClosingCashModalOpen] = useState(false);
+  const [previewPayments, setPreviewPayments] = useState(null);
   const [selectedImage, setSelectedImage] = useState('');
   const [saleSuccessModal, setSaleSuccessModal] = useState(null);
   const [isAutoCloseAlertOpen, setIsAutoCloseAlertOpen] = useState(false);
@@ -7133,6 +7041,14 @@ export default function PartySupplyApp() {
   };
 
   const blockIfOfflineReadonly = async (actionLabel = 'realizar cambios', command = null) => {
+    // Algunas reservas antiguas liberan stock antes de modificar el pedido.
+    // Comprobar la apertura antes de tocar ese stock, también en la demo.
+    if (command && isRegisterClosed && !offlineActionReplayRef.current &&
+        orderActionMovesMoney(command.type, command.args) &&
+        (isLocalDemoMode() || ['handleCancelOrder', 'handleDeleteOrder', 'handleUpdateOrderDeposit'].includes(command.type))) {
+      showNotification('warning', 'Caja cerrada', 'Abrí la caja antes de cobrar o devolver un pago de pedido.');
+      return true;
+    }
     if (isLocalDemoMode()) return false;
     if (!isOfflineReadOnly && !isBrowserOffline()) return false;
     if (offlineActionReplayRef.current) throw new Error('Se interrumpió la conexión. Conservamos el pendiente.');
@@ -7208,28 +7124,24 @@ export default function PartySupplyApp() {
       return;
     }
 
-    if (isReconnectAttempting) return;
-
+    if (cloudRecoveryBusyRef.current) return;
+    cloudRecoveryBusyRef.current = true;
     setIsReconnectAttempting(true);
     try {
       if (!await ensureCloudSessionForReconnect()) return;
-      const isReachable = await verifyCloudConnection();
-      if (!isReachable) {
+      if (isBrowserOffline()) {
         setIsOfflineReadOnly(true);
-        showNotification('info', 'Seguis sin conexion', 'Todavia no hay internet disponible para sincronizar.');
+        showNotification('info', 'Seguís sin conexión', 'Todavía no hay internet disponible para sincronizar.');
         return;
       }
-
-      const cloudLoaded = await fetchCloudData(false, {
-        force: true,
-        forceCore: true,
-        includeActiveModule: true,
-      });
+      // The core read itself checks connectivity. A separate probe would add
+      // another timeout before any useful data could be recovered.
+      await clearCloudHostCache();
+      const cloudLoaded = await refreshAfterReconnect();
       if (!cloudLoaded) {
-        showNotification('warning', 'No se pudo reconectar', 'La base responde, pero no se pudieron cargar todos los datos necesarios. Copiá el diagnóstico para revisar la causa.');
+        showNotification('warning', 'No se pudo reconectar', 'Se conservan los datos locales. Rebu volverá a intentar la conexión. Podés copiar el diagnóstico para revisar la causa.');
         return;
       }
-      setIsOfflineReadOnly(false);
       showNotification('success', 'Reconectado', 'Se conectó la base de datos correctamente.');
     } catch (error) {
       recordDiagnosticError('cloud:reconnect', error, {
@@ -7243,6 +7155,7 @@ export default function PartySupplyApp() {
         getCloudReconnectErrorMessage(error)
       );
     } finally {
+      cloudRecoveryBusyRef.current = false;
       setIsReconnectAttempting(false);
     }
   };
@@ -7455,7 +7368,7 @@ export default function PartySupplyApp() {
           reason,
           created_at: new Date().toISOString()
         }, 'id'),
-        OFFLINE_BOOT_TIMEOUT_MS,
+        LOG_WRITE_TIMEOUT_MS,
         'Guardado de log',
       );
     } catch (e) {
@@ -8456,8 +8369,11 @@ export default function PartySupplyApp() {
     }
 
     const isDeposit = isProductDeposit(orderPayload) || isProductDeposit(orders.find((order) => String(order.id) === String(orderId)));
-    const rpcName = isDeposit ? 'save_product_deposit_once' : 'save_order_with_points_once';
+    const rpcName = 'save_order_for_shift';
+    const replay = offlineActionReplayRef.current;
     const { data, error } = await supabase.rpc(rpcName, {
+      p_expected_opened_at: replay ? replay.orderShift : isRegisterClosed ? null : registerOpenedAt,
+      p_product_deposit: isDeposit,
       p_operation_key: operationKey,
       p_action: action,
       p_order_id: orderId,
@@ -8466,6 +8382,11 @@ export default function PartySupplyApp() {
       p_stock_deltas: stockDeltaByProduct || {},
     });
     if (error) {
+      if (error.details === 'REBU_ORDER_SHIFT_CHANGED') {
+        throw Object.assign(new Error(isRegisterClosed && !replay
+          ? 'Abrí la caja antes de cobrar o devolver un pago de pedido.'
+          : 'Cambió la apertura de caja. Revisá el turno original del pago antes de continuar.'), { code: 'REBU_RECORD_CONFLICT' });
+      }
       if (isIncrementalPointsRpcMissing(error, rpcName)) {
         throw createTransactionRpcRequiredError('guardar pedidos y puntos', error);
       }
@@ -8554,7 +8475,7 @@ export default function PartySupplyApp() {
     const balances = new Map((data || []).map((client) => [String(client.id), Number(client.points || 0)]));
     setMembers((prev) => prev.map((member) => (
       balances.has(String(member.id))
-        ? { ...member, points: balances.get(String(member.id)), currentPoints: balances.get(String(member.id)) }
+        ? { ...member, points: balances.get(String(member.id)), currentPoints: balances.get(String(member.id)), edit_revision: undefined }
         : member
     )));
   };
@@ -9362,7 +9283,7 @@ export default function PartySupplyApp() {
         void syncStockLifecycleForDeltas(deltaByProduct, { trackDepletion: true });
       }
     } else {
-      const { data: insertedSale, error: saleErr } = await insertWithSchemaFallback('sales', salePayload, 'id');
+      const { data: insertedSale, error: saleErr } = await insertWithSchemaFallback('sales', { ...salePayload, order_id: orderRecord.id }, 'id');
       if (saleErr) throw saleErr;
       sale = insertedSale;
 
@@ -9397,7 +9318,7 @@ export default function PartySupplyApp() {
       setMembers((prev) =>
         prev.map((member) =>
           String(member.id) === String(clientId)
-            ? { ...member, points: updatedClientForHistory.points, currentPoints: updatedClientForHistory.points }
+            ? { ...member, points: updatedClientForHistory.points, currentPoints: updatedClientForHistory.points, edit_revision: undefined }
             : member
         )
       );
@@ -9416,6 +9337,7 @@ export default function PartySupplyApp() {
 
     const tx = {
       id: sale.id,
+      createdAt: sale.created_at || now.toISOString(),
       date: formatDateAR(now),
       time: formatTimeFullAR(now),
       user: currentUser.displayName || currentUser.name,
@@ -10728,10 +10650,11 @@ export default function PartySupplyApp() {
       showNotification('error', 'Sin permiso', 'No tenes permiso para editar gastos.');
       return null;
     }
-    if (await blockIfOfflineReadonly('editar gastos', { type: "handleUpdateExpense", args: [expenseId, expenseData] })) return null;
+    const currentExpense = offlineActionReplayRef.current?.original ?? expenseToEdit;
+    if (await blockIfOfflineReadonly('editar gastos', { type: "handleUpdateExpense", args: [expenseId, expenseData], original: currentExpense })) return null;
 
     try {
-      const currentExpense = expenses.find((expense) => String(expense.id) === String(expenseId)) || expenseToEdit || {};
+      if (!currentExpense || String(currentExpense.id) !== String(expenseId)) throw new Error('Volvé a abrir el gasto para editarlo.');
       const userTypedNote = expenseData.note || '';
       const safeDescription = userTypedNote || expenseData.description || currentExpense.description || 'Gasto General';
       const safeAmount = Number(expenseData.amount) || 0;
@@ -10761,11 +10684,12 @@ export default function PartySupplyApp() {
         expense_date: safeExpenseDate,
       };
 
-      const { data } = await updateWithSchemaFallback('expenses', expenseId, payload, CLOUD_SELECTS.expenses);
+      const { data } = isLocalDemoMode()
+        ? await updateWithSchemaFallback('expenses', expenseId, payload, CLOUD_SELECTS.expenses)
+        : await updateGuardedRecord({ supabase, table: 'expenses', id: expenseId, original: currentExpense, payload, mapRows: mapExpenseRecords });
       if (!data?.id) throw new Error('Supabase no devolvio el gasto editado.');
 
       const [updatedExpense] = mapExpenseRecords([{
-        ...currentExpense,
         ...data,
         description: data.description || payload.description,
         amount: data.amount ?? payload.amount,
@@ -10819,7 +10743,7 @@ export default function PartySupplyApp() {
     } catch (e) {
       if (offlineActionReplayRef.current) throw e;
       console.error(e);
-      showNotification('error', 'Error', getCloudErrorMessage(e, 'No se pudo actualizar el gasto.'));
+      showNotification('error', 'No se pudo editar el gasto', e.code?.startsWith('REBU_RECORD_') ? e.message : getCloudErrorMessage(e, 'No se pudo actualizar el gasto.'));
       return null;
     }
   };
@@ -11036,7 +10960,7 @@ export default function PartySupplyApp() {
            earnedAt: new Date().toISOString(),
          });
          if (pointResult) {
-           newClient = { ...newClient, points: Number(pointResult.points || 0) };
+           newClient = { ...newClient, points: Number(pointResult.points || 0), edit_revision: undefined };
          } else {
            const { data: clientWithInitialPoints } = await updateWithSchemaFallback(
              'clients',
@@ -11095,8 +11019,9 @@ export default function PartySupplyApp() {
     }
   };
 
-  const handleUpdateMemberWithLog = async (id, updates) => {
-    if (await blockIfOfflineReadonly('editar socios', { type: "handleUpdateMemberWithLog", args: [id, updates] })) return;
+  const handleUpdateMemberWithLog = async (id, updates, original) => {
+    const oldMember = offlineActionReplayRef.current?.original ?? original ?? members.find(m => m.id === id);
+    if (await blockIfOfflineReadonly('editar socios', { type: "handleUpdateMemberWithLog", args: [id, updates], original: oldMember })) return;
     try {
       const normalizedInput = {
         ...updates,
@@ -11126,7 +11051,7 @@ export default function PartySupplyApp() {
         return null;
       }
 
-      const oldMember = members.find(m => m.id === id) || {};
+      if (!oldMember || String(oldMember.id) !== String(id)) throw new Error('Volvé a abrir la ficha del socio.');
       const birthDateError = getMemberBirthDateError(updates.birthDate);
       if (birthDateError) throw new Error(birthDateError);
       const effectiveName = normalizedInput.name !== undefined ? normalizedInput.name : oldMember.name;
@@ -11190,58 +11115,17 @@ export default function PartySupplyApp() {
 
       if (hasInstagramUpdate || hasCouponUsageOverrideUpdate) dbUpdates.social_connections = nextSocialConnections;
       
-      if (Object.keys(dbUpdates).length > 0) {
-        await updateWithSchemaFallback('clients', id, dbUpdates, CLOUD_SELECTS.clients);
-      }
-
-      const requestedPointsDelta = normalizedInput.points !== undefined
-        ? Number(normalizedInput.points) - Number(oldMember.points || 0)
-        : 0;
-      if (requestedPointsDelta !== 0) {
-        const pointResult = await adjustMemberPointsCloud({
-          operationKey: `member:adjust:${String(id).slice(0, 80)}:${Number(oldMember.points || 0)}-${Number(normalizedInput.points || 0)}`,
-          clientId: id,
-          delta: requestedPointsDelta,
-          reason: `Ajuste manual: ${Number(oldMember.points || 0)} a ${Number(normalizedInput.points || 0)}`,
-          entryType: 'manual_adjustment',
-          earnedAt: new Date().toISOString(),
+      const changedPoints = normalizedInput.points !== undefined && normalizedInput.points !== Number(oldMember.points || 0);
+      if (!Object.keys(dbUpdates).length && !changedPoints) return oldMember;
+      const { data } = isLocalDemoMode()
+        ? { data: localDemoUpdateRow('clients', id, { ...dbUpdates, ...(changedPoints ? { points: normalizedInput.points } : {}) }) }
+        : await updateGuardedRecord({
+          supabase, table: 'clients', id, original: oldMember, payload: dbUpdates,
+          points: changedPoints ? normalizedInput.points : undefined, mapRows: mapMemberRecords,
         });
-        if (pointResult) {
-          normalizedInput.points = Number(pointResult.points || 0);
-        } else {
-          await updateWithSchemaFallback(
-            'clients',
-            id,
-            { points: Number(normalizedInput.points || 0) },
-            CLOUD_SELECTS.clients,
-          );
-        }
-      }
-      
-      // ?? Normalizar updates: convertir points a número antes de actualizar estado
-      const normalizedUpdates = normalizedInput;
-      let updatedMemberForReturn = null;
-      setMembers((prev) =>
-        prev.map((member) => {
-          if (member.id !== id) return member;
-
-          const updatedMember = {
-            ...member,
-            ...normalizedUpdates,
-            ...(normalizedUpdates.birthDate !== undefined ? { birth_date: normalizedUpdates.birthDate } : {}),
-            memberNumber:
-              normalizedUpdates.memberNumber !== undefined
-                ? normalizedUpdates.memberNumber
-                : member.memberNumber || member.member_number,
-            created_at: member.created_at || member.createdAt || null,
-            createdAt: member.createdAt || member.created_at || null,
-            ...(hasInstagramUpdate || hasCouponUsageOverrideUpdate ? { socialConnections: nextSocialConnections } : {}),
-          };
-
-          updatedMemberForReturn = updatedMember;
-          return updatedMember;
-        }),
-      );
+      const normalizedUpdates = Object.fromEntries(Object.entries(normalizedInput).filter(([, v]) => v !== undefined));
+      const updatedMemberForReturn = { ...oldMember, ...normalizedUpdates, ...mapMemberRecords([data])[0] };
+      setMembers((prev) => prev.map((member) => member.id === id ? { ...member, ...updatedMemberForReturn } : member));
       
       // ?? MEJORADO: Detectar cambios específicos para el log
       const pointsDelta = normalizedUpdates.points !== undefined ? Number(normalizedUpdates.points) - Number(oldMember.points || 0) : 0;
@@ -11304,22 +11188,20 @@ export default function PartySupplyApp() {
         number: oldMember.memberNumber,
         id: oldMember.id,
         oldPoints: Number(oldMember.points || 0),
-        newPoints: Number(normalizedUpdates.points || 0),
+        newPoints: Number(updatedMemberForReturn.points || 0),
         pointsDelta,
         changes: changes.length > 0 ? changes : undefined 
       }, logReason);
       
       showNotification('success', 'Socio Actualizado', 'Cambios guardados.');
-      return updatedMemberForReturn || {
-        ...oldMember,
-        ...normalizedUpdates,
-        ...(hasInstagramUpdate || hasCouponUsageOverrideUpdate ? { socialConnections: nextSocialConnections } : {}),
-      };
+      return updatedMemberForReturn;
     } catch (e) {
       if (offlineActionReplayRef.current) throw e;
       console.error(e);
       const constraint = String(e?.message || e?.details || e?.hint || '').toLowerCase();
-      if (constraint.includes('clients_dni_key')) {
+      if (e.code?.startsWith('REBU_RECORD_')) {
+        showNotification('warning', 'No se guardó la edición', e.message);
+      } else if (constraint.includes('clients_dni_key')) {
         showNotification('error', 'DNI Duplicado', 'Ese DNI ya pertenece a otro socio.');
       } else if (constraint.includes('clients_phone_key')) {
         showNotification('error', 'Teléfono Duplicado', 'Ese teléfono ya pertenece a otro socio.');
@@ -11330,6 +11212,7 @@ export default function PartySupplyApp() {
       } else {
         showNotification('error', 'Error', `Fallo al actualizar el socio. ${getCloudErrorMessage(e)}`); 
       }
+      return null;
     }
   };
 
@@ -11413,7 +11296,7 @@ export default function PartySupplyApp() {
       setMembers((prev) =>
         prev.map((member) => {
           const update = updates.find((item) => String(item.id) === String(member.id));
-          return update ? { ...member, points: update.newPoints } : member;
+          return update ? { ...member, points: update.newPoints, currentPoints: update.newPoints, edit_revision: undefined } : member;
         }),
       );
 
@@ -11452,18 +11335,18 @@ export default function PartySupplyApp() {
     }
   };
 
-  const handleDeleteMemberWithLog = async (id) => {
-    if (await blockIfOfflineReadonly('eliminar socios', { type: "handleDeleteMemberWithLog", args: [id] })) return;
+  const handleDeleteMemberWithLog = async (id, original) => {
+    const memberToDelete = offlineActionReplayRef.current?.original ?? original ?? members.find(m => m.id === id);
+    if (await blockIfOfflineReadonly('eliminar socios', { type: "handleDeleteMemberWithLog", args: [id], original: memberToDelete })) return;
     try {
-      const memberToDelete = members.find(m => m.id === id);
 
       if (isLocalDemoMode()) {
         localDemoUpdateRow('clients', id, { is_active: false });
       } else {
-        await updateWithSchemaFallback('clients', id, { is_active: false }, CLOUD_SELECTS.clients);
+        await updateGuardedRecord({ supabase, table: 'clients', id, original: memberToDelete, payload: { is_active: false }, mapRows: mapMemberRecords });
       }
 
-      setMembers(members.filter(m => m.id !== id));
+      setMembers(prev => prev.filter(m => m.id !== id));
       addLog('Baja de Socio', {
         id,
         name: memberToDelete?.name || 'Desconocido',
@@ -11477,6 +11360,7 @@ export default function PartySupplyApp() {
       if (offlineActionReplayRef.current) throw e;
       console.error('Error eliminando socio:', e);
       showNotification('error', 'Error al Eliminar', `No se pudo borrar: ${e.message}`);
+      return null;
     }
   };
 
@@ -11820,12 +11704,13 @@ export default function PartySupplyApp() {
         };
       })
       .filter(Boolean);
-  // Esta vista previa solo alimenta el diálogo. Al confirmar, el cierre
-  // vuelve a obtener sus propios datos actualizados.
-  const registerPreview = useMemo(
-    () => isClosingCashModalOpen ? getRegisterPreview(safeTransactions, expenses, registerOpenedAt) : null,
-    [isClosingCashModalOpen, safeTransactions, expenses, registerOpenedAt],
-  );
+  // El cierre manual conserva los cobros de pedidos de la vista previa.
+  // Si cambiaron, la base exige revisar los importes antes de cerrar.
+  const registerPreview = useMemo(() => {
+    if (!isClosingCashModalOpen) return null;
+    const orderMethods = previewPayments?.openedAt === registerOpenedAt ? previewPayments.orderMethods : null;
+    return getRegisterPreview(safeTransactions, expenses, registerOpenedAt, { orderMethods, closedAt: new Date() });
+  }, [isClosingCashModalOpen, safeTransactions, expenses, registerOpenedAt, previewPayments]);
 
   const showSeconds = isOfflineReadOnly || activeTab === 'whatsapp';
   useEffect(() => {
@@ -13054,7 +12939,7 @@ export default function PartySupplyApp() {
     if (!isLocalDemoMode() && (isOfflineReadOnly || isBrowserOffline())) {
       if (!canManageRegister) { showNotification('error', 'Sin permiso', 'No tenés permiso para gestionar la caja.'); return; }
       if (isRegisterClosed) { setTempOpeningBalance('0'); setTempClosingTime('21:00'); setIsOpeningBalanceModalOpen(true); }
-      else setIsClosingCashModalOpen(true);
+      else { setPreviewPayments(null); setIsClosingCashModalOpen(true); }
       return;
     }
     if (!canManageRegister) {
@@ -13080,6 +12965,9 @@ export default function PartySupplyApp() {
           showNotification('error', 'No se pudo sincronizar la caja', 'Reintentá cuando las ventas y gastos estén actualizados. No se realizó ningún cierre.');
           return;
         }
+        const orderMethods = isLocalDemoMode() ? getLocalDemoStore().orderMethods || {}
+          : await fetchRegisterPayments(supabase, registerOpenedAt);
+        setPreviewPayments({ openedAt: registerOpenedAt, orderMethods });
         setIsClosingCashModalOpen(true);
       } catch (error) {
         console.error('Error al preparar el cierre de caja:', error);
@@ -13111,33 +12999,33 @@ export default function PartySupplyApp() {
       }
     }
 
+    let orderMethods;
+    const isQueuedClose = offlineActionReplayRef.current?.original != null;
+    if (isLocalDemoMode()) {
+      orderMethods = getLocalDemoStore().orderMethods || {};
+    } else if (isAuto || isQueuedClose) {
+      try {
+        orderMethods = await fetchRegisterPayments(supabase, registerOpenedAt);
+      } catch (error) {
+        if (isQueuedClose) throw error;
+        showNotification('warning', 'Cierre pendiente', 'No se pudieron comprobar las señas del turno. Se volverá a intentar.');
+        return;
+      }
+    } else if (!previewPayments || previewPayments.openedAt !== registerOpenedAt) {
+      setIsClosingCashModalOpen(false);
+      showNotification('warning', 'Volvé a revisar la caja', 'La apertura cambió o faltan los pagos de pedidos. Volvé a abrir el cierre con conexión.');
+      return;
+    } else {
+      orderMethods = previewPayments.orderMethods;
+    }
+
     const closeDate = new Date();
     const cycleStart = registerOpenedAt ? new Date(registerOpenedAt) : null;
-    const sourceTransactions = Array.isArray(dataStateRef.current.transactions)
-      ? dataStateRef.current.transactions
-      : safeTransactions;
-    const sourceExpenses = Array.isArray(dataStateRef.current.expenses)
-      ? dataStateRef.current.expenses
-      : expenses;
-    
-    const cycleTransactions = cycleStart
-      ? sourceTransactions.filter(tx => {
-          if (!tx || ['voided', 'deleted'].includes(tx.status) || tx.isTest) return false;
-          const txDate = parseRegisterDate(tx);
-          return txDate && txDate >= cycleStart && txDate <= closeDate;
-        })
-      : sourceTransactions.filter(tx => tx && !['voided', 'deleted'].includes(tx.status) && !tx.isTest);
-
-    const cycleExpenses = cycleStart
-      ? sourceExpenses.filter(exp => {
-          if (exp?.isTest) return false;
-          const expDate = parseRegisterDate(exp);
-          return expDate && expDate >= cycleStart && expDate <= closeDate;
-        })
-      : sourceExpenses.filter(exp => !exp?.isTest);
-
-    const cycleTotalSales = cycleTransactions.reduce((acc, tx) => acc + (Number(tx.total) || 0), 0);
-    const cycleSalesCount = cycleTransactions.length;
+    const { cycleTransactions, cycleExpenses, summary } = getRegisterCycle(
+      dataStateRef.current.transactions ?? safeTransactions, dataStateRef.current.expenses ?? expenses,
+      registerOpenedAt, { orderMethods, closedAt: closeDate },
+    );
+    const { totalSales: cycleTotalSales, salesCount: cycleSalesCount, paymentMethodsSummary, totalExpenses, cashExpenses, cashSales } = summary;
 
     const itemsSoldMap = {};
     let totalCost = 0; 
@@ -13172,21 +13060,9 @@ export default function PartySupplyApp() {
     });
     const itemsSoldList = Object.values(itemsSoldMap).sort((a, b) => Number(b.revenue || 0) - Number(a.revenue || 0));
 
-    const paymentMethodsSummary = {};
-    cycleTransactions.forEach(tx => {
-      const perMethodTotals = getTransactionPaymentTotals(tx);
-      Object.entries(perMethodTotals).forEach(([method, amount]) => {
-        if (!paymentMethodsSummary[method]) paymentMethodsSummary[method] = 0;
-        paymentMethodsSummary[method] += Number(amount || 0);
-      });
-    });
-
-    const totalExpenses = cycleExpenses.reduce((acc, curr) => acc + Number(curr.amount), 0);
-    const cashExpenses = cycleExpenses.reduce((acc, expense) => acc + getExpenseCashAmount(expense), 0);
     const averageTicket = cycleSalesCount > 0 ? (cycleTotalSales / cycleSalesCount) : 0;
     const netProfit = cycleTotalSales - totalCost - totalExpenses;
-    const cashSales = Number(paymentMethodsSummary.Efectivo || 0);
-    const finalPhysicalBalance = Number(openingBalance || 0) + cashSales - cashExpenses;
+    const finalPhysicalBalance = Math.round((Number(openingBalance || 0) + cashSales - cashExpenses) * 100) / 100;
 
     const cycleNewClients = (members || [])
       .filter((member) => {
@@ -13318,9 +13194,9 @@ export default function PartySupplyApp() {
             closeResult = { status: 'closed' };
           }
         } else {
-          const { data, error } = await supabase.rpc('close_register_once', {
+          const { data, error } = await supabase.rpc('close_register_verified', {
             p_expected_opened_at: registerOpenedAt,
-            p_closure: shouldSaveReport ? closurePayload : null,
+            p_closure: closurePayload,
             p_save_report: shouldSaveReport,
             p_last_updated_by: currentUser?.name || 'Sistema (Auto)',
           });
@@ -13336,7 +13212,11 @@ export default function PartySupplyApp() {
           if (latestRegister) syncRegisterState(latestRegister);
           setIsClosingCashModalOpen(false);
           Swal.close();
-          if (closeResult?.status === 'already_closed') {
+          if (closeResult?.status === 'movements_changed') {
+            const message = 'Las ventas, las señas, los gastos o el saldo inicial cambiaron. La caja sigue abierta. Volvé a revisar el cierre.';
+            if (offlineActionReplayRef.current) throw Object.assign(new Error(message), { code: 'REBU_RECORD_CONFLICT' });
+            showNotification('warning', 'Revisá los movimientos', message);
+          } else if (closeResult?.status === 'already_closed') {
             if (isAuto) setIsAutoCloseAlertOpen(true);
             showNotification('info', 'Caja ya cerrada', 'Otro equipo completó el cierre. No se generó un informe duplicado.');
           } else if (closeResult?.status === 'cycle_changed') {
@@ -13359,8 +13239,8 @@ export default function PartySupplyApp() {
             closureLogDetails.id = savedReport.id;
           }
         
-        setIsRegisterClosed(true);
-        setRegisterOpenedAt(null);
+        syncRegisterState({ id: 1, is_open: false, opening_balance: 0, opened_at: null, closing_time: closingTime });
+        setPreviewPayments(null);
         
         const logMsg = isAuto ? 'Cierre Automático' : shouldSaveReport ? 'Cierre de Caja' : 'Cierre de Caja (Silencioso)';
         void addLog(logMsg, closureLogDetails, isAuto ? 'Automático' : shouldSaveReport ? 'Manual' : 'Cierre silencioso')
@@ -13373,7 +13253,9 @@ export default function PartySupplyApp() {
         Swal.close();
         
         if (shouldSaveReport) {
-            showNotification('success', 'Reporte Generado', 'Se ha guardado el reporte del día en la nube.');
+            showNotification('success', 'Reporte generado', isLocalDemoMode()
+              ? 'El informe se guardó en la demo de esta PC.'
+              : 'El informe del turno se guardó en la nube.');
         } else {
             showNotification('info', 'Caja Vaciada', 'Se cerró la caja sin dejar reportes (Silencioso).');
         }
@@ -13419,39 +13301,30 @@ export default function PartySupplyApp() {
     const value = Number(queuedOpening.openingBalance);
     if (!isNaN(value) && value >= 0 && queuedOpening.closingTime) {
       
-      const now = new Date().toISOString();
-
+      const opening = {
+        is_open: true, opening_balance: value, closing_time: queuedOpening.closingTime,
+        last_updated_by: currentUser?.name,
+        ...(isRegisterClosed ? { opened_at: new Date().toISOString() } : {}),
+      };
       try {
           if (isLocalDemoMode()) {
-            localDemoUpdateRow('register_state', 1, {
-              is_open: true,
-              opening_balance: value,
-              closing_time: queuedOpening.closingTime,
-              opened_at: now,
-              last_updated_by: currentUser?.name,
-            });
+            syncRegisterState(localDemoUpdateRow('register_state', 1, opening));
           } else {
-            const { error } = await supabase.from('register_state').update({
-              is_open: true,
-              opening_balance: value,
-              closing_time: queuedOpening.closingTime,
-              opened_at: now,
-              last_updated_by: currentUser?.name
-            }).eq('id', 1);
+            let mutation = supabase.from('register_state').update(opening)
+              .eq('id', 1).eq('is_open', !isRegisterClosed);
+            if (!isRegisterClosed) mutation = mutation.eq('opened_at', registerOpenedAt).eq('opening_balance', openingBalance);
+            const { data, error } = await mutation.select(CLOUD_SELECTS.registerState).maybeSingle();
             if (error) throw error;
+            if (!data) throw Object.assign(new Error('La caja cambió en otra PC. Actualizá los datos antes de continuar.'), { code: 'REBU_RECORD_CONFLICT' });
+            syncRegisterState(data);
           }
-
-          setOpeningBalance(value);
-          setClosingTime(queuedOpening.closingTime);
-          setIsRegisterClosed(false);
           setIsOpeningBalanceModalOpen(false);
-          setRegisterOpenedAt(now);
-          addLog('Apertura de Caja', { amount: value, scheduledClosingTime: queuedOpening.closingTime }, 'Inicio de operaciones');
+          addLog(isRegisterClosed ? 'Apertura de Caja' : 'Ajuste de Caja', { amount: value, scheduledClosingTime: queuedOpening.closingTime }, isRegisterClosed ? 'Inicio de operaciones' : 'Corrección del saldo inicial');
           if (offlineActionReplayRef.current) offlineActionReplayRef.current.confirmed = true;
       } catch(e) {
       if (offlineActionReplayRef.current) throw e;
           console.error("Error abriendo caja en nube:", e);
-          showNotification('error', 'Error de Sincronizacion', 'No se pudo abrir la caja en la nube. Reintenta antes de vender.');
+          showNotification('error', 'Error de Sincronizacion', e.code === 'REBU_RECORD_CONFLICT' ? e.message : 'No se pudo abrir la caja en la nube. Reintenta antes de vender.');
       }
     } else {
       showNotification('warning', 'Datos incompletos', 'Ingresa un monto inicial valido y un horario de cierre.');
@@ -16029,7 +15902,7 @@ export default function PartySupplyApp() {
     const { sale: tx } = await executePosCheckoutAttempt({
       journal,
       attempt,
-      registerSale: registerSaleTransactionCloud,
+      registerSale: (request) => registerPosSaleForShift({ request, supabase, canUseTransactionRpcs, retryOnSupabaseClockSkew }),
       onConfirmed: async (confirmed) => {
         if (!confirmed.duplicate) {
           // Existing supplier depletion metadata remains best effort. Inventory
@@ -16140,10 +16013,6 @@ export default function PartySupplyApp() {
             showNotification('warning', 'Cobro pendiente de verificar', 'Este cobro ya se intentó enviar. Reconectá para verificarlo antes de registrar otra venta.');
             return;
           }
-          if (isRegisterClosed && !pending.saleId) {
-            showNotification('warning', 'Caja cerrada', 'Abrí la caja para verificar el intento pendiente. Conservamos su identificación para evitar registrar la misma venta dos veces.');
-            return;
-          }
           isCheckoutInProgressRef.current = true;
           try {
             Swal.fire({ title: 'Verificando venta…', didOpen: () => Swal.showLoading() });
@@ -16224,8 +16093,11 @@ export default function PartySupplyApp() {
     // ? MAGIA: Agrupamos todo el stock requerido (productos sueltos + los que están adentro de combos)
     const requiredStock = buildSaleRequiredStock(cart);
     const checkoutStockDelta = buildSaleStockDelta(requiredStock, -1);
-    const reservedStockDelta = preparingOfflineSale
-      ? buildOfflineReservedStockDelta(offlineActionEntriesRef.current, checkoutStockDelta) : checkoutStockDelta;
+    // Reservas locales también protegen la última unidad al volver a estar en
+    // línea. El RPC recibe sólo checkoutStockDelta de esta venta.
+    const reservedStockDelta = isLocalDemoMode()
+      ? checkoutStockDelta
+      : buildOfflineReservedStockDelta(offlineActionEntriesRef.current, checkoutStockDelta);
     const { stockIssues } = getSaleStockDeltaPreview(reservedStockDelta);
 
     if (stockIssues.length > 0) { 
@@ -16325,6 +16197,7 @@ export default function PartySupplyApp() {
           status: 'pending',
           createdAt: new Date().toISOString(),
           request: {
+            ...capturePosRegister({ registerOpenedAt, isRegisterClosed }),
             operationKey: claveDeCobro,
             salePayload,
             itemsPayload: validatedItemsPayload,
@@ -16476,13 +16349,11 @@ export default function PartySupplyApp() {
             member.id === clientId
               ? {
                   ...member,
-                  ...updatedClientForTicket,
-                  memberNumber:
-                    updatedClientForTicket.memberNumber || member.memberNumber || member.member_number,
-                  created_at:
-                    updatedClientForTicket.created_at || member.created_at || member.createdAt || null,
-                  createdAt:
-                    updatedClientForTicket.createdAt || member.createdAt || member.created_at || null,
+                  points: newPoints, currentPoints: newPoints, edit_revision: undefined,
+                  ...(shouldConsumeCouponOverride ? {
+                    socialConnections: nextClientSocialConnections,
+                    social_connections: nextClientSocialConnections,
+                  } : {}),
                 }
               : member,
           ),
@@ -16638,19 +16509,16 @@ export default function PartySupplyApp() {
       }
 
       const clientMemberNumber = tx.client?.memberNumber || tx.client?.number || tx.memberNumber;
-      let updatedMembers = [...members];
       let restoredStockChanges = restoredStockChangesPreview;
       let pointsChange = null; 
       const clientPointUpdates = [];
       
       if (clientMemberNumber && clientMemberNumber !== '---') {
-        const clientIndex = updatedMembers.findIndex(m => String(m.memberNumber) === String(clientMemberNumber));
-        if (clientIndex !== -1) {
-          const dbClient = updatedMembers[clientIndex];
+        const dbClient = members.find(m => String(m.memberNumber) === String(clientMemberNumber));
+        if (dbClient) {
           const previousPoints = dbClient.points;
           const newPoints = Math.max(0, dbClient.points - (tx.pointsEarned || 0) + (tx.pointsSpent || 0));
           
-          updatedMembers[clientIndex] = { ...dbClient, points: newPoints };
           pointsChange = { previous: previousPoints, new: newPoints, diff: newPoints - previousPoints };
           clientPointUpdates.push({
             client_id: String(dbClient.id),
@@ -16702,7 +16570,12 @@ export default function PartySupplyApp() {
           'id',
         );
       }
-      setMembers(updatedMembers);
+      if (clientPointUpdates.length) {
+        const adjustment = clientPointUpdates[0];
+        setMembers(prev => prev.map(member => String(member.id) === String(adjustment.client_id)
+          ? { ...member, points: adjustment.points, currentPoints: adjustment.points, edit_revision: undefined }
+          : member));
+      }
 
       showOfflineAwareActionDialog({ title: 'Anulando...', text: 'Paso 4: Creando el registro final...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
       
@@ -16957,6 +16830,7 @@ export default function PartySupplyApp() {
                 ? {
                     ...member,
                     points: nextPoints,
+                    currentPoints: nextPoints, edit_revision: undefined,
                     created_at: member.created_at || member.createdAt || null,
                     createdAt: member.createdAt || member.created_at || null,
                   }
@@ -17422,6 +17296,7 @@ export default function PartySupplyApp() {
               ? {
                   ...member,
                   points: update.points,
+                  currentPoints: update.points, edit_revision: undefined,
                   created_at: member.created_at || member.createdAt || null,
                   createdAt: member.createdAt || member.created_at || null,
                 }
@@ -17808,7 +17683,7 @@ export default function PartySupplyApp() {
     return Boolean(user && (String(user.id) === String(entry.actor.userId) || hasOwnerAccess(user))
       && hasPermission(user, getOfflineActionPermission(entry)));
   };
-  const saveOfflineCommand = async ({ type, args, targets: extraTargets = [] }) => {
+  const saveOfflineCommand = async ({ type, args, targets: extraTargets = [], original }) => {
     const config = OFFLINE_ACTION_CATALOG[type];
     const actor = getActorContext();
     if (!config || !hasPermission(currentUserRef.current, getOfflineActionPermission({ type, args }))) throw new Error('No tenés permiso para guardar esta acción.');
@@ -17818,12 +17693,20 @@ export default function PartySupplyApp() {
       const ids = [...new Set(config.ids(args).filter((id) => id !== null && id !== undefined).map(String))];
       if (!ids.length) throw new Error('No se identificaron los registros del cambio. Conservá el formulario y reintentá con conexión.');
       for (const id of ids) {
+        if (['clients', 'expenses'].includes(config.table) && String(original?.id) !== id) {
+          throw new Error('Falta la ficha original. Volvé a abrirla antes de guardar el cambio.');
+        }
         const record = config.table === 'register_state'
           ? { isRegisterClosed, openingBalance, closingTime, registerOpenedAt }
-          : sources[config.table]?.find((item) => String(item.id) === id);
+          : original && String(original.id) === id ? original : sources[config.table]?.find((item) => String(item.id) === id);
         if (!record) throw new Error('Faltan datos locales del registro. Abrilo con conexión antes de editarlo sin internet.');
         targets.push({ table: config.table, id, label: record.title || record.name || record.description || config.label, value: projectOfflineTarget(config.table, record) });
       }
+    }
+    if (orderActionMovesMoney(type, args)) {
+      if (isRegisterClosed || !registerOpenedAt) throw new Error('Abrí la caja antes de cobrar o devolver un pago de pedido.');
+      targets.push({ table: 'register_state', id: '1', label: 'turno del pago',
+        value: projectOfflineTarget('register_state', { isRegisterClosed, openingBalance, closingTime, registerOpenedAt }) });
     }
     if (['handleAddCategoryFromView', 'handleEditCategory', 'handleDeleteCategoryFromView'].includes(type)) {
       targets.push({ table: 'categories', id: 'all', label: 'Categorías', value: [...categories].sort() });
@@ -17876,16 +17759,19 @@ export default function PartySupplyApp() {
         if (saved.type === 'offlineSale' && queue.read().slice(0, queue.read().findIndex((entry) => entry.id === id)).some((entry) => entry.type === 'offlineSale' && isOfflineActionOpen(entry))) throw new Error('Confirmá primero las ventas anteriores de la bandeja para conservar el orden de los cobros.');
         const result = await confirmOfflineAction({
           queue, id, retrySafe: saved.type === 'offlineSale',
-          isOnline: () => !isBrowserOffline() && !isOfflineReadOnly,
+          isOnline: () => !isBrowserOffline() && !offlineReadOnlyRef.current,
           authorize: async (entry) => { if (!canConfirmOfflineAction(entry)) throw new Error('Tu usuario no tiene permiso para confirmar esta acción.'); },
           loadTarget: loadOfflineTargetFromCloud,
           apply: async (entry) => {
             if (!canConfirmOfflineAction(entry)) throw new Error('El usuario cambió. Volvé a ingresar antes de confirmar.');
-            offlineActionReplayRef.current = { id: entry.id, confirmed: false };
+            const orderShift = entry.targets?.find(target => target.table === 'register_state')?.value?.registerOpenedAt ?? null;
+            if (!orderShift && orderActionMovesMoney(entry.type, entry.args)) {
+              throw Object.assign(new Error('El pendiente no identifica el turno original del pago. Revisalo antes de volver a cargarlo.'), { code: 'REBU_RECORD_CONFLICT' });
+            }
+            offlineActionReplayRef.current = { id: entry.id, confirmed: false, original: entry.targets?.[0]?.value, orderShift };
             try {
               if (entry.type === 'offlineSale') {
                 const saleJournal = createPosCheckoutJournal({ storage: window.localStorage });
-                if (isRegisterClosed && !saleJournal.get(entry.args[0].cartId)?.saleId) throw new Error('Abrí la caja antes de confirmar la venta.');
                 const pending = Object.values(saleJournal.read()).find((attempt) => attempt.status !== 'completed' && attempt.cartId !== entry.args[0].cartId);
                 if (pending) throw new Error('Verificá primero el cobro pendiente en Punto de Venta.');
                 try { await finishDurablePosCheckout(entry.args[0]); }
@@ -18854,7 +18740,9 @@ export default function PartySupplyApp() {
       {/* --- MODALES NORMALES DE LA APP (NO SE IMPRIMEN) --- */}
       <div className="print:hidden">
         <Suspense fallback={null}>
-          {offlineActions.open && <OfflineActionsPanel entries={offlineActions.entries.filter((entry) => String(entry.actor.userId) === String(currentUser.id) || hasOwnerAccess(currentUser))} error={offlineActions.error} offline={isOfflineReadOnly || isBrowserOffline()} busy={offlineActions.busy} onClose={() => offlineActions.setOpen(false)} onConfirm={handleConfirmOfflineAction} onDiscard={handleDiscardOfflineAction} canConfirm={canConfirmOfflineAction} onReconnect={handleReconnectCloud} reconnecting={isReconnectAttempting} />}
+          {offlineActions.open && !saleSuccessModal && <OfflineActionsPanel key={String(currentUser.id)}
+            backup={hasOwnerAccess(currentUser) && !isLocalDemoMode() ? { ownerId: currentUser.id, exclusive: offlineActions.exclusive } : null}
+            entries={offlineActions.entries.filter((entry) => String(entry.actor.userId) === String(currentUser.id) || hasOwnerAccess(currentUser))} error={offlineActions.error} offline={isOfflineReadOnly || isBrowserOffline()} busy={offlineActions.busy} onClose={() => offlineActions.setOpen(false)} onConfirm={handleConfirmOfflineAction} onDiscard={handleDiscardOfflineAction} canConfirm={canConfirmOfflineAction} onReconnect={handleReconnectCloud} reconnecting={isReconnectAttempting} />}
           {notification.isOpen && <NotificationModal isOpen onClose={closeNotification} type={notification.type} title={notification.title} message={notification.message} />}
           {isOpeningBalanceModalOpen && <OpeningBalanceModal isOpen onClose={() => setIsOpeningBalanceModalOpen(false)} tempOpeningBalance={tempOpeningBalance} setTempOpeningBalance={setTempOpeningBalance} tempClosingTime={tempClosingTime} setTempClosingTime={setTempClosingTime} onSave={handleSaveOpeningBalance} />}
           {isClosingTimeModalOpen && <ClosingTimeModal isOpen onClose={() => setIsClosingTimeModalOpen(false)} closingTime={closingTime} setClosingTime={setClosingTime} onSave={handleSaveClosingTime} />}
@@ -18864,7 +18752,9 @@ export default function PartySupplyApp() {
             onOpenSaleDocumentation={openSaleDocumentation} documentationOpen={Boolean(documentationTx)} />}
           {isImageModalOpen && <ImageModal isOpen image={selectedImage} onClose={() => setIsImageModalOpen(false)} />}
           {transactionToRefund && <RefundModal transaction={transactionToRefund} onClose={() => { setTransactionToRefund(null); setRefundReason(''); }} refundReason={refundReason} setRefundReason={setRefundReason} onConfirm={handleConfirmRefund} />}
-          {isClosingCashModalOpen && <CloseCashModal isOpen onClose={() => setIsClosingCashModalOpen(false)} {...registerPreview} openingBalance={openingBalance} onConfirm={handleConfirmCloseCash} />}
+          {isClosingCashModalOpen && <CloseCashModal isOpen onClose={() => setIsClosingCashModalOpen(false)} {...registerPreview}
+            unverified={previewPayments?.openedAt !== registerOpenedAt || !previewPayments}
+            openingBalance={openingBalance} onConfirm={handleConfirmCloseCash} />}
           {saleSuccessModal && (
             <SaleSuccessModal
               transaction={saleSuccessModal}

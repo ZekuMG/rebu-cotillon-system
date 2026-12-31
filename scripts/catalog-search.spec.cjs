@@ -1,6 +1,6 @@
 const { test, expect } = require('playwright/test');
 
-const url = new URL('http://127.0.0.1:5174/?demo=1');
+const url = new URL(`http://127.0.0.1:${process.env.REBU_POS_TEST_PORT || 5174}/?demo=1`);
 const views = [
   { name: 'Punto de Venta', search: '.pos-catalog-search input', grid: '.pos-product-grid' },
   { name: 'Inventario', search: '.inventory-filters input', grid: '.inventory-view > div:first-child > .custom-scrollbar > .grid' },
@@ -23,7 +23,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   test.setTimeout(150000);
   await page.setViewportSize({ width: 1366, height: 768 });
   if (testInfo.title.includes('cierre automático')) {
-    await page.clock.install({ time: new Date(2026, 11, 15, 20, 50) });
+    await page.clock.install({ time: new Date('2026-12-15T20:50:00-03:00') });
   }
   await page.routeWebSocket('**/*', () => {});
   await page.route('**/*', async route => {
@@ -166,7 +166,8 @@ test('conserva la búsqueda entre carritos y respeta el cierre automático', asy
   await expect(input).toHaveValue('azul 4999');
   await page.getByRole('button', { name: /^Caja abierta/ }).click();
   const closing = page.getByRole('dialog', { name: 'Cerrar caja' });
-  await expect(closing).toContainText('0 operaciones');
+  await expect(closing).toContainText('0 ventas');
+  await expect(closing).toContainText('Sin cobros registrados');
   await expect(closing.getByText('Efectivo a contar').locator('..')).toContainText('$1.000');
   await closing.getByRole('button', { name: 'Cancelar' }).click();
   await page.clock.fastForward(11 * 60 * 1000);

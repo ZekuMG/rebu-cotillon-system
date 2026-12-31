@@ -223,8 +223,11 @@ test('el cobro conecta la clave de operacion con el ejecutor de recuperacion per
   const fuente = readFileSync(path.join(raiz, 'src/App.jsx'), 'utf8');
 
   // La clave viaja a la RPC.
-  assert.ok(fuente.includes('p_operation_key: operationKey'));
-  assert.match(fuente, /executePosCheckoutAttempt\(\{[\s\S]*?registerSale: registerSaleTransactionCloud/);
+  const registro = readFileSync(path.join(raiz, 'src/utils/posRegisterShift.js'), 'utf8');
+  assert.match(fuente, /executePosCheckoutAttempt\(\{[\s\S]*?registerSale: \(request\) => registerPosSaleForShift\(\{ request, supabase,/);
+  assert.match(registro, /p_operation_key: request\.operationKey/);
+  assert.match(registro, /p_expected_opened_at: registerTimestamp\(request\.registerOpenedAt\)/);
+  assert.match(registro, /supabase\.rpc\('register_pos_sale_for_shift', params\)/);
   assert.ok(fuente.includes('createPosCheckoutJournal({ storage: window.localStorage })'));
   assert.ok(fuente.includes('journal.pruneCompleted(persisted.posCarts.map((tab) => tab.id))'));
 });

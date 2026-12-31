@@ -141,7 +141,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
                     <span className="font-bold text-slate-700"><FancyPrice amount={report.openingBalance} /></span>
                   </div>
                   <div className="flex justify-between items-center text-sm border-b border-dashed border-slate-200 pb-2">
-                    <span className="text-slate-500 font-medium">Ingresos por Ventas (Bruto)</span>
+                    <span className="text-slate-500 font-medium">Total facturado</span>
                     <span className="font-bold text-green-600">+ <FancyPrice amount={report.totalSales} /></span>
                   </div>
                   {/* Mostrar gastos si existen */}
@@ -167,7 +167,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
             {/* MÉTODOS DE PAGO */}
             <div className="mb-8">
               <h3 className="text-sm font-black text-slate-900 uppercase border-b border-slate-200 pb-2 mb-4 flex items-center gap-2">
-                <CreditCard size={16} /> Desglose por Medio de Pago
+                <CreditCard size={16} /> Cobros del turno por medio de pago
               </h3>
               <div className="grid grid-cols-3 gap-4">
                 {Object.entries(report.paymentMethods || {}).map(([method, amount]) => (
@@ -179,6 +179,7 @@ export const DailyReportModal = ({ isOpen, onClose, report }) => {
               </div>
             </div>
 
+            <p className="mb-4 text-sm font-bold text-slate-800">Efectivo al cierre · <FancyPrice amount={report.finalBalance} /></p>
             {/* DETALLE STOCK VENDIDO */}
             <div className="mb-8">
               <h3 className="text-sm font-black text-slate-900 uppercase border-b border-slate-200 pb-2 mb-4 flex items-center gap-2">

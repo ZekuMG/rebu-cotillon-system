@@ -15,7 +15,7 @@ for (const failure of ['lost-response', 'receipt-read']) {
     const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const token = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: authId, aud: 'authenticated', role: 'authenticated', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 3600 })}.fixture`;
     const authUser = { id: authId, aud: 'authenticated', role: 'authenticated', email: user.authEmail, app_metadata: { provider: 'email' }, user_metadata: {} };
-    const register = { id: 1, is_open: true, opening_balance: 0, closing_time: '23:59' };
+    const register = { id: 1, is_open: true, opened_at: savedAt, opening_balance: 0, closing_time: '23:59' };
     const product = { id: 'custom_recovery', title: 'Pedido original', price: 3500, quantity: 1, product_type: 'quantity', isCustom: true, cost: 0 };
     const digest = pbkdf2Sync(`rebu-offline-login-v2:${userId}:${password}`, Buffer.from(salt, 'hex'), 150000, 32, 'sha256').toString('hex');
     const snapshots = {
@@ -47,7 +47,7 @@ for (const failure of ['lost-response', 'receipt-read']) {
       if (!url.pathname.includes('/rest/v1/')) return route.abort('internetdisconnected');
       const endpoint = url.pathname.split('/').pop();
       if (endpoint.startsWith('verify_app_user_login')) return route.fulfill({ json: [cloudUser] });
-      if (endpoint === 'register_sale_transaction') {
+      if (endpoint === 'register_pos_sale_for_shift') {
         const body = req.postDataJSON();
         requests.push(body);
         if (!canonical) {
@@ -73,7 +73,7 @@ for (const failure of ['lost-response', 'receipt-read']) {
       await page.getByRole('button', { name: /^Ingresar$/i }).click();
       await page.getByRole('button', { name: /Punto de Venta/i }).click();
     };
-    await page.goto('http://127.0.0.1:5174/?demo=0', { waitUntil: 'domcontentloaded' });
+    await page.goto(`http://127.0.0.1:${process.env.REBU_POS_TEST_PORT || 5174}/?demo=0`, { waitUntil: 'domcontentloaded' });
     await login();
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true });
@@ -86,6 +86,9 @@ for (const failure of ['lost-response', 'receipt-read']) {
     await page.getByRole('button', { name: 'OK', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Cobro pendiente de confirmar' })).toBeVisible();
     await page.screenshot({ path: `.codex-tmp/cobro-pendiente-${failure}.png`, fullPage: true });
+    // Otra PC cierra el turno después del commit y antes de recuperar el ticket.
+    register.is_open = false;
+    register.opened_at = null;
     await page.reload({ waitUntil: 'domcontentloaded' });
     await login();
     await expect(page.getByRole('heading', { name: 'Cobro pendiente de confirmar' })).toBeVisible();
@@ -96,6 +99,8 @@ for (const failure of ['lost-response', 'receipt-read']) {
     await expect(receipt).toContainText('Producto confirmado');
     await page.screenshot({ path: `.codex-tmp/cobro-recuperado-${failure}.png`, fullPage: true });
     expect(commits).toBe(1);
+    expect(requests[0].p_expected_opened_at).toBe(savedAt);
+    expect(requests[0].p_captured_at).toBeTruthy();
     expect(requests).toHaveLength(failure === 'lost-response' ? 2 : 1);
     if (requests.length === 2) expect(requests[1]).toEqual(requests[0]);
   });

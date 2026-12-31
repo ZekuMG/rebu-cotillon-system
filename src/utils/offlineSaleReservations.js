@@ -5,9 +5,11 @@ export const getPendingOfflineSales = (entries) => entries
   .map((entry) => entry.args[0]);
 
 export const buildOfflineReservedStockDelta = (entries, currentDelta) => {
-  const total = {};
-  for (const delta of [...getPendingOfflineSales(entries).map((attempt) => attempt.request.stockDeltaByProduct || {}), currentDelta]) {
-    for (const [id, quantity] of Object.entries(delta)) total[id] = (total[id] || 0) + Number(quantity);
+  const total = { ...currentDelta };
+  for (const attempt of getPendingOfflineSales(entries)) {
+    for (const [id, quantity] of Object.entries(attempt.request.stockDeltaByProduct || {})) {
+      if (Object.hasOwn(total, id)) total[id] = Number(total[id]) + Number(quantity);
+    }
   }
   return total;
 };

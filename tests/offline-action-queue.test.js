@@ -150,6 +150,14 @@ test('las ventas pendientes reservan stock local y las descartadas dejan de rese
   assert.equal(10 + buildOfflineReservedStockDelta([first], { 8: -5 })[8], -1, 'Una venta incierta conserva la reserva');
 });
 
+test('validar reservas no modifica la venta nueva ni bloquea productos ajenos al carrito', () => {
+  const pending = [saleEntry('first'), saleEntry('second')];
+  const original = Object.freeze({ 8: -2, 9: -1 });
+  assert.deepEqual(buildOfflineReservedStockDelta(pending, original), { 8: -14, 9: -1 });
+  assert.deepEqual(buildOfflineReservedStockDelta(pending, { 9: -1 }), { 9: -1 });
+  assert.deepEqual(original, { 8: -2, 9: -1 });
+});
+
 test('los puntos del socio continúan desde su última venta pendiente en el orden de captura', () => {
   const first = saleEntry('first');
   const second = saleEntry('second', { request: { salePayload: { client_id: 3 }, clientPointUpdates: [{ points: 8, expected_points: 12 }] } });

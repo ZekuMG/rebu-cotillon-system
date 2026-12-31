@@ -1,3 +1,5 @@
+import { isUnrecordedShiftRejection } from './posRegisterShift.js';
+
 export const POS_CHECKOUT_JOURNAL_KEY = 'party_pos_checkout_attempts_v1';
 
 const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -81,7 +83,7 @@ export const createPosCheckoutJournal = ({ storage, key = POS_CHECKOUT_JOURNAL_K
 };
 
 export const isDefinitePosCheckoutRejection = (error) => (
-  /^(22023|23503|23505|23514|42501|40001|40P01|57014|P0001)$/.test(String(error?.code || ''))
+  /^(22023|23503|23505|23514|42501|40001|40P01|57014|P0001|PGRST202|REBU_POS_DISABLED)$/.test(String(error?.code || ''))
 );
 
 export const executePosCheckoutAttempt = async ({ journal, attempt, registerSale, loadSale, onConfirmed }) => {
@@ -96,7 +98,9 @@ export const executePosCheckoutAttempt = async ({ journal, attempt, registerSale
     } catch (error) {
       // A PostgreSQL rejection rolled the transaction back. Network errors do
       // not tell us whether it committed, so their attempt must remain intact.
-      if (!previouslySubmitted && isDefinitePosCheckoutRejection(error)) journal.remove(saved.cartId);
+      if (isUnrecordedShiftRejection(error) || (!previouslySubmitted && isDefinitePosCheckoutRejection(error))) {
+        journal.remove(saved.cartId);
+      }
       throw error;
     }
     if (!result?.id) throw new Error('La nube no devolvió la identificación del cobro.');

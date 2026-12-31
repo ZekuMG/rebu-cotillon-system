@@ -1,15 +1,11 @@
 {
   "name": "cotillon-rebu-system",
   "productName": "Rebu Cotillón",
-  "version": "1.2.63",
+  "version": "1.2.64",
   "private": true,
   "main": "electron-main.cjs",
   "type": "module",
   "scripts": {
-    "dev:purchases": "vite --config purchases/vite.config.js",
-    "build:purchases": "vite build --config purchases/vite.config.js",
-    "preview:purchases": "vite preview --config purchases/vite.config.js",
-    "test:purchases:db": "node scripts/verify-mobile-purchases.mjs",
     "dev:mobile": "vite --config mobile/vite.config.js",
     "build:mobile": "vite build --config mobile/vite.config.js",
     "preview:mobile": "vite preview --config mobile/vite.config.js",
@@ -78,7 +74,6 @@
       "electron-whatsapp-bridge.cjs",
       "electron-supplier-price-report.cjs",
       "electron-export-pdf.cjs",
-      "electron-supplier-cart.cjs",
       "electron-update-manager.cjs",
       "preload.cjs",
       "public/**/*"

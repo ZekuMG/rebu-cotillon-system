@@ -1,3 +1,6 @@
+import { isUnrecordedShiftRejection } from './posRegisterShift.js';
+import { OFFLINE_ACTION_CATALOG } from './offlineActionCatalog.js';
+
 export const OFFLINE_ACTIONS_KEY = 'rebu_offline_actions_v1';
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const finalStates = new Set(['applied', 'discarded']);
@@ -87,14 +90,32 @@ export const createOfflineActionQueue = ({ storage, key = OFFLINE_ACTIONS_KEY, n
   };
 };
 
-export const findOfflineConflicts = async (entry, loadTarget) => {
+export const findOfflineConflicts = async (entry, loadTarget, onLegacyMatch) => {
   const conflicts = [];
+  const table = OFFLINE_ACTION_CATALOG[entry.type]?.table;
+  if (table === 'clients' || table === 'expenses') {
+    // A damaged pending entry cannot borrow a different form's snapshot or
+    // fall back to whichever version happens to be in the live list.
+    const [target] = entry.targets;
+    const id = entry.args[0];
+    if (entry.targets.length !== 1 || target?.table !== table || id == null ||
+        String(target.id) !== String(id) || String(target.value?.id) !== String(id)) {
+      return [table === 'clients' ? 'ficha original del socio' : 'gasto original'];
+    }
+  }
   // Sequential reads bound network load for large imports; never send a write
   // if even one original record is missing or changed.
   for (const target of entry.targets) {
     const current = await loadTarget(target);
-    if (!current || offlineValueFingerprint(current) !== offlineValueFingerprint(target.value)) {
+    // A pending edit saved before edit_revision was introduced must still
+    // match every original field. Bind this attempt to the revision just read.
+    const legacy = (target.table === 'clients' || target.table === 'expenses')
+      && target.value && !Object.hasOwn(target.value, 'edit_revision') && current?.edit_revision;
+    const comparable = legacy ? { ...current, edit_revision: undefined } : current;
+    if (!current || offlineValueFingerprint(comparable) !== offlineValueFingerprint(target.value)) {
       conflicts.push(target.label || `${target.table} ${target.id}`);
+    } else if (legacy) {
+      onLegacyMatch?.(target, current);
     }
   }
   return conflicts;
@@ -106,7 +127,10 @@ export const confirmOfflineAction = async ({ queue, id, isOnline, authorize, loa
   if ((entry.status === 'review' && !retrySafe) || entry.status === 'conflict') throw new Error('Revisá esta acción antes de continuar. No se volverá a enviar automáticamente.');
   if (!isOnline()) throw new Error('Reconectá la app antes de confirmar. La acción sigue guardada en esta PC.');
   await authorize(entry);
-  const conflicts = await findOfflineConflicts(entry, loadTarget);
+  const conflicts = await findOfflineConflicts(entry, loadTarget, (target, current) => {
+    // queue.read() returns a detached copy. Keep the durable original intact.
+    target.value = current;
+  });
   if (conflicts.length) return queue.patch(id, { status: 'conflict', error: `Los datos cambiaron en la nube: ${conflicts.join(', ')}. Descartá este pendiente y volvé a cargar el cambio con los datos actuales.` });
   if (!isOnline()) throw new Error('Se interrumpió la conexión. La acción sigue pendiente.');
   // Persist BEFORE the first write. After an ambiguous failure, generic actions
@@ -115,6 +139,12 @@ export const confirmOfflineAction = async ({ queue, id, isOnline, authorize, loa
   try {
     await apply(entry);
   } catch (error) {
+    if (error?.code === 'REBU_RECORD_CONFLICT' || (entry.type === 'offlineSale' && isUnrecordedShiftRejection(error))) {
+      return queue.patch(id, { status: 'conflict', error: error.message });
+    }
+    if (error?.code === 'REBU_RECORD_UPDATE_UNAVAILABLE') {
+      return queue.patch(id, { status: 'pending', error: error.message });
+    }
     return queue.patch(id, { status: retrySafe ? 'pending' : 'review', error: error?.message || 'No se pudo confirmar el resultado. Revisá la nube antes de repetir la acción.' });
   }
   return queue.patch(id, { status: 'applied', appliedAt: new Date().toISOString(), error: '' });

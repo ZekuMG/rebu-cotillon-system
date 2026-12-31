@@ -150,3 +150,33 @@ test('un error se registra y permite recuperar en el siguiente intento', async (
   assert.equal(timers.delay(), 15000);
   loop.dispose();
 });
+
+test('los avisos de red y del canal comparten el intento en curso y respetan la espera', async () => {
+  const timers = createTimers();
+  const attempts = [];
+  let finish;
+  const loop = createCloudRecoveryLoop({
+    ...timers, shouldAttempt: () => true,
+    recover: (attempt) => {
+      attempts.push(attempt);
+      return new Promise((resolve) => { finish = resolve; });
+    },
+  });
+  const first = loop.request({ networkRestored: true });
+  loop.request({ networkRestored: true });
+  loop.request();
+  assert.deepEqual(attempts, [1]);
+  assert.equal(timers.pending.size, 0);
+  finish(false);
+  await first;
+  loop.request();
+  assert.equal(timers.delay(), 30000);
+  const retry = timers.fire();
+  assert.deepEqual(attempts, [1, 2]);
+  finish(true);
+  await retry;
+  assert.equal(timers.delay(), 15000);
+  loop.dispose();
+  loop.request();
+  assert.equal(timers.pending.size, 0);
+});

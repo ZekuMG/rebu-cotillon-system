@@ -76,8 +76,34 @@ const fields = {
   logs: ['id', 'reason'],
 };
 
-export const projectOfflineTarget = (table, record) => record == null ? null
-  : Object.fromEntries((fields[table] || Object.keys(record)).map((key) => [key, record[key] ?? null]));
+// La apertura de un cobro offline debe viajar con el pedido. Cambiar un
+// teléfono, un retiro o un presupuesto sin seña no requiere abrir la caja.
+export const orderActionMovesMoney = (type, [order, options] = []) => {
+  switch (type) {
+    case 'handleCreateProductDeposit':
+    case 'handleRegisterOrderPayment':
+    case 'handleUpdateOrderDeposit':
+      return true;
+    case 'handleConvertBudgetToOrder':
+      return Number(options?.depositPayment?.amount) > 0 ||
+        Boolean(options?.depositPayment?.paymentBreakdown?.some(line => Number(line.amount) > 0));
+    case 'handleCancelOrder':
+      return Number(order?.paidTotal) > (options?.keepDeposit ? Number(order?.depositAmount || 0) : 0);
+    case 'handleDeleteOrder':
+      return Number(order?.paidTotal) > 0;
+    default:
+      return false;
+  }
+};
+
+export const projectOfflineTarget = (table, record) => {
+  if (record == null) return null;
+  const result = Object.fromEntries((fields[table] || Object.keys(record)).map((key) => [key, record[key] ?? null]));
+  if ((table === 'clients' || table === 'expenses') && record.edit_revision != null) {
+    result.edit_revision = record.edit_revision;
+  }
+  return result;
+};
 
 export const getOfflineActionSummary = (type, args) => {
   if (type === 'offlineSale') {

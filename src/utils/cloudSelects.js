@@ -37,6 +37,7 @@ export const CLOUD_SELECTS = {
   ].join(','),
   clients: [
     'id',
+    'edit_revision',
     'name',
     'member_number',
     'birth_date',
@@ -157,6 +158,7 @@ export const CLOUD_SELECTS = {
   ].join(','),
   expenses: [
     'id',
+    'edit_revision',
     'created_at',
     'expense_date',
     'description',

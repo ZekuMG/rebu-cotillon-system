@@ -1026,7 +1026,7 @@ export default function POSView({
       return null;
     }
 
-    const updatedClient = await onUpdateClient(selectedClient.id, updates);
+    const updatedClient = await onUpdateClient(selectedClient.id, updates, selectedClient);
     if (!updatedClient?.id) return null;
 
     const nextClient = {

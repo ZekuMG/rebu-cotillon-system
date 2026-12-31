@@ -92,7 +92,7 @@ export const mapInventoryRecords = (products = []) =>
 export const mapMemberRecords = (clients = []) =>
   clients.map((client) => ({
     ...client,
-    memberNumber: client.member_number,
+    memberNumber: client.member_number ?? client.memberNumber,
     birthDate: normalizeMemberBirthDate(client.birth_date ?? client.birthDate),
     extraInfo: client.extraInfo || client.extrainfo || '',
     socialConnections: client.social_connections || client.socialConnections || {},
@@ -390,6 +390,9 @@ export const mapSaleRecords = (sales = [], parsedLogs = []) =>
       pointsEarned: sale.points_earned,
       pointsSpent: sale.points_spent,
       orderId: sale.order_id || snapshotLog?.details?.orderId || null,
+      // En el formato anterior la referencia al abono sólo viene en el
+      // desglose original. La normalización de líneas descarta ese dato.
+      hasOrderPaymentEntry: Boolean(sale.payment_breakdown?.[0]?.entryId),
       pointsSource: sale.points_source || 'sale',
       pointsChange: snapshotLog?.details?.pointsChange || null,
       user: sale.user_name || snapshotLog?.details?.userName || 'Desconocido',
@@ -418,6 +421,7 @@ export const mapExpenseRecords = (expenses = []) =>
     const paymentMethod = getExpensePaymentMethod({ paymentBreakdown });
     const mappedExpense = {
       id: expense.id,
+      edit_revision: expense.edit_revision,
       created_at: createdAt,
       createdAt,
       expense_date: expenseDate,
